@@ -1,0 +1,195 @@
+diff --git a/include/zephyr/usb/class/usbd_uac2.h b/include/zephyr/usb/class/usbd_uac2.h
+index 88184b8f..b4049245 100644
+--- a/include/zephyr/usb/class/usbd_uac2.h
++++ b/include/zephyr/usb/class/usbd_uac2.h
+@@ -166,6 +166,33 @@ struct uac2_ops {
+ 	 */
+ 	int (*set_sample_rate)(const struct device *dev, uint8_t clock_id,
+ 			       uint32_t rate, void *user_data);
++	/**
++	 * @brief Get Feature Unit Mute state (optional)
++	 */
++	int (*get_mute)(const struct device *dev, uint8_t entity_id,
++			uint8_t channel, bool *mute, void *user_data);
++	/**
++	 * @brief Set Feature Unit Mute state (optional)
++	 */
++	int (*set_mute)(const struct device *dev, uint8_t entity_id,
++			uint8_t channel, bool mute, void *user_data);
++	/**
++	 * @brief Get Feature Unit Volume in 1/256 dB Q8.8 signed units (optional)
++	 */
++	int (*get_volume)(const struct device *dev, uint8_t entity_id,
++			  uint8_t channel, int16_t *vol_q8, void *user_data);
++	/**
++	 * @brief Set Feature Unit Volume in 1/256 dB Q8.8 signed units (optional)
++	 */
++	int (*set_volume)(const struct device *dev, uint8_t entity_id,
++			  uint8_t channel, int16_t vol_q8, void *user_data);
++	/**
++	 * @brief Get Feature Unit Volume RANGE in 1/256 dB Q8.8 units (optional)
++	 */
++	int (*get_volume_range)(const struct device *dev, uint8_t entity_id,
++				uint8_t channel, int16_t *min_q8,
++				int16_t *max_q8, int16_t *res_q8,
++				void *user_data);
+ };
+ 
+ /**
+diff --git a/subsys/usb/device_next/class/usbd_uac2.c b/subsys/usb/device_next/class/usbd_uac2.c
+index ee95e643..2a3b787e 100644
+--- a/subsys/usb/device_next/class/usbd_uac2.c
++++ b/subsys/usb/device_next/class/usbd_uac2.c
+@@ -62,6 +62,10 @@ UDC_BUF_POOL_DEFINE(uac2_pool, UAC2_NUM_EP_BUFFERS, 6,
+ #define CS_SAM_FREQ_CONTROL		0x01
+ #define CS_CLOCK_VALID_CONTROL		0x02
+ 
++/* A.17.7 Feature Unit Control Selectors */
++#define FU_MUTE_CONTROL			0x01
++#define FU_VOLUME_CONTROL		0x02
++
+ #define CONTROL_ATTRIBUTE(setup)	(setup->bRequest)
+ #define CONTROL_ENTITY_ID(setup)	((setup->wIndex & 0xFF00) >> 8)
+ #define CONTROL_SELECTOR(setup)		((setup->wValue & 0xFF00) >> 8)
+@@ -72,6 +76,7 @@ typedef enum {
+ 	ENTITY_TYPE_CLOCK_SOURCE,
+ 	ENTITY_TYPE_INPUT_TERMINAL,
+ 	ENTITY_TYPE_OUTPUT_TERMINAL,
++	ENTITY_TYPE_FEATURE_UNIT,
+ } entity_type_t;
+ 
+ static size_t clock_frequencies(struct usbd_class_data *const c_data,
+@@ -742,6 +747,103 @@ static int set_clock_source_request(struct usbd_class_data *const c_data,
+ 	return 0;
+ }
+ 
++static int set_feature_unit_request(struct usbd_class_data *const c_data,
++				    const struct usb_setup_packet *const setup,
++				    const struct net_buf *const buf)
++{
++	const struct device *dev = usbd_class_get_private(c_data);
++	struct uac2_ctx *ctx = dev->data;
++	const uint8_t entity_id = CONTROL_ENTITY_ID(setup);
++	const uint8_t ch = CONTROL_CHANNEL_NUMBER(setup);
++	const uint8_t sel = CONTROL_SELECTOR(setup);
++	int err = -ENOTSUP;
++
++	if (sel == FU_MUTE_CONTROL) {
++		if (buf->len != 1) {
++			errno = -EINVAL;
++			return 0;
++		}
++		if (ctx->ops && ctx->ops->set_mute) {
++			err = ctx->ops->set_mute(dev, entity_id, ch,
++						 buf->data[0] != 0,
++						 ctx->user_data);
++		}
++	} else if (sel == FU_VOLUME_CONTROL) {
++		if (buf->len != 2) {
++			errno = -EINVAL;
++			return 0;
++		}
++		if (ctx->ops && ctx->ops->set_volume) {
++			int16_t vol_q8 = (int16_t)sys_get_le16(buf->data);
++
++			err = ctx->ops->set_volume(dev, entity_id, ch, vol_q8,
++						   ctx->user_data);
++		}
++	} else {
++		LOG_DBG("Unhandled FU control selector 0x%02x", sel);
++	}
++
++	if (err) {
++		errno = err;
++	}
++	return 0;
++}
++
++static int get_feature_unit_request(struct usbd_class_data *const c_data,
++				    const struct usb_setup_packet *const setup,
++				    struct net_buf *const buf)
++{
++	const struct device *dev = usbd_class_get_private(c_data);
++	struct uac2_ctx *ctx = dev->data;
++	const uint8_t entity_id = CONTROL_ENTITY_ID(setup);
++	const uint8_t ch = CONTROL_CHANNEL_NUMBER(setup);
++	const uint8_t sel = CONTROL_SELECTOR(setup);
++	const uint8_t attr = CONTROL_ATTRIBUTE(setup);
++	int err = -ENOTSUP;
++
++	if (sel == FU_MUTE_CONTROL && attr == CUR) {
++		bool mute = false;
++
++		if (ctx->ops && ctx->ops->get_mute) {
++			err = ctx->ops->get_mute(dev, entity_id, ch, &mute,
++						 ctx->user_data);
++			if (err == 0) {
++				net_buf_add_u8(buf, mute ? 1 : 0);
++			}
++		}
++	} else if (sel == FU_VOLUME_CONTROL) {
++		if (attr == CUR && ctx->ops && ctx->ops->get_volume) {
++			int16_t vol_q8 = 0;
++
++			err = ctx->ops->get_volume(dev, entity_id, ch, &vol_q8,
++						   ctx->user_data);
++			if (err == 0) {
++				net_buf_add_le16(buf, (uint16_t)vol_q8);
++			}
++		} else if (attr == RANGE && ctx->ops && ctx->ops->get_volume_range) {
++			int16_t min_q8 = 0, max_q8 = 0, res_q8 = 0;
++
++			err = ctx->ops->get_volume_range(dev, entity_id, ch,
++							 &min_q8, &max_q8,
++							 &res_q8,
++							 ctx->user_data);
++			if (err == 0) {
++				net_buf_add_le16(buf, 1); /* wNumSubRanges */
++				net_buf_add_le16(buf, (uint16_t)min_q8);
++				net_buf_add_le16(buf, (uint16_t)max_q8);
++				net_buf_add_le16(buf, (uint16_t)res_q8);
++			}
++		}
++	} else {
++		LOG_DBG("Unhandled FU get selector 0x%02x attr 0x%02x", sel, attr);
++	}
++
++	if (err) {
++		errno = err;
++	}
++	return 0;
++}
++
+ static int uac2_control_to_dev(struct usbd_class_data *const c_data,
+ 			       const struct usb_setup_packet *const setup,
+ 			       const struct net_buf *const buf)
+@@ -758,6 +860,9 @@ static int uac2_control_to_dev(struct usbd_class_data *const c_data,
+ 		if (entity_type == ENTITY_TYPE_CLOCK_SOURCE) {
+ 			return set_clock_source_request(c_data, setup, buf);
+ 		}
++		if (entity_type == ENTITY_TYPE_FEATURE_UNIT) {
++			return set_feature_unit_request(c_data, setup, buf);
++		}
+ 	}
+ 
+ 	errno = -ENOTSUP;
+@@ -781,6 +886,9 @@ static int uac2_control_to_host(struct usbd_class_data *const c_data,
+ 		if (entity_type == ENTITY_TYPE_CLOCK_SOURCE) {
+ 			return get_clock_source_request(c_data, setup, buf);
+ 		}
++		if (entity_type == ENTITY_TYPE_FEATURE_UNIT) {
++			return get_feature_unit_request(c_data, setup, buf);
++		}
+ 	}
+ 
+ 	errno = -ENOTSUP;
+@@ -959,6 +1067,9 @@ struct usbd_class_api uac2_api = {
+ 	IF_ENABLED(DT_NODE_HAS_COMPAT(node, zephyr_uac2_output_terminal), (	\
+ 		ENTITY_TYPE_OUTPUT_TERMINAL					\
+ 	))									\
++	IF_ENABLED(DT_NODE_HAS_COMPAT(node, zephyr_uac2_feature_unit), (	\
++		ENTITY_TYPE_FEATURE_UNIT					\
++	))									\
+ 	IF_ENABLED(DT_NODE_HAS_COMPAT(node, zephyr_uac2_audio_streaming), (	\
+ 		ENTITY_TYPE_INVALID						\
+ 	))									\

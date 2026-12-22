@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: MIT
+
+mainmenu "SP-1 USB-C DAC Firmware"
+
+config SP1_USB_IDENTITY_PROTOCOL_MAX
+	bool "Advertise CrinEar Protocol Max identity (0x3302:0x43CC)"
+	default y
+	help
+	  When enabled, USB descriptors advertise VID:PID 0x3302:0x43CC and
+	  iProduct "Protocol Max" for zero-config compatibility with unmodified
+	  graph.hangout.audio / devicePEQ WalkPlay SchemeNo16.
+	  Disable for clean open-source SP-1 identity (0x1209:0x5350).
+
+config SP1_UAC2_ATMOS_8CH
+	bool "Enable 8-channel 16-bit UAC2 Atmos binaural input path"
+	default n
+	help
+	  Enables the 8-ch (7.1 / 5.1.2) 16-bit PCM -> Apple-HRTFHQ binaural
+	  renderer -> 2-ch ASRC path. Default 'n' preserves the rock-solid
+	  48 kHz 24-bit Stereo UAC2 dongle alt-setting.
+
+source "Kconfig.zephyr"

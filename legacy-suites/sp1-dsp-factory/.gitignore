@@ -1,0 +1,8 @@
+.venv/
+build/
+__pycache__/
+*.pyc
+*.o
+*.so
+*.elf
+.hypothesis/

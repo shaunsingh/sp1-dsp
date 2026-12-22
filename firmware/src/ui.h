@@ -1,0 +1,28 @@
+/* SPDX-License-Identifier: MIT */
+#ifndef SP1_UI_H
+#define SP1_UI_H
+
+#include <stdbool.h>
+#include <stdint.h>
+
+typedef struct {
+	void (*on_toggle_bypass)(void);
+	void (*on_cycle_slot)(void);
+	void (*on_cycle_output)(void);
+	void (*on_toggle_mute)(void);
+	void (*on_bt_pair)(void);
+	void (*on_cycle_spatial)(void);
+	void (*on_cycle_loudness)(void);
+	void (*on_vol_step)(float delta_db);
+	void (*on_fader_trim)(uint8_t fader_idx, float db);
+	bool (*get_bypass)(void);
+	uint8_t (*get_slot)(void);
+	bool (*get_muted)(void);
+	float (*get_vol_db)(void);
+} sp1_ui_ops_t;
+
+int sp1_ui_init(const sp1_ui_ops_t *ops);
+void sp1_ui_poll(uint32_t now_ms);
+void sp1_ui_get_raw_adc(int16_t out[7]);
+
+#endif /* SP1_UI_H */

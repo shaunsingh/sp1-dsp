@@ -1,0 +1,150 @@
+{
+  "sizes": {
+    "text_b": 10292,
+    "rodata_b": 192,
+    "data_b": 0,
+    "bss_b": 0,
+    "stack_per_fn": {
+      "sp1_hrtf_pair_fast": 72,
+      "sp1_atmos_fdn_chunk": 104,
+      "sp1_flush_all_states": 4,
+      "sp1_atmos_init": 8,
+      "sp1_atmos_set_layout": 16,
+      "sp1_atmos_set_mode": 48,
+      "sp1_atmos_set_lfe_gain_db": 16,
+      "sp1_atmos_process_f32_to_stereo": 856,
+      "sp1_atmos_process_i16_to_stereo": 840
+    },
+    "worst_stack_b": 960
+  },
+  "state_bytes": 12028,
+  "budget_cycles": 85333,
+  "asrc_cycles": 26631,
+  "peq_cycles": 25548,
+  "worst_cycles": 27250,
+  "worst_combined_cycles": 79429,
+  "arm_vs_host_max_diff": 1.4156103134155273e-07,
+  "arm_vs_host_lsb24": 1.1875,
+  "benchmarks": [
+    {
+      "layout": "5.1",
+      "mode": "OFF",
+      "entry": "i16",
+      "insns": 3456,
+      "cycles": 4313,
+      "cpu_pct": 5.05,
+      "combined_cycles": 56492,
+      "combined_pct": 66.2
+    },
+    {
+      "layout": "5.1",
+      "mode": "NEAR",
+      "entry": "i16",
+      "insns": 15561,
+      "cycles": 21232,
+      "cpu_pct": 24.88,
+      "combined_cycles": 73411,
+      "combined_pct": 86.03
+    },
+    {
+      "layout": "5.1",
+      "mode": "MID",
+      "entry": "i16",
+      "insns": 15561,
+      "cycles": 21232,
+      "cpu_pct": 24.88,
+      "combined_cycles": 73411,
+      "combined_pct": 86.03
+    },
+    {
+      "layout": "5.1",
+      "mode": "FAR",
+      "entry": "i16",
+      "insns": 15561,
+      "cycles": 21232,
+      "cpu_pct": 24.88,
+      "combined_cycles": 73411,
+      "combined_pct": 86.03
+    },
+    {
+      "layout": "7.1",
+      "mode": "OFF",
+      "entry": "i16",
+      "insns": 3968,
+      "cycles": 4953,
+      "cpu_pct": 5.8,
+      "combined_cycles": 57132,
+      "combined_pct": 66.95
+    },
+    {
+      "layout": "7.1",
+      "mode": "NEAR",
+      "entry": "i16",
+      "insns": 19954,
+      "cycles": 27229,
+      "cpu_pct": 31.91,
+      "combined_cycles": 79408,
+      "combined_pct": 93.06
+    },
+    {
+      "layout": "7.1",
+      "mode": "MID",
+      "entry": "i16",
+      "insns": 19954,
+      "cycles": 27229,
+      "cpu_pct": 31.91,
+      "combined_cycles": 79408,
+      "combined_pct": 93.06
+    },
+    {
+      "layout": "7.1",
+      "mode": "FAR",
+      "entry": "i16",
+      "insns": 19954,
+      "cycles": 27229,
+      "cpu_pct": 31.91,
+      "combined_cycles": 79408,
+      "combined_pct": 93.06
+    },
+    {
+      "layout": "5.1.2",
+      "mode": "OFF",
+      "entry": "i16",
+      "insns": 3968,
+      "cycles": 4953,
+      "cpu_pct": 5.8,
+      "combined_cycles": 57132,
+      "combined_pct": 66.95
+    },
+    {
+      "layout": "5.1.2",
+      "mode": "NEAR",
+      "entry": "i16",
+      "insns": 19975,
+      "cycles": 27250,
+      "cpu_pct": 31.93,
+      "combined_cycles": 79429,
+      "combined_pct": 93.08
+    },
+    {
+      "layout": "5.1.2",
+      "mode": "MID",
+      "entry": "i16",
+      "insns": 19975,
+      "cycles": 27250,
+      "cpu_pct": 31.93,
+      "combined_cycles": 79429,
+      "combined_pct": 93.08
+    },
+    {
+      "layout": "5.1.2",
+      "mode": "FAR",
+      "entry": "i16",
+      "insns": 19975,
+      "cycles": 27250,
+      "cpu_pct": 31.93,
+      "combined_cycles": 79429,
+      "combined_pct": 93.08
+    }
+  ]
+}

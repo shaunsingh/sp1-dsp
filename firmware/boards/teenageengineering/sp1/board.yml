@@ -1,0 +1,6 @@
+board:
+  name: sp1
+  full_name: Teenage Engineering SP-1
+  vendor: teenageengineering
+  socs:
+    - name: nrf52840
