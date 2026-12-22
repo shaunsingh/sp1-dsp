@@ -20,5 +20,7 @@ int sp1_cs42l42_set_class_h(bool adaptive_class_h);
 int sp1_cs42l42_soft_ramp_mute(void);
 bool sp1_cs42l42_poll_plug_inserted(bool *inserted_edge);
 bool sp1_cs42l42_is_online(void);
+uint8_t sp1_cs42l42_osc_stat(void);
+uint8_t sp1_cs42l42_init_step(void);
 
 #endif // sp1_cs42l42_h

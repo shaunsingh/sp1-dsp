@@ -55,5 +55,6 @@ sp1_dsp_pipeline_t *sp1_audio_dsp(void);
 uint32_t sp1_audio_ring_fill(void);
 uint32_t sp1_audio_underruns(void);
 uint32_t sp1_audio_overruns(void);
+uint32_t sp1_audio_i2s_restarts(void);
 
 #endif

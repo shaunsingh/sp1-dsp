@@ -62,9 +62,15 @@ static int hid_set_report(const struct device *dev,
 	ARG_UNUSED(type);
 
 	if (id == WP_HID_REPORT_ID && len > 0U && buf != NULL) {
+		const uint8_t *p = buf;
+		uint16_t n = len;
 		uint8_t reply[WP_HID_PAYLOAD_LEN];
 
-		if (wp_proto_handle_payload(&g_proto, buf, len, reply)) {
+		if (n > 0U && p[0] == WP_HID_REPORT_ID) {
+			p++;
+			n--;
+		}
+		if (n > 0U && wp_proto_handle_payload(&g_proto, p, n, reply)) {
 			g_in_report[0] = WP_HID_REPORT_ID;
 			memcpy(&g_in_report[1], reply, WP_HID_PAYLOAD_LEN);
 			(void)hid_device_submit_report(g_hid_dev,

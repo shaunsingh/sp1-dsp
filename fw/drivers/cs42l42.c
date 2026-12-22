@@ -13,6 +13,8 @@ static const struct device *const i2c = DEVICE_DT_GET(DT_NODELABEL(i2c0));
 static K_MUTEX_DEFINE(cs42_lock);
 
 static bool g_online;
+static uint8_t g_osc_stat;
+static uint8_t g_init_step;
 static uint8_t g_hp_ctl_cache = 0x0DU; // ana_mute_b/a=1, full_scale=0
 static uint8_t g_plug_stable_cnt;
 static bool g_plug_debounced;
@@ -65,7 +67,6 @@ static int cs42_write_seq(const struct cs42_reg *seq, size_t n)
 }
 
 // ds1083f8 §5.1 pll & internal mclk setup from 3.072 mhz sclk
-// pwr_ctl1 must power up dac/hp before pll_start (0x1501) while muted (0x2001=0x0d)
 static const struct cs42_reg cs42_clock_seq[] = {
 	{ 0x1508, 0x10 }, // pll_ctl3
 	{ 0x1504, 0x80 }, // pll_div_frac
@@ -75,8 +76,8 @@ static const struct cs42_reg cs42_clock_seq[] = {
 	{ 0x1201, 0x01 }, // mclk_src_sel: pll
 	{ 0x120A, 0x01 }, // asrc_in_clk
 	{ 0x120B, 0x01 }, // asrc_out_clk
-	{ CS42L42_REG_HP_CTL, 0x0D }, // muted, 0 db fs
-	{ 0x1101, 0x96 }, // pwr_ctl1: power up dac/hp before pll_start
+	{ 0x1501, 0x01 }, // pll_start
+	{ 0x1107, 0x01 }, // osc_switch
 };
 
 static const struct cs42_reg cs42_port_seq[] = {
@@ -96,13 +97,68 @@ static const struct cs42_reg cs42_port_seq[] = {
 	{ CS42L42_REG_CLASSH_CTL,    0x07 }, // adptpwr=111 (adaptive class h)
 	{ CS42L42_REG_MIXER_CHA_VOL, 0x14 }, // start at safe -20 db
 	{ CS42L42_REG_MIXER_CHB_VOL, 0x14 }, // start at safe -20 db
+	{ 0x1101, 0x96 }, // pwr_ctl1: power up dac/hp
+};
+
+static const struct cs42_reg cs42_hp_seq[] = {
 	{ 0x1121, 0x41 }, // hs_switch_ctl
 	{ 0x1B74, 0x03 }, // misc detect ctl
 	{ 0x1129, 0x01 }, // hs clamp disable
+	{ CS42L42_REG_HP_CTL, 0x0D }, // muted, 0 db fs
 	{ 0x1F06, 0x86 }, // dac_ctl2: dc blocking hpf on
 	{ 0x1B73, 0xC2 }, // tip sense ctl 2
 	{ 0x1B75, 0x9F }, // mic detect ctl 1
 };
+
+static int cs42_init_once(uint32_t reset_ms, uint32_t settle_ms)
+{
+	int err;
+	uint8_t osc = 0U;
+
+	g_init_step = 0U;
+	g_osc_stat = 0U;
+	sp1_board_osc_enable(false);
+	sp1_board_cs42_reset(true);
+	k_msleep(reset_ms);
+	sp1_board_osc_enable(true);
+	sp1_board_cs42_reset(false);
+	k_msleep(settle_ms);
+	sp1_safety_wdt_feed_all();
+
+	g_init_step = 1U;
+	err = cs42_write_seq(cs42_clock_seq, ARRAY_SIZE(cs42_clock_seq));
+	if (err) {
+		return err;
+	}
+
+	// poll 0x1109 (osc_switch_status) instead of masked irq reg 0x130e
+	g_init_step = 2U;
+	for (int i = 0; i < 20; i++) {
+		if (cs42_read(0x1109, &osc) == 0) {
+			g_osc_stat = osc;
+			if ((osc & 0x07U) == 0x02U) {
+				break;
+			}
+		}
+		k_msleep(1);
+	}
+
+	g_init_step = 3U;
+	err = cs42_write_seq(cs42_port_seq, ARRAY_SIZE(cs42_port_seq));
+	if (err) {
+		return err;
+	}
+
+	k_msleep(10);
+	sp1_safety_wdt_feed_all();
+
+	g_init_step = 4U;
+	err = cs42_write_seq(cs42_hp_seq, ARRAY_SIZE(cs42_hp_seq));
+	if (!err) {
+		g_init_step = 5U;
+	}
+	return err;
+}
 
 int sp1_cs42l42_init(void)
 {
@@ -110,43 +166,11 @@ int sp1_cs42l42_init(void)
 		return -ENODEV;
 	}
 
-	sp1_board_osc_enable(false);
-	sp1_board_cs42_reset(true);
-	k_msleep(5);
-	sp1_board_cs42_reset(false);
-	k_msleep(5);
-	sp1_board_osc_enable(true);
-	k_msleep(2);
-	sp1_safety_wdt_feed_all();
+	int err = cs42_init_once(1U, 3U);
 
-	int err = cs42_write_seq(cs42_clock_seq, ARRAY_SIZE(cs42_clock_seq));
-
-	if (!err) {
-		err = cs42_write(0x1501, 0x01); // pll_start
-	}
-	if (!err) {
-		uint8_t lock = 0;
-		bool locked = false;
-
-		for (int i = 0; i < 20; i++) {
-			if (cs42_read(0x130E, &lock) == 0 && (lock & 0x01U) != 0U) {
-				locked = true;
-				break;
-			}
-			k_msleep(1);
-		}
-		if (!locked) {
-			g_online = false;
-			return -ETIMEDOUT;
-		}
-		err = cs42_write(0x1107, 0x01); // osc_switch
-	}
 	if (err) {
-		g_online = false;
-		return err;
+		err = cs42_init_once(5U, 10U);
 	}
-	k_msleep(2);
-	err = cs42_write_seq(cs42_port_seq, ARRAY_SIZE(cs42_port_seq));
 	g_online = (err == 0);
 	g_hp_ctl_cache = 0x0DU;
 	return err;
@@ -264,4 +288,14 @@ bool sp1_cs42l42_poll_plug_inserted(bool *inserted_edge)
 bool sp1_cs42l42_is_online(void)
 {
 	return g_online;
+}
+
+uint8_t sp1_cs42l42_osc_stat(void)
+{
+	return g_osc_stat;
+}
+
+uint8_t sp1_cs42l42_init_step(void)
+{
+	return g_init_step;
 }

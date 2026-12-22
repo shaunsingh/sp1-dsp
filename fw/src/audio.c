@@ -19,7 +19,7 @@
 #define SP1_MAX_IN_PULL       (SP1_BLOCK_FRAMES + 4U)
 #define SP1_USB_FRAME_BYTES   6U
 #define SP1_AUDIO_STACK_SIZE  2048U
-#define SP1_AUDIO_PRIO        K_PRIO_COOP(7)
+#define SP1_AUDIO_PRIO        K_PRIO_PREEMPT(1)
 
 static const struct device *const g_i2s = DEVICE_DT_GET(DT_NODELABEL(i2s0));
 
@@ -41,6 +41,7 @@ static atomic_t g_rd_idx;
 static atomic_t g_streaming;
 static atomic_t g_underruns;
 static atomic_t g_overruns;
+static atomic_t g_i2s_restarts;
 static double g_pi_integrator;
 
 K_MEM_SLAB_DEFINE_STATIC(g_i2s_tx_slab, SP1_BLOCK_BYTES, SP1_I2S_BLOCKS + 1U, 4);
@@ -144,13 +145,19 @@ static void audio_thread_entry(void *a, void *b, void *c)
 	float asrc_in[SP1_MAX_IN_PULL * 2U];
 	float peq_in[SP1_BLOCK_FRAMES * 2U];
 
-	(void)i2s_prime_and_start();
+	if (i2s_prime_and_start() != 0) {
+		atomic_inc(&g_i2s_restarts);
+		k_msleep(20);
+	}
 
 	for (;;) {
 		void *blk = NULL;
 		if (k_mem_slab_alloc(&g_i2s_tx_slab, &blk, K_MSEC(SP1_I2S_TIMEOUT_MS)) != 0) {
 			(void)i2s_trigger(g_i2s, I2S_DIR_TX, I2S_TRIGGER_DROP);
-			(void)i2s_prime_and_start();
+			atomic_inc(&g_i2s_restarts);
+			if (i2s_prime_and_start() != 0) {
+				k_msleep(20);
+			}
 			continue;
 		}
 
@@ -207,6 +214,8 @@ static void audio_thread_entry(void *a, void *b, void *c)
 		if (i2s_write(g_i2s, blk, SP1_BLOCK_BYTES) != 0) {
 			k_mem_slab_free(&g_i2s_tx_slab, blk);
 			(void)i2s_trigger(g_i2s, I2S_DIR_TX, I2S_TRIGGER_DROP);
+			atomic_inc(&g_i2s_restarts);
+			k_msleep(20);
 			(void)i2s_prime_and_start();
 		}
 	}
@@ -347,3 +356,4 @@ sp1_dsp_pipeline_t *sp1_audio_dsp(void) { return &g_dsp; }
 uint32_t sp1_audio_ring_fill(void) { return ring_fill_frames(); }
 uint32_t sp1_audio_underruns(void) { return (uint32_t)atomic_get(&g_underruns); }
 uint32_t sp1_audio_overruns(void) { return (uint32_t)atomic_get(&g_overruns); }
+uint32_t sp1_audio_i2s_restarts(void) { return (uint32_t)atomic_get(&g_i2s_restarts); }

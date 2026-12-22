@@ -12,10 +12,23 @@
 
 #include <math.h>
 #include <zephyr/kernel.h>
+#include <zephyr/sys/atomic.h>
 
 static sp1_prefs_t g_prefs;
 static bool g_muted;
 static bool g_hp_inserted;
+
+// usb/hid callbacks only set dirty flags; i2c and nvmc flash writes run in main()
+static atomic_t g_dirty_vol;
+static atomic_t g_dirty_bypass;
+static atomic_t g_dirty_apply_prof;
+static atomic_t g_dirty_gain;
+static atomic_t g_dirty_class_h;
+static atomic_t g_dirty_prefs;
+static atomic_t g_dirty_slot_mask;
+static atomic_t g_pending_slot_select = ATOMIC_INIT(-1);
+static sp1_peq_profile_t g_pending_prof;
+static sp1_peq_profile_t g_pending_slots[4];
 
 static void apply_volume(void)
 {
@@ -102,40 +115,47 @@ static bool get_muted(void) { return g_muted; }
 static void wp_apply_cb(void *ctx, const sp1_peq_profile_t *prof)
 {
 	ARG_UNUSED(ctx);
-	sp1_dsp_set_peq_profile(sp1_audio_dsp(), prof);
+	g_pending_prof = *prof;
+	atomic_set(&g_dirty_apply_prof, 1);
 }
 
 static void wp_bypass_cb(void *ctx, bool bypass)
 {
 	ARG_UNUSED(ctx);
-	set_bypass(bypass);
+	g_prefs.bypass = bypass;
+	atomic_set(&g_dirty_bypass, 1);
 }
 
 static void wp_commit_cb(void *ctx, uint8_t slot_idx, const sp1_peq_profile_t *prof)
 {
 	ARG_UNUSED(ctx);
-	(void)sp1_nvs_save_slot(slot_idx, prof);
-	(void)sp1_nvs_save_prefs(&g_prefs);
+	if (slot_idx < 4U) {
+		g_pending_slots[slot_idx] = *prof;
+		atomic_or(&g_dirty_slot_mask, (atomic_val_t)(1U << slot_idx));
+	}
+	atomic_set(&g_dirty_prefs, 1);
 }
 
 static void wp_slot_cb(void *ctx, uint8_t slot_idx)
 {
 	ARG_UNUSED(ctx);
-	select_slot(slot_idx);
+	if (slot_idx < 4U) {
+		atomic_set(&g_pending_slot_select, (atomic_val_t)slot_idx);
+	}
 }
 
 static void wp_gain_mode_cb(void *ctx, bool high_gain)
 {
 	ARG_UNUSED(ctx);
 	g_prefs.high_gain = high_gain;
-	(void)sp1_cs42l42_set_full_scale_minus6(!high_gain);
+	atomic_set(&g_dirty_gain, 1);
 }
 
 static void wp_work_mode_cb(void *ctx, uint8_t mode)
 {
 	ARG_UNUSED(ctx);
 	g_prefs.class_h_adaptive = (mode == 0U);
-	(void)sp1_cs42l42_set_class_h(g_prefs.class_h_adaptive);
+	atomic_set(&g_dirty_class_h, 1);
 }
 
 static const wp_proto_ops_t g_wp_ops = {
@@ -150,13 +170,13 @@ static const wp_proto_ops_t g_wp_ops = {
 static void usb_vol_q8_cb(int16_t vol_q8)
 {
 	g_prefs.vol_q8 = vol_q8;
-	apply_volume();
+	atomic_set(&g_dirty_vol, 1);
 }
 
 static void usb_mute_cb(bool mute)
 {
 	g_muted = mute;
-	apply_volume();
+	atomic_set(&g_dirty_vol, 1);
 }
 
 static int16_t usb_get_vol_q8_cb(void) { return g_prefs.vol_q8; }
@@ -254,6 +274,38 @@ int main(void)
 		bool plug_edge = false;
 
 		sp1_safety_wdt_feed_all();
+
+		if (atomic_cas(&g_dirty_apply_prof, 1, 0)) {
+			sp1_dsp_set_peq_profile(sp1_audio_dsp(), &g_pending_prof);
+		}
+		if (atomic_cas(&g_dirty_bypass, 1, 0)) {
+			set_bypass(g_prefs.bypass);
+		}
+		atomic_val_t pend_slot = atomic_set(&g_pending_slot_select, -1);
+
+		if (pend_slot >= 0 && pend_slot < 4) {
+			select_slot((uint8_t)pend_slot);
+		}
+		if (atomic_cas(&g_dirty_gain, 1, 0)) {
+			(void)sp1_cs42l42_set_full_scale_minus6(!g_prefs.high_gain);
+		}
+		if (atomic_cas(&g_dirty_class_h, 1, 0)) {
+			(void)sp1_cs42l42_set_class_h(g_prefs.class_h_adaptive);
+		}
+		if (atomic_cas(&g_dirty_vol, 1, 0)) {
+			apply_volume();
+		}
+		atomic_val_t smask = atomic_set(&g_dirty_slot_mask, 0);
+
+		for (uint8_t s = 0U; s < 4U; s++) {
+			if ((smask & (atomic_val_t)(1U << s)) != 0) {
+				(void)sp1_nvs_save_slot(s, &g_pending_slots[s]);
+			}
+		}
+		if (atomic_cas(&g_dirty_prefs, 1, 0)) {
+			(void)sp1_nvs_save_prefs(&g_prefs);
+		}
+
 		g_hp_inserted = sp1_cs42l42_poll_plug_inserted(&plug_edge);
 		if (plug_edge) {
 			// plug-insertion safety cap: prevent ear-splitting blasts on sensitive iems

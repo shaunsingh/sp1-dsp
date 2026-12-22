@@ -13,16 +13,64 @@
 #include <zephyr/device.h>
 #include <zephyr/drivers/uart.h>
 #include <zephyr/kernel.h>
+#include <zephyr/sys/ring_buffer.h>
+
+RING_BUF_DECLARE(g_rx_rb, 128);
+RING_BUF_DECLARE(g_tx_rb, 1024);
+static struct k_spinlock g_rx_lock;
+static struct k_spinlock g_tx_lock;
 
 static const struct device *g_uart;
 static const sp1_cli_ops_t *g_ops;
 static char g_line[96];
 static size_t g_pos;
+static bool g_last_cr;
+
+static void cdc_uart_isr(const struct device *dev, void *user_data)
+{
+	ARG_UNUSED(user_data);
+
+	while (uart_irq_update(dev) && uart_irq_is_pending(dev)) {
+		if (uart_irq_rx_ready(dev)) {
+			uint8_t buf[64];
+			int n = uart_fifo_read(dev, buf, sizeof(buf));
+
+			if (n > 0) {
+				k_spinlock_key_t key = k_spin_lock(&g_rx_lock);
+
+				(void)ring_buf_put(&g_rx_rb, buf, (uint32_t)n);
+				k_spin_unlock(&g_rx_lock, key);
+			}
+		}
+		if (uart_irq_tx_ready(dev)) {
+			uint8_t *ptr = NULL;
+			k_spinlock_key_t key = k_spin_lock(&g_tx_lock);
+			uint32_t avail = ring_buf_get_claim(&g_tx_rb, &ptr, 64U);
+
+			if (avail == 0U) {
+				uart_irq_tx_disable(dev);
+				k_spin_unlock(&g_tx_lock, key);
+			} else {
+				int sent = uart_fifo_fill(dev, ptr, (int)avail);
+
+				(void)ring_buf_get_finish(&g_tx_rb, sent > 0 ? (uint32_t)sent : 0U);
+				k_spin_unlock(&g_tx_lock, key);
+			}
+		}
+	}
+}
 
 static void cli_puts(const char *s)
 {
 	if (!g_uart || !s) return;
-	while (*s != '\0') uart_poll_out(g_uart, (unsigned char)*s++);
+	uint32_t len = (uint32_t)strlen(s);
+
+	if (len == 0U) return;
+	k_spinlock_key_t key = k_spin_lock(&g_tx_lock);
+
+	(void)ring_buf_put(&g_tx_rb, (const uint8_t *)s, len);
+	k_spin_unlock(&g_tx_lock, key);
+	uart_irq_tx_enable(g_uart);
 }
 
 static void print_stage(const char *name, const sp1_stage_cyc_t *st)
@@ -81,9 +129,11 @@ static void handle_cmd(char *cmd)
 		cli_puts("PERF RESET\r\n");
 	} else if (strcmp(cmd, "selftest") == 0) {
 		snprintf(out, sizeof(out),
-			 "SELFTEST cs42=%s tas=%s vbus=%u chg=%u pgood=%u fn=%u iset=%d\r\n",
+			 "SELFTEST cs42=%s tas=%s osc=0x%02x step=%u i2s_rst=%u vbus=%u chg=%u pgood=%u fn=%u iset=%d\r\n",
 			 sp1_cs42l42_is_online() ? "OK" : "OFFLINE",
 			 sp1_tas2505_is_online() ? "OK" : "OFFLINE",
+			 sp1_cs42l42_osc_stat(), sp1_cs42l42_init_step(),
+			 sp1_audio_i2s_restarts(),
 			 sp1_board_usb_vbus(), sp1_board_charging(),
 			 sp1_board_pgood(), sp1_board_fn_pressed(),
 			 sp1_board_chg_iset_raw());
@@ -250,20 +300,47 @@ int sp1_cdc_cli_init(const sp1_cli_ops_t *ops)
 {
 	g_ops = ops;
 	g_uart = DEVICE_DT_GET(DT_NODELABEL(cdc_acm_uart0));
-	return device_is_ready(g_uart) ? 0 : -ENODEV;
+	if (!device_is_ready(g_uart)) {
+		return -ENODEV;
+	}
+	uart_irq_callback_set(g_uart, cdc_uart_isr);
+	uart_irq_rx_enable(g_uart);
+	return 0;
 }
 
 void sp1_cdc_cli_poll(void)
 {
 	if (!g_uart) return;
-	unsigned char c;
-	while (uart_poll_in(g_uart, &c) == 0) {
-		if (c == '\r' || c == '\n') {
-			g_line[g_pos] = '\0';
-			handle_cmd(g_line);
-			g_pos = 0U;
-		} else if (g_pos + 1U < sizeof(g_line)) {
-			g_line[g_pos++] = (char)c;
+	uint8_t buf[32];
+
+	for (;;) {
+		k_spinlock_key_t key = k_spin_lock(&g_rx_lock);
+		uint32_t n = ring_buf_get(&g_rx_rb, buf, sizeof(buf));
+
+		k_spin_unlock(&g_rx_lock, key);
+		if (n == 0U) break;
+		for (uint32_t i = 0U; i < n; i++) {
+			unsigned char c = buf[i];
+
+			if (c == '\r') {
+				g_line[g_pos] = '\0';
+				handle_cmd(g_line);
+				g_pos = 0U;
+				g_last_cr = true;
+			} else if (c == '\n') {
+				if (g_last_cr) {
+					g_last_cr = false;
+					continue;
+				}
+				g_line[g_pos] = '\0';
+				handle_cmd(g_line);
+				g_pos = 0U;
+			} else {
+				g_last_cr = false;
+				if (g_pos + 1U < sizeof(g_line)) {
+					g_line[g_pos++] = (char)c;
+				}
+			}
 		}
 	}
 }
