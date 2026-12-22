@@ -1,6 +1,6 @@
 manifest:
   self:
-    path: sp1-zephyr-dac
+    path: spfw
 
   remotes:
     - name: zephyrproject-rtos

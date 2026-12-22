@@ -1,0 +1,12 @@
+{
+  "files.associations": {
+    "*.dts": "dts",
+    "*.dtsi": "dts",
+    "*.overlay": "dts",
+    "Kconfig": "kconfig",
+    "Kconfig.*": "kconfig",
+    "*_defconfig": "properties",
+    "prj.conf": "properties",
+    "*.conf": "properties"
+  }
+}

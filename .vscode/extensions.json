@@ -1,0 +1,8 @@
+{
+  "recommendations": [
+    "nordic-semiconductor.nrf-devicetree",
+    "nordic-semiconductor.nrf-kconfig",
+    "llvm-vs-code-extensions.vscode-clangd",
+    "rust-lang.rust-analyzer"
+  ]
+}

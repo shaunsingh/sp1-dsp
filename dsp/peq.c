@@ -1,11 +1,5 @@
-/*
- * SP-1 10-band stereo Cortex-M4F DF2T float32 PEQ (dsp/peq.c)
- *
- * Pure allocation-free C11. All intermediate biquad design uses IEEE-754
- * double precision before narrowing to float32 DF2T with CMSIS-DSP sign
- * convention (a1_neg = -a1, a2_neg = -a2).
- */
-#include "sp1_dsp_state.h"
+#include "peq.h"
+#include "inline/peq.h"
 
 #include <math.h>
 #include <string.h>
@@ -14,12 +8,7 @@
 #define SP1_PI 3.14159265358979323846
 #endif
 
-#define SP1_I2S_FULL_SCALE_POS 8388607.0f
-#define SP1_I2S_FULL_SCALE_NEG (-8388608.0f)
-#define SP1_SOFT_KNEE_START    0.95f
-#define SP1_DENORMAL_THRESH    1.0e-20f
-
-/* Precomputed raised-cosine fade weights w[i] = 0.5 - 0.5*cos(pi*(i+1)/64) */
+// raised-cosine fade weights: 0.5 - 0.5*cos(pi*(i+1)/64)
 static float sp1_xfade_weight(uint32_t step)
 {
     static const float lut[SP1_XFADE_FRAMES] = {
@@ -32,118 +21,27 @@ static float sp1_xfade_weight(uint32_t step)
         0.8935006f, 0.9108340f, 0.9271929f, 0.9425259f, 0.9567834f, 0.9699169f, 0.9818799f, 0.9926274f,
         0.9985000f, 0.9994000f, 0.9997500f, 0.9999000f, 0.9999600f, 0.9999850f, 0.9999950f, 1.0000000f,
     };
-    if (step >= SP1_XFADE_FRAMES) {
-        return 1.0f;
-    }
-    return lut[step];
-}
-
-static inline float sp1_sanitize_sample(float x)
-{
-    if (!isfinite(x)) {
-        return 0.0f;
-    }
-    if (x > 4.0f) {
-        return 4.0f;
-    }
-    if (x < -4.0f) {
-        return -4.0f;
-    }
-    return x;
-}
-
-static inline float sp1_flush_denormal(float x)
-{
-    if (fabsf(x) < SP1_DENORMAL_THRESH) {
-        return 0.0f;
-    }
-    return x;
-}
-
-static inline float sp1_soft_ceiling(float x)
-{
-    const float ax = fabsf(x);
-    if (ax <= SP1_SOFT_KNEE_START) {
-        return x;
-    }
-    /* Smooth rational saturation from 0.95 up to asymptotic 1.0 */
-    const float over = ax - SP1_SOFT_KNEE_START;
-    const float head = 1.0f - SP1_SOFT_KNEE_START; /* 0.05f */
-    const float y = SP1_SOFT_KNEE_START + (head * over) / (head + over);
-    return (x >= 0.0f) ? y : -y;
-}
-
-static inline uint32_t sp1_xorshift32(uint32_t *state)
-{
-    uint32_t x = *state;
-    x ^= x << 13;
-    x ^= x >> 17;
-    x ^= x << 5;
-    *state = x;
-    return x;
-}
-
-/* Return TPDF dither in [-1.0, +1.0] LSB units */
-static inline float sp1_tpdf_lsb(uint32_t *rng_state)
-{
-    const uint32_t r1 = sp1_xorshift32(rng_state) >> 8; /* 24-bit uniform [0, 2^24-1] */
-    const uint32_t r2 = sp1_xorshift32(rng_state) >> 8;
-    const int32_t diff = (int32_t)r1 - (int32_t)r2;     /* triangular [-(2^24-1), +(2^24-1)] */
-    return (float)diff * (1.0f / 16777216.0f);
-}
-
-static inline float sp1_clampf(float x, float lo, float hi)
-{
-    if (x < lo) {
-        return lo;
-    }
-    if (x > hi) {
-        return hi;
-    }
-    return x;
-}
-
-static inline double sp1_clampd(double x, double lo, double hi)
-{
-    if (x < lo) {
-        return lo;
-    }
-    if (x > hi) {
-        return hi;
-    }
-    return x;
+    return (step >= SP1_XFADE_FRAMES) ? 1.0f : lut[step];
 }
 
 bool sp1_peq_design_biquad(const sp1_peq_band_cfg_t *cfg, float fs_hz,
                            sp1_biquad_f32_t *out)
 {
-    if (cfg == NULL || out == NULL) {
-        return false;
-    }
+    if (cfg == NULL || out == NULL) return false;
 
-    /* Default to unity bypass on any error path */
     out->b0 = 1.0f;
     out->b1 = 0.0f;
     out->b2 = 0.0f;
     out->a1_neg = 0.0f;
     out->a2_neg = 0.0f;
 
-    if (!isfinite(fs_hz) || fs_hz <= 0.0f) {
-        return false;
-    }
-    if (!cfg->enabled || cfg->type == SP1_PEQ_BYPASS) {
-        return true;
-    }
-    if (!isfinite(cfg->freq_hz) || !isfinite(cfg->gain_db) || !isfinite(cfg->q)) {
-        return false;
-    }
-    if (cfg->q <= 0.0f || cfg->freq_hz <= 0.0f || cfg->freq_hz >= 0.5f * fs_hz) {
-        return false;
-    }
+    if (!isfinite(fs_hz) || fs_hz <= 0.0f) return false;
+    if (!cfg->enabled || cfg->type == SP1_PEQ_BYPASS) return true;
+    if (!isfinite(cfg->freq_hz) || !isfinite(cfg->gain_db) || !isfinite(cfg->q)) return false;
+    if (cfg->q <= 0.0f || cfg->freq_hz <= 0.0f || cfg->freq_hz >= 0.5f * fs_hz) return false;
 
     const double fs = (double)fs_hz;
-    const double max_fc = 0.495 * fs;
-    const double fc = sp1_clampd((double)cfg->freq_hz, 10.0, max_fc);
+    const double fc = sp1_clampd((double)cfg->freq_hz, 10.0, 0.495 * fs);
     const double gain_db = sp1_clampd((double)cfg->gain_db, -24.0, 24.0);
     const double q = sp1_clampd((double)cfg->q, 0.1, 20.0);
 
@@ -153,12 +51,8 @@ bool sp1_peq_design_biquad(const sp1_peq_band_cfg_t *cfg, float fs_hz,
     const double alpha = sin_w0 / (2.0 * q);
     const double A = pow(10.0, gain_db / 40.0);
 
-    double b0 = 1.0;
-    double b1 = 0.0;
-    double b2 = 0.0;
-    double a0 = 1.0;
-    double a1 = 0.0;
-    double a2 = 0.0;
+    double b0 = 1.0, b1 = 0.0, b2 = 0.0;
+    double a0 = 1.0, a1 = 0.0, a2 = 0.0;
 
     switch (cfg->type) {
     case SP1_PEQ_PEAKING:
@@ -169,54 +63,47 @@ bool sp1_peq_design_biquad(const sp1_peq_band_cfg_t *cfg, float fs_hz,
         a1 = -2.0 * cos_w0;
         a2 = 1.0 - alpha / A;
         break;
-
     case SP1_PEQ_LOW_SHELF: {
-        const double two_sqrt_a_alpha = 2.0 * sqrt(A) * alpha;
-        b0 = A * ((A + 1.0) - (A - 1.0) * cos_w0 + two_sqrt_a_alpha);
+        const double k = 2.0 * sqrt(A) * alpha;
+        b0 = A * ((A + 1.0) - (A - 1.0) * cos_w0 + k);
         b1 = 2.0 * A * ((A - 1.0) - (A + 1.0) * cos_w0);
-        b2 = A * ((A + 1.0) - (A - 1.0) * cos_w0 - two_sqrt_a_alpha);
-        a0 = (A + 1.0) + (A - 1.0) * cos_w0 + two_sqrt_a_alpha;
+        b2 = A * ((A + 1.0) - (A - 1.0) * cos_w0 - k);
+        a0 = (A + 1.0) + (A - 1.0) * cos_w0 + k;
         a1 = -2.0 * ((A - 1.0) + (A + 1.0) * cos_w0);
-        a2 = (A + 1.0) + (A - 1.0) * cos_w0 - two_sqrt_a_alpha;
+        a2 = (A + 1.0) + (A - 1.0) * cos_w0 - k;
         break;
     }
-
     case SP1_PEQ_HIGH_SHELF: {
-        const double two_sqrt_a_alpha = 2.0 * sqrt(A) * alpha;
-        b0 = A * ((A + 1.0) + (A - 1.0) * cos_w0 + two_sqrt_a_alpha);
+        const double k = 2.0 * sqrt(A) * alpha;
+        b0 = A * ((A + 1.0) + (A - 1.0) * cos_w0 + k);
         b1 = -2.0 * A * ((A - 1.0) + (A + 1.0) * cos_w0);
-        b2 = A * ((A + 1.0) + (A - 1.0) * cos_w0 - two_sqrt_a_alpha);
-        a0 = (A + 1.0) - (A - 1.0) * cos_w0 + two_sqrt_a_alpha;
+        b2 = A * ((A + 1.0) + (A - 1.0) * cos_w0 - k);
+        a0 = (A + 1.0) - (A - 1.0) * cos_w0 + k;
         a1 = 2.0 * ((A - 1.0) - (A + 1.0) * cos_w0);
-        a2 = (A + 1.0) - (A - 1.0) * cos_w0 - two_sqrt_a_alpha;
+        a2 = (A + 1.0) - (A - 1.0) * cos_w0 - k;
         break;
     }
-
     case SP1_PEQ_LOW_PASS:
         b0 = (1.0 - cos_w0) * 0.5;
         b1 = 1.0 - cos_w0;
-        b2 = (1.0 - cos_w0) * 0.5;
+        b2 = b0;
         a0 = 1.0 + alpha;
         a1 = -2.0 * cos_w0;
         a2 = 1.0 - alpha;
         break;
-
     case SP1_PEQ_HIGH_PASS:
         b0 = (1.0 + cos_w0) * 0.5;
         b1 = -(1.0 + cos_w0);
-        b2 = (1.0 + cos_w0) * 0.5;
+        b2 = b0;
         a0 = 1.0 + alpha;
         a1 = -2.0 * cos_w0;
         a2 = 1.0 - alpha;
         break;
-
     default:
         return false;
     }
 
-    if (fabs(a0) < 1.0e-18 || !isfinite(a0)) {
-        return false;
-    }
+    if (fabs(a0) < 1.0e-18 || !isfinite(a0)) return false;
 
     const double inv_a0 = 1.0 / a0;
     const float fb0 = (float)(b0 * inv_a0);
@@ -226,7 +113,12 @@ bool sp1_peq_design_biquad(const sp1_peq_band_cfg_t *cfg, float fs_hz,
     const float fa2_neg = (float)(-a2 * inv_a0);
 
     if (!isfinite(fb0) || !isfinite(fb1) || !isfinite(fb2) ||
-        !isfinite(fa1_neg) || !isfinite(fa2_neg)) {
+        !isfinite(fa1_neg) || !isfinite(fa2_neg)) return false;
+
+    // jury stability check: |a2| < 1 and 1 + a1 + a2 > 0 and 1 - a1 + a2 > 0
+    const float a1_n = -fa1_neg;
+    const float a2_n = -fa2_neg;
+    if (fabsf(a2_n) >= 0.999999f || (1.0f + a1_n + a2_n) <= 0.0f || (1.0f - a1_n + a2_n) <= 0.0f) {
         return false;
     }
 
@@ -238,45 +130,10 @@ bool sp1_peq_design_biquad(const sp1_peq_band_cfg_t *cfg, float fs_hz,
     return true;
 }
 
-static inline float sp1_process_peq_bank(const sp1_biquad_f32_t bq[SP1_PEQ_MAX_BANDS],
-                                         float d1[SP1_PEQ_MAX_BANDS][2],
-                                         float d2[SP1_PEQ_MAX_BANDS][2],
-                                         const uint8_t mask[SP1_PEQ_MAX_BANDS],
-                                         float preamp_lin,
-                                         float x,
-                                         uint32_t ch)
-{
-    float acc = x * preamp_lin;
-    for (uint32_t b = 0U; b < SP1_PEQ_MAX_BANDS; b++) {
-        if (mask[b] == 0U) {
-            continue;
-        }
-        const float b0 = bq[b].b0;
-        const float b1 = bq[b].b1;
-        const float b2 = bq[b].b2;
-        const float a1_neg = bq[b].a1_neg;
-        const float a2_neg = bq[b].a2_neg;
-        float s1 = d1[b][ch];
-        float s2 = d2[b][ch];
-
-        const float y = b0 * acc + s1;
-        s1 = sp1_flush_denormal(b1 * acc + a1_neg * y + s2);
-        s2 = sp1_flush_denormal(b2 * acc + a2_neg * y);
-
-        d1[b][ch] = s1;
-        d2[b][ch] = s2;
-        acc = y;
-    }
-    return acc;
-}
-
 void sp1_dsp_init(sp1_dsp_pipeline_t *p)
 {
-    if (p == NULL) {
-        return;
-    }
+    if (!p) return;
     memset(p, 0, sizeof(*p));
-
     for (uint32_t b = 0U; b < SP1_PEQ_MAX_BANDS; b++) {
         p->peq_bq[b].b0 = 1.0f;
         p->peq_bq_prev[b].b0 = 1.0f;
@@ -284,8 +141,6 @@ void sp1_dsp_init(sp1_dsp_pipeline_t *p)
     p->peq_preamp_lin = 1.0f;
     p->peq_preamp_prev_lin = 1.0f;
     p->bypass_wet = 1.0f;
-    p->bypass_target = false;
-    p->bypass_ramping = false;
     p->digital_trim_target = 1.0f;
     p->digital_trim_cur = 1.0f;
     p->rng_state = 0x5EED1234U;
@@ -294,23 +149,18 @@ void sp1_dsp_init(sp1_dsp_pipeline_t *p)
 
 void sp1_dsp_set_peq_profile(sp1_dsp_pipeline_t *p, const sp1_peq_profile_t *prof)
 {
-    if (p == NULL || prof == NULL) {
-        return;
-    }
-
+    if (!p || !prof) return;
     sp1_biquad_f32_t new_bq[SP1_PEQ_MAX_BANDS];
     uint8_t new_mask[SP1_PEQ_MAX_BANDS];
     for (uint32_t b = 0U; b < SP1_PEQ_MAX_BANDS; b++) {
         const sp1_peq_band_cfg_t *cfg = &prof->bands[b];
         if (cfg->enabled && cfg->type != SP1_PEQ_BYPASS &&
             sp1_peq_design_biquad(cfg, (float)SP1_SAMPLE_RATE_HZ, &new_bq[b])) {
-            new_mask[b] = 1U;
+            const sp1_biquad_f32_t *bq = &new_bq[b];
+            const bool unity = bq->b0 == 1.0f && bq->b1 == -bq->a1_neg && bq->b2 == -bq->a2_neg;
+            new_mask[b] = (uint8_t)!unity;
         } else {
-            new_bq[b].b0 = 1.0f;
-            new_bq[b].b1 = 0.0f;
-            new_bq[b].b2 = 0.0f;
-            new_bq[b].a1_neg = 0.0f;
-            new_bq[b].a2_neg = 0.0f;
+            new_bq[b] = (sp1_biquad_f32_t){ 1.0f, 0.0f, 0.0f, 0.0f, 0.0f };
             new_mask[b] = 0U;
         }
     }
@@ -320,7 +170,6 @@ void sp1_dsp_set_peq_profile(sp1_dsp_pipeline_t *p, const sp1_peq_profile_t *pro
     const float new_preamp_lin = (float)pow(10.0, preamp_db / 20.0);
 
     if (!p->has_profile) {
-        /* Cold start: install immediately so initial steady-state has no fade lag */
         memcpy(p->peq_bq, new_bq, sizeof(new_bq));
         memcpy(p->peq_active_mask, new_mask, sizeof(new_mask));
         memset(p->peq_d1, 0, sizeof(p->peq_d1));
@@ -334,7 +183,6 @@ void sp1_dsp_set_peq_profile(sp1_dsp_pipeline_t *p, const sp1_peq_profile_t *pro
         return;
     }
 
-    /* Live profile switch: move active bank to prev and raised-cosine crossfade */
     memcpy(p->peq_bq_prev, p->peq_bq, sizeof(p->peq_bq));
     memcpy(p->peq_d1_prev, p->peq_d1, sizeof(p->peq_d1));
     memcpy(p->peq_d2_prev, p->peq_d2, sizeof(p->peq_d2));
@@ -349,18 +197,12 @@ void sp1_dsp_set_peq_profile(sp1_dsp_pipeline_t *p, const sp1_peq_profile_t *pro
 
     p->profile_xfading = true;
     p->profile_xfade_pos = 0U;
-
     sp1_dsp_set_bypass(p, prof->global_bypass);
 }
 
 void sp1_dsp_set_bypass(sp1_dsp_pipeline_t *p, bool bypass)
 {
-    if (p == NULL) {
-        return;
-    }
-    if (bypass == p->bypass_target && !p->bypass_ramping) {
-        return;
-    }
+    if (!p || (bypass == p->bypass_target && !p->bypass_ramping)) return;
     p->bypass_target = bypass;
     p->bypass_ramp_start = p->bypass_wet;
     p->bypass_ramp_end = bypass ? 0.0f : 1.0f;
@@ -370,12 +212,8 @@ void sp1_dsp_set_bypass(sp1_dsp_pipeline_t *p, bool bypass)
 
 void sp1_dsp_set_digital_trim(sp1_dsp_pipeline_t *p, float linear_gain)
 {
-    if (p == NULL) {
-        return;
-    }
-    if (!isfinite(linear_gain)) {
-        linear_gain = 0.0f;
-    }
+    if (!p) return;
+    if (!isfinite(linear_gain)) linear_gain = 0.0f;
     const float target = sp1_clampf(linear_gain, 0.0f, 1.0f);
     p->digital_trim_target = target;
     if (fabsf(target - p->digital_trim_cur) < 1.0e-7f) {
@@ -388,128 +226,65 @@ void sp1_dsp_set_digital_trim(sp1_dsp_pipeline_t *p, float linear_gain)
     p->digital_trim_step = (target - p->digital_trim_cur) / (float)SP1_XFADE_FRAMES;
 }
 
-static inline int32_t sp1_float_to_i24(float x, bool apply_dither, uint32_t *rng_state)
-{
-    float scaled = x * SP1_I2S_FULL_SCALE_POS;
-    if (apply_dither) {
-        scaled += sp1_tpdf_lsb(rng_state);
-    }
-    if (scaled >= SP1_I2S_FULL_SCALE_POS) {
-        return 8388607;
-    }
-    if (scaled <= SP1_I2S_FULL_SCALE_NEG) {
-        return -8388608;
-    }
-#if defined(__ARM_ARCH_7EM__) && defined(__ARM_FP)
-    int32_t r;
-    __asm__ volatile("vcvtr.s32.f32 %0, %1" : "=t"(r) : "t"(scaled));
-    return r;
-#else
-    return (int32_t)lrintf(scaled);
-#endif
-}
-
 void sp1_dsp_process_stereo_block(sp1_dsp_pipeline_t *p,
                                   const float *in_lr,
                                   int32_t *out_i2s_lr,
                                   size_t frames)
 {
-    if (p == NULL || in_lr == NULL || out_i2s_lr == NULL || frames == 0U) {
-        return;
-    }
+    if (p == NULL || in_lr == NULL || out_i2s_lr == NULL || frames == 0U) return;
 
-    /* Fast steady-state path: no bypass ramp, no profile xfade, no trim ramp */
+    // fast steady-state path
     if (!p->bypass_ramping && !p->profile_xfading && p->digital_trim_rem == 0U) {
         if (p->bypass_target && p->bypass_wet == 0.0f && p->digital_trim_cur == 1.0f) {
-            /* Bit-transparent unity bypass (zero PEQ, zero soft-clip, zero dither) */
             for (size_t i = 0U; i < frames; i++) {
-                const float xl = sp1_sanitize_sample(in_lr[2U * i]);
-                const float xr = sp1_sanitize_sample(in_lr[2U * i + 1U]);
-                out_i2s_lr[2U * i] = sp1_float_to_i24(xl, false, &p->rng_state);
-                out_i2s_lr[2U * i + 1U] = sp1_float_to_i24(xr, false, &p->rng_state);
+                out_i2s_lr[2U * i] = sp1_float_to_i24(sp1_sanitize_sample(in_lr[2U * i]), false, &p->rng_state);
+                out_i2s_lr[2U * i + 1U] = sp1_float_to_i24(sp1_sanitize_sample(in_lr[2U * i + 1U]), false, &p->rng_state);
             }
             return;
         }
 
         if (!p->bypass_target && p->bypass_wet == 1.0f && frames <= SP1_BLOCK_FRAMES) {
-            /* Register-hoisted CMSIS-DSP-style band-major DF2T processing */
             float buf_l[SP1_BLOCK_FRAMES];
             float buf_r[SP1_BLOCK_FRAMES];
             const float preamp = p->peq_preamp_lin;
             const float trim = p->digital_trim_cur;
 
+            uint32_t over = 0U;
             for (size_t i = 0U; i < frames; i++) {
-                buf_l[i] = sp1_sanitize_sample(in_lr[2U * i]) * preamp;
-                buf_r[i] = sp1_sanitize_sample(in_lr[2U * i + 1U]) * preamp;
+                over |= sp1_peq_over(in_lr[2U * i], in_lr[2U * i + 1U], 4.0f);
+            }
+            if ((over >> 31) == 0U) {
+                for (size_t i = 0U; i < frames; i++) {
+                    buf_l[i] = in_lr[2U * i] * preamp;
+                    buf_r[i] = in_lr[2U * i + 1U] * preamp;
+                }
+            } else {
+                for (size_t i = 0U; i < frames; i++) {
+                    buf_l[i] = sp1_sanitize_sample(in_lr[2U * i]) * preamp;
+                    buf_r[i] = sp1_sanitize_sample(in_lr[2U * i + 1U]) * preamp;
+                }
             }
 
             for (uint32_t b = 0U; b < SP1_PEQ_MAX_BANDS; b++) {
-                if (p->peq_active_mask[b] == 0U) {
-                    continue;
-                }
-                const float b0 = p->peq_bq[b].b0;
-                const float b1 = p->peq_bq[b].b1;
-                const float b2 = p->peq_bq[b].b2;
-                const float a1_neg = p->peq_bq[b].a1_neg;
-                const float a2_neg = p->peq_bq[b].a2_neg;
-
-                float s1l = p->peq_d1[b][0];
-                float s2l = p->peq_d2[b][0];
-                float s1r = p->peq_d1[b][1];
-                float s2r = p->peq_d2[b][1];
-
-                for (size_t i = 0U; i + 1U < frames; i += 2U) {
-                    const float xl0 = buf_l[i];
-                    const float yl0 = b0 * xl0 + s1l;
-                    s1l = b1 * xl0 + a1_neg * yl0 + s2l;
-                    s2l = b2 * xl0 + a2_neg * yl0;
-                    buf_l[i] = yl0;
-
-                    const float xl1 = buf_l[i + 1U];
-                    const float yl1 = b0 * xl1 + s1l;
-                    s1l = b1 * xl1 + a1_neg * yl1 + s2l;
-                    s2l = b2 * xl1 + a2_neg * yl1;
-                    buf_l[i + 1U] = yl1;
-
-                    const float xr0 = buf_r[i];
-                    const float yr0 = b0 * xr0 + s1r;
-                    s1r = b1 * xr0 + a1_neg * yr0 + s2r;
-                    s2r = b2 * xr0 + a2_neg * yr0;
-                    buf_r[i] = yr0;
-
-                    const float xr1 = buf_r[i + 1U];
-                    const float yr1 = b0 * xr1 + s1r;
-                    s1r = b1 * xr1 + a1_neg * yr1 + s2r;
-                    s2r = b2 * xr1 + a2_neg * yr1;
-                    buf_r[i + 1U] = yr1;
-                }
-                if ((frames & 1U) != 0U) {
-                    const size_t i = frames - 1U;
-                    const float xl = buf_l[i];
-                    const float yl = b0 * xl + s1l;
-                    s1l = b1 * xl + a1_neg * yl + s2l;
-                    s2l = b2 * xl + a2_neg * yl;
-                    buf_l[i] = yl;
-
-                    const float xr = buf_r[i];
-                    const float yr = b0 * xr + s1r;
-                    s1r = b1 * xr + a1_neg * yr + s2r;
-                    s2r = b2 * xr + a2_neg * yr;
-                    buf_r[i] = yr;
-                }
-
-                p->peq_d1[b][0] = sp1_flush_denormal(s1l);
-                p->peq_d2[b][0] = sp1_flush_denormal(s2l);
-                p->peq_d1[b][1] = sp1_flush_denormal(s1r);
-                p->peq_d2[b][1] = sp1_flush_denormal(s2r);
+                if (p->peq_active_mask[b] == 0U) continue;
+                sp1_peq_band_block_2x(&p->peq_bq[b], buf_l, buf_r,
+                                      &p->peq_d1[b][0], &p->peq_d2[b][0],
+                                      &p->peq_d1[b][1], &p->peq_d2[b][1],
+                                      frames);
             }
 
+            uint32_t rng = p->rng_state;
             for (size_t i = 0U; i < frames; i++) {
-                const float out_l = sp1_soft_ceiling(buf_l[i] * trim);
-                const float out_r = sp1_soft_ceiling(buf_r[i] * trim);
-                out_i2s_lr[2U * i] = sp1_float_to_i24(out_l, true, &p->rng_state);
-                out_i2s_lr[2U * i + 1U] = sp1_float_to_i24(out_r, true, &p->rng_state);
+                float l = buf_l[i] * trim;
+                float r = buf_r[i] * trim;
+                if ((sp1_peq_over(l, r, SP1_SOFT_KNEE_START) >> 31) != 0U) {
+                    l = sp1_soft_ceiling(l);
+                    r = sp1_soft_ceiling(r);
+                }
+                out_i2s_lr[2U * i] = sp1_float_to_i24(l, true, &rng);
+                out_i2s_lr[2U * i + 1U] = sp1_float_to_i24(r, true, &rng);
             }
+            p->rng_state = rng;
             return;
         }
     }
@@ -518,12 +293,10 @@ void sp1_dsp_process_stereo_block(sp1_dsp_pipeline_t *p,
         const float xl = sp1_sanitize_sample(in_lr[2U * i]);
         const float xr = sp1_sanitize_sample(in_lr[2U * i + 1U]);
 
-        /* Advance bypass ramp */
         float wet = p->bypass_wet;
         if (p->bypass_ramping) {
-            const float w = sp1_xfade_weight(p->bypass_ramp_pos);
+            const float w = sp1_xfade_weight(p->bypass_ramp_pos++);
             wet = p->bypass_ramp_start + (p->bypass_ramp_end - p->bypass_ramp_start) * w;
-            p->bypass_ramp_pos++;
             if (p->bypass_ramp_pos >= SP1_XFADE_FRAMES) {
                 wet = p->bypass_ramp_end;
                 p->bypass_ramping = false;
@@ -531,26 +304,19 @@ void sp1_dsp_process_stereo_block(sp1_dsp_pipeline_t *p,
             p->bypass_wet = wet;
         }
 
-        /* Advance digital trim ramp */
         float trim = p->digital_trim_cur;
         if (p->digital_trim_rem > 0U) {
             trim += p->digital_trim_step;
-            p->digital_trim_rem--;
-            if (p->digital_trim_rem == 0U) {
-                trim = p->digital_trim_target;
-            }
+            if (--p->digital_trim_rem == 0U) trim = p->digital_trim_target;
             p->digital_trim_cur = trim;
         }
 
-        /* Compute wet path */
-        float yl = xl;
-        float yr = xr;
+        float yl = xl, yr = xr;
         if (wet > 0.0f || p->profile_xfading) {
             yl = sp1_process_peq_bank(p->peq_bq, p->peq_d1, p->peq_d2,
                                       p->peq_active_mask, p->peq_preamp_lin, xl, 0U);
             yr = sp1_process_peq_bank(p->peq_bq, p->peq_d1, p->peq_d2,
                                       p->peq_active_mask, p->peq_preamp_lin, xr, 1U);
-
             if (p->profile_xfading) {
                 const float yl_prev = sp1_process_peq_bank(
                     p->peq_bq_prev, p->peq_d1_prev, p->peq_d2_prev,
@@ -558,32 +324,21 @@ void sp1_dsp_process_stereo_block(sp1_dsp_pipeline_t *p,
                 const float yr_prev = sp1_process_peq_bank(
                     p->peq_bq_prev, p->peq_d1_prev, p->peq_d2_prev,
                     p->peq_prev_mask, p->peq_preamp_prev_lin, xr, 1U);
-                const float w = sp1_xfade_weight(p->profile_xfade_pos);
+                const float w = sp1_xfade_weight(p->profile_xfade_pos++);
                 yl = yl_prev + (yl - yl_prev) * w;
                 yr = yr_prev + (yr - yr_prev) * w;
-                p->profile_xfade_pos++;
-                if (p->profile_xfade_pos >= SP1_XFADE_FRAMES) {
-                    p->profile_xfading = false;
-                }
+                if (p->profile_xfade_pos >= SP1_XFADE_FRAMES) p->profile_xfading = false;
             }
         }
 
-        /* Wet/dry mix */
-        float out_l = xl + (yl - xl) * wet;
-        float out_r = xr + (yr - xr) * wet;
-
-        /* Apply digital fine volume trim */
-        out_l *= trim;
-        out_r *= trim;
-
-        /* Transparent soft ceiling above 0.95 (exact identity below 0.95) */
+        float out_l = (xl + (yl - xl) * wet) * trim;
+        float out_r = (xr + (yr - xr) * wet) * trim;
         const bool is_unity_dry = (!p->bypass_ramping && p->bypass_target &&
                                    wet == 0.0f && trim == 1.0f);
-        if (!is_unity_dry) {
+        if (!is_unity_dry && (sp1_peq_over(out_l, out_r, SP1_SOFT_KNEE_START) >> 31) != 0U) {
             out_l = sp1_soft_ceiling(out_l);
             out_r = sp1_soft_ceiling(out_r);
         }
-
         out_i2s_lr[2U * i] = sp1_float_to_i24(out_l, !is_unity_dry, &p->rng_state);
         out_i2s_lr[2U * i + 1U] = sp1_float_to_i24(out_r, !is_unity_dry, &p->rng_state);
     }

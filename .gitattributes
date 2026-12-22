@@ -1,0 +1,4 @@
+/cli/lua/fennel.lua linguist-vendored
+/plots/* linguist-generated
+/dist/* linguist-generated
+/fw/patches/* linguist-vendored

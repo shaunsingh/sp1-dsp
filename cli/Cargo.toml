@@ -1,0 +1,63 @@
+[package]
+name = "spcli"
+version = "0.1.0"
+edition = "2024"
+description = "host cli and programmable fennel config for sp-1 dac"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+hidapi = { version = "2", default-features = false, features = ["macos-shared-device"] }
+mlua = { version = "0.12", features = ["luajit", "vendored", "serde"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serialport = { version = "4", default-features = false }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+
+cast_lossless = "allow"
+cast_possible_truncation = "allow"
+cast_possible_wrap = "allow"
+cast_precision_loss = "allow"
+cast_sign_loss = "allow"
+doc_markdown = "allow"
+many_single_char_names = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+must_use_candidate = "allow"
+similar_names = "allow"
+too_many_lines = "allow"
+unreadable_literal = "allow"
+
+allow_attributes = "warn"
+allow_attributes_without_reason = "warn"
+clone_on_ref_ptr = "warn"
+dbg_macro = "warn"
+deref_by_slicing = "warn"
+float_cmp_const = "warn"
+fn_to_numeric_cast_any = "warn"
+get_unwrap = "warn"
+if_then_some_else_none = "warn"
+infinite_loop = "warn"
+iter_over_hash_type = "warn"
+lossy_float_literal = "warn"
+mem_forget = "warn"
+needless_raw_strings = "warn"
+panic_in_result_fn = "warn"
+pathbuf_init_then_push = "warn"
+rc_buffer = "warn"
+redundant_clone = "warn"
+redundant_type_annotations = "warn"
+ref_patterns = "warn"
+shadow_same = "warn"
+str_to_string = "warn"
+string_lit_chars_any = "warn"
+todo = "warn"
+try_err = "warn"
+undocumented_unsafe_blocks = "warn"
+unimplemented = "warn"
+unused_result_ok = "warn"

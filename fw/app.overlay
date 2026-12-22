@@ -1,0 +1,63 @@
+#include <zephyr/dt-bindings/usb/audio.h>
+
+/ {
+	hid_dev_0: hid_dev_0 {
+		compatible = "zephyr,hid-device";
+		label = "WALKPLAY_HID";
+		protocol-code = "none";
+		in-report-size = <64>;
+		in-polling-period-us = <1000>;
+		out-report-size = <64>;
+		out-polling-period-us = <1000>;
+	};
+
+	uac2_dac: usb_audio2 {
+		compatible = "zephyr,uac2";
+		status = "okay";
+		full-speed;
+		audio-function = <AUDIO_FUNCTION_HEADSET>;
+
+		uac_clock: clock {
+			compatible = "zephyr,uac2-clock-source";
+			clock-type = "internal-fixed";
+			frequency-control = "read-only";
+			sampling-frequencies = <48000>;
+		};
+
+		usb_in: usb_in {
+			compatible = "zephyr,uac2-input-terminal";
+			clock-source = <&uac_clock>;
+			terminal-type = <USB_TERMINAL_STREAMING>;
+			front-left;
+			front-right;
+		};
+
+		fu_out: fu_out {
+			compatible = "zephyr,uac2-feature-unit";
+			data-source = <&usb_in>;
+			mute-control = "host-programmable";
+			volume-control = "host-programmable";
+		};
+
+		hp_out: hp_out {
+			compatible = "zephyr,uac2-output-terminal";
+			data-source = <&fu_out>;
+			clock-source = <&uac_clock>;
+			terminal-type = <OUTPUT_TERMINAL_HEADPHONES>;
+		};
+
+		as_play: as_play {
+			compatible = "zephyr,uac2-audio-streaming";
+			linked-terminal = <&usb_in>;
+			subslot-size = <3>;
+			bit-resolution = <24>;
+			adaptive;
+		};
+	};
+};
+
+&zephyr_udc0 {
+	cdc_acm_uart0: cdc_acm_uart0 {
+		compatible = "zephyr,cdc-acm-uart";
+	};
+};

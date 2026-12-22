@@ -1,6 +1,8 @@
-.DS_Store
+build/
+*.o
+*.a
+*.so
+*.tmp
 __pycache__/
 *.pyc
-*.pyo
-*.o
-*.d
+.DS_Store
