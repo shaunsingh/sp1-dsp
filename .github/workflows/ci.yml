@@ -36,6 +36,7 @@ jobs:
       - name: SciPy and Hypothesis oracles
         run: |
           python3 verify/oracle.py
+          python3 verify/prop.py
           python3 verify/atmos.py
           python3 verify/spatial.py
           python3 verify/loudness.py
@@ -62,7 +63,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends git cmake ninja-build gperf ccache dfu-util \
-            device-tree-compiler wget xz-utils file make gcc gcc-multilib g++-multilib libsdl2-dev \
+            device-tree-compiler wget xz-utils file make gcc \
             python3-dev python3-pip python3-setuptools python3-wheel python3-venv libmagic1
       - name: Setup zephyr v4.3.1 & sdk 0.17.4
         run: |
@@ -83,7 +84,7 @@ jobs:
           set -euo pipefail
           export ZEPHYR_BASE="$HOME/zephyr-ws/zephyr"
           export ZEPHYR_SDK_INSTALL_DIR="$HOME/zephyr-sdk-0.17.4"
-          west build -p always -b sp1/nrf52840 fw -d build-fw
+          (cd "$HOME/zephyr-ws" && west build -p always -b sp1/nrf52840 "$GITHUB_WORKSPACE/fw" -d "$GITHUB_WORKSPACE/build-fw")
           mkdir -p out
           cp build-fw/zephyr/zephyr.bin build-fw/zephyr/zephyr.elf build-fw/zephyr/zephyr.hex out/
       - name: Unicorn M4F boot check

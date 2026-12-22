@@ -15,6 +15,7 @@ Loads the compiled shared library libsp1_loudness.so and verifies:
 import ctypes
 import json
 import os
+import subprocess
 import sys
 import numpy as np
 from scipy.interpolate import PchipInterpolator
@@ -194,9 +195,26 @@ def measure_ir_mag_db(lib, mode, vol_db, freqs, ref_spl=80.0, n_fft=16384):
     return np.interp(freqs, fft_freqs, mag_db), preamp.value, lib.sp1_loudness_get_peak_boost_db(ctypes.byref(s))
 
 
+def build_shared_lib(root):
+    so_path = os.path.join(root, "build", "libsp1_loudness.so")
+    os.makedirs(os.path.dirname(so_path), exist_ok=True)
+    subprocess.run(
+        [
+            "gcc", "-std=c11", "-O2", "-shared", "-fPIC",
+            "-Wall", "-Wextra", "-Werror",
+            f"-I{os.path.join(root, 'dsp')}",
+            f"-I{os.path.join(root, 'data')}",
+            os.path.join(root, "dsp", "loudness.c"),
+            "-lm", "-o", so_path,
+        ],
+        check=True,
+    )
+    return so_path
+
+
 def main():
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    so_path = os.path.join(root, "build", "libsp1_loudness.so")
+    so_path = build_shared_lib(root)
     lib = load_lib(so_path)
 
     print("=== Tier 2: Float64 ISO 226:2023 Differential Oracle ===")
