@@ -1,9 +1,9 @@
 #include "ui.h"
+#include "btn.h"
 #include "safety.h"
 
 #include <errno.h>
 #include <zephyr/device.h>
-#include <zephyr/drivers/adc.h>
 #include <zephyr/drivers/gpio.h>
 #include <zephyr/drivers/pwm.h>
 #include <zephyr/init.h>
@@ -201,84 +201,82 @@ void sp1_leds_clear(void)
 // function+t4 3s  -> software dfu entry
 // function 3s     -> clean system_off power-down
 
-static const struct adc_dt_spec adc_chs[7] = {
-	ADC_DT_SPEC_GET_BY_IDX(DT_PATH(zephyr_user), 0), // ladder1: play + t1..t4
-	ADC_DT_SPEC_GET_BY_IDX(DT_PATH(zephyr_user), 1), // ladder2: vol+/-, prev/next
-	ADC_DT_SPEC_GET_BY_IDX(DT_PATH(zephyr_user), 2), // fader 1
-	ADC_DT_SPEC_GET_BY_IDX(DT_PATH(zephyr_user), 3), // fader 2
-	ADC_DT_SPEC_GET_BY_IDX(DT_PATH(zephyr_user), 4), // fader 3
-	ADC_DT_SPEC_GET_BY_IDX(DT_PATH(zephyr_user), 5), // fader 4
-	ADC_DT_SPEC_GET_BY_IDX(DT_PATH(zephyr_user), 6), // vbatt
+// direct polled saadc channel inputs matching sp1.dts (ain0/1/3/6/2/7/4)
+static const uint32_t saadc_pselp[7] = {
+	SAADC_CH_PSELP_PSELP_AnalogInput0, // ladder1: play + t1..t4
+	SAADC_CH_PSELP_PSELP_AnalogInput1, // ladder2: vol+/-, prev/next
+	SAADC_CH_PSELP_PSELP_AnalogInput3, // fader 1
+	SAADC_CH_PSELP_PSELP_AnalogInput6, // fader 2
+	SAADC_CH_PSELP_PSELP_AnalogInput2, // fader 3
+	SAADC_CH_PSELP_PSELP_AnalogInput7, // fader 4
+	SAADC_CH_PSELP_PSELP_AnalogInput4, // vbatt
 };
 
-enum l1_btn { L1_NONE = 0, L1_PLAY, L1_T1, L1_T2, L1_T3, L1_T4 };
-enum l2_btn { L2_NONE = 0, L2_VOL_UP, L2_VOL_DN, L2_NEXT, L2_PREV };
-
 static const sp1_ui_ops_t *g_ops;
-static int16_t g_raw_adc[7];
+static int16_t g_raw_adc[7] __aligned(4);
 static bool g_faders_unlocked; // default locked so autoeq curves are pocket-safe
-static enum l1_btn g_l1_prev = L1_NONE;
-static enum l2_btn g_l2_prev = L2_NONE;
-static uint32_t g_fn_down_ms;
-static bool g_fn_was_down;
+static sp1_btn_state_t g_btn;
 static uint32_t g_vol_bar_until_ms;
 
-static enum l1_btn decode_l1(int16_t mv)
+static bool saadc_wait_event(volatile uint32_t *evt, uint32_t timeout_us)
 {
-	// wide drift-tolerant bands for single-ladder track + play buttons
-	if (mv > 2800) {
-		return L1_NONE;
+	for (uint32_t i = 0U; i < timeout_us; i += 10U) {
+		if (*evt) {
+			return true;
+		}
+		k_busy_wait(10);
 	}
-	if (mv > 2200) {
-		return L1_PLAY;
-	}
-	if (mv > 1650) {
-		return L1_T1;
-	}
-	if (mv > 1150) {
-		return L1_T2;
-	}
-	if (mv > 650) {
-		return L1_T3;
-	}
-	return L1_T4;
+	return *evt != 0U;
 }
 
-static enum l2_btn decode_l2(int16_t mv)
+static void saadc_hw_init(void)
 {
-	if (mv > 2800) {
-		return L2_NONE;
+	NVIC_DisableIRQ(SAADC_IRQn);
+	NRF_SAADC->INTENCLR = 0xFFFFFFFFU;
+	NRF_SAADC->ENABLE = 0U;
+	NRF_SAADC->RESOLUTION = SAADC_RESOLUTION_VAL_12bit;
+	NRF_SAADC->OVERSAMPLE = SAADC_OVERSAMPLE_OVERSAMPLE_Bypass;
+	NRF_SAADC->SAMPLERATE = SAADC_SAMPLERATE_MODE_Task;
+
+	const uint32_t ch_cfg =
+		(SAADC_CH_CONFIG_RESP_Bypass << SAADC_CH_CONFIG_RESP_Pos) |
+		(SAADC_CH_CONFIG_RESN_Bypass << SAADC_CH_CONFIG_RESN_Pos) |
+		(SAADC_CH_CONFIG_GAIN_Gain1_6 << SAADC_CH_CONFIG_GAIN_Pos) |
+		(SAADC_CH_CONFIG_REFSEL_Internal << SAADC_CH_CONFIG_REFSEL_Pos) |
+		(SAADC_CH_CONFIG_TACQ_20us << SAADC_CH_CONFIG_TACQ_Pos) |
+		(SAADC_CH_CONFIG_MODE_SE << SAADC_CH_CONFIG_MODE_Pos) |
+		(SAADC_CH_CONFIG_BURST_Disabled << SAADC_CH_CONFIG_BURST_Pos);
+
+	for (size_t i = 0; i < 7U; i++) {
+		NRF_SAADC->CH[i].PSELP = saadc_pselp[i];
+		NRF_SAADC->CH[i].PSELN = SAADC_CH_PSELN_PSELN_NC;
+		NRF_SAADC->CH[i].CONFIG = ch_cfg;
 	}
-	if (mv > 2100) {
-		return L2_VOL_UP;
-	}
-	if (mv > 1400) {
-		return L2_VOL_DN;
-	}
-	if (mv > 750) {
-		return L2_NEXT;
-	}
-	return L2_PREV;
+	NRF_SAADC->CH[7].PSELP = SAADC_CH_PSELP_PSELP_NC;
+	NRF_SAADC->CH[7].PSELN = SAADC_CH_PSELN_PSELN_NC;
 }
 
 static void read_all_adc(void)
 {
-	for (size_t i = 0; i < ARRAY_SIZE(adc_chs); i++) {
-		int16_t sample = 0;
-		struct adc_sequence seq = {
-			.buffer = &sample,
-			.buffer_size = sizeof(sample),
-		};
+	// polled scan avoids nrfx_saadc irq hang under 1 khz usb sof
+	NRF_SAADC->ENABLE = 1U;
+	NRF_SAADC->EVENTS_STARTED = 0U;
+	NRF_SAADC->EVENTS_END = 0U;
+	NRF_SAADC->EVENTS_STOPPED = 0U;
+	NRF_SAADC->RESULT.PTR = (uint32_t)(uintptr_t)g_raw_adc;
+	NRF_SAADC->RESULT.MAXCNT = 7U;
 
-		if (adc_is_ready_dt(&adc_chs[i]) &&
-		    adc_sequence_init_dt(&adc_chs[i], &seq) == 0 &&
-		    adc_read_dt(&adc_chs[i], &seq) == 0) {
-			int32_t mv = sample;
-
-			(void)adc_raw_to_millivolts_dt(&adc_chs[i], &mv);
-			g_raw_adc[i] = (int16_t)mv;
-		}
+	NRF_SAADC->TASKS_START = 1U;
+	if (saadc_wait_event(&NRF_SAADC->EVENTS_STARTED, 1000U)) {
+		NRF_SAADC->TASKS_SAMPLE = 1U;
+		(void)saadc_wait_event(&NRF_SAADC->EVENTS_END, 2000U);
 	}
+	NRF_SAADC->TASKS_STOP = 1U;
+	(void)saadc_wait_event(&NRF_SAADC->EVENTS_STOPPED, 1000U);
+	NRF_SAADC->EVENTS_STARTED = 0U;
+	NRF_SAADC->EVENTS_END = 0U;
+	NRF_SAADC->EVENTS_STOPPED = 0U;
+	NRF_SAADC->ENABLE = 0U;
 }
 
 static void update_leds(uint32_t now_ms)
@@ -321,123 +319,71 @@ static void update_leds(uint32_t now_ms)
 	}
 }
 
+static void dfu_blink_and_enter(void)
+{
+	for (uint8_t k = 0; k < 2U; k++) {
+		for (uint8_t i = 0; i < 8U; i++) {
+			sp1_led_set(i, 80U);
+		}
+		k_msleep(80);
+		sp1_leds_clear();
+		k_msleep(80);
+	}
+	sp1_safety_enter_dfu();
+}
+
 int sp1_ui_init(const sp1_ui_ops_t *ops)
 {
 	g_ops = ops;
 	g_faders_unlocked = false;
-
-	for (size_t i = 0; i < ARRAY_SIZE(adc_chs); i++) {
-		if (adc_is_ready_dt(&adc_chs[i])) {
-			(void)adc_channel_setup_dt(&adc_chs[i]);
-		}
-	}
+	saadc_hw_init();
 	return 0;
 }
 
 void sp1_ui_poll(uint32_t now_ms)
 {
 	read_all_adc();
+	uint32_t ev = sp1_btn_step(&g_btn, g_raw_adc[0], g_raw_adc[1],
+				   sp1_board_fn_pressed(), now_ms);
 
-	bool fn = sp1_board_fn_pressed();
-	enum l1_btn l1 = decode_l1(g_raw_adc[0]);
-	enum l2_btn l2 = decode_l2(g_raw_adc[1]);
+	if ((ev & SP1_BTN_DFU) != 0U) dfu_blink_and_enter();
+	if ((ev & SP1_BTN_SYSTEM_OFF) != 0U) sp1_safety_system_off();
+	if ((ev & SP1_BTN_BT_PAIR) != 0U && g_ops && g_ops->on_bt_pair) g_ops->on_bt_pair();
+	if ((ev & SP1_BTN_TOGGLE_LOCK) != 0U) g_faders_unlocked = !g_faders_unlocked;
 
-	// function holds: function+play 2s -> bt pair; function+t4 3s -> dfu; function alone 3s -> system_off
-	if (fn) {
-		if (!g_fn_was_down) {
-			g_fn_was_down = true;
-			g_fn_down_ms = now_ms;
-		} else if (l1 == L1_PLAY && (now_ms - g_fn_down_ms) >= 2000U) {
-			if (g_ops && g_ops->on_bt_pair) {
-				g_ops->on_bt_pair();
-			}
-			g_fn_down_ms = now_ms;
-		} else if ((now_ms - g_fn_down_ms) >= 3000U) {
-			if (l1 == L1_T4) {
-				for (uint8_t k = 0; k < 2U; k++) {
-					for (uint8_t i = 0; i < 8U; i++) {
-						sp1_led_set(i, 80U);
-					}
-					k_msleep(80);
-					sp1_leds_clear();
-					k_msleep(80);
-				}
-				sp1_safety_enter_dfu();
-			} else if (l1 == L1_NONE && l2 == L2_NONE) {
-				sp1_safety_system_off();
-			}
-		}
-	} else {
-		g_fn_was_down = false;
-	}
-
-	// single-press edges on ladder1 (function+t1 spatial, function+t2 loudness)
-	if (l1 != g_l1_prev && g_ops) {
-		if (fn && l1 == L1_T1) {
-			if (g_ops->on_cycle_spatial) {
-				g_ops->on_cycle_spatial();
-			}
-			for (uint8_t i = 0; i < 4U; i++) {
-				sp1_led_set(i, 70U);
-			}
+	if (g_ops) {
+		if ((ev & SP1_BTN_CYCLE_SPATIAL) != 0U && g_ops->on_cycle_spatial) {
+			g_ops->on_cycle_spatial();
+			for (uint8_t i = 0; i < 4U; i++) sp1_led_set(i, 70U);
 			k_msleep(60);
 			sp1_leds_clear();
-		} else if (fn && l1 == L1_T2) {
-			if (g_ops->on_cycle_loudness) {
-				g_ops->on_cycle_loudness();
-			}
+		}
+		if ((ev & SP1_BTN_CYCLE_LOUD) != 0U && g_ops->on_cycle_loudness) {
+			g_ops->on_cycle_loudness();
 			sp1_led_set(1, 70U);
 			sp1_led_set(2, 70U);
 			k_msleep(60);
 			sp1_leds_clear();
-		} else if (!fn) {
-			switch (l1) {
-			case L1_T1:
-				if (g_ops->on_toggle_bypass) {
-					g_ops->on_toggle_bypass();
-				}
-				break;
-			case L1_T2:
-				if (g_ops->on_cycle_slot) {
-					g_ops->on_cycle_slot();
-				}
-				break;
-			case L1_T3:
-				if (g_ops->on_cycle_output) {
-					g_ops->on_cycle_output();
-				}
-				break;
-			case L1_T4:
-				g_faders_unlocked = !g_faders_unlocked;
-				break;
-			case L1_PLAY:
-				if (g_ops->on_toggle_mute) {
-					g_ops->on_toggle_mute();
-				}
-				break;
-			default:
-				break;
+		}
+		if ((ev & SP1_BTN_TOGGLE_BYPASS) != 0U && g_ops->on_toggle_bypass) g_ops->on_toggle_bypass();
+		if ((ev & SP1_BTN_CYCLE_SLOT) != 0U && g_ops->on_cycle_slot) g_ops->on_cycle_slot();
+		if ((ev & SP1_BTN_CYCLE_OUTPUT) != 0U && g_ops->on_cycle_output) g_ops->on_cycle_output();
+		if ((ev & SP1_BTN_TOGGLE_MUTE) != 0U && g_ops->on_toggle_mute) g_ops->on_toggle_mute();
+		if (g_ops->on_vol_step) {
+			if ((ev & SP1_BTN_VOL_UP) != 0U) {
+				g_ops->on_vol_step(0.25f);
+				g_vol_bar_until_ms = now_ms + 1200U;
+			} else if ((ev & SP1_BTN_VOL_DN) != 0U) {
+				g_ops->on_vol_step(-0.25f);
+				g_vol_bar_until_ms = now_ms + 1200U;
 			}
 		}
 	}
-	g_l1_prev = l1;
-
-	// volume +/- on ladder2
-	if (l2 != g_l2_prev && g_ops && g_ops->on_vol_step) {
-		if (l2 == L2_VOL_UP) {
-			g_ops->on_vol_step(0.25f);
-			g_vol_bar_until_ms = now_ms + 1200U;
-		} else if (l2 == L2_VOL_DN) {
-			g_ops->on_vol_step(-0.25f);
-			g_vol_bar_until_ms = now_ms + 1200U;
-		}
-	}
-	g_l2_prev = l2;
 
 	// faders 1-4: completely ignored while t4 lock is engaged
 	if (g_faders_unlocked && g_ops && g_ops->on_fader_trim) {
 		for (uint8_t i = 0; i < 4U; i++) {
-			float norm = ((float)g_raw_adc[2U + i] - 1650.0f) / 1650.0f;
+			float norm = ((float)g_raw_adc[2U + i] - 1800.0f) / 1800.0f;
 
 			if (norm > 1.0f) {
 				norm = 1.0f;

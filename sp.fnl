@@ -1,6 +1,3 @@
-;; sp-1 programmable config
-;; `sp1` global exposes presets, band/shelf/tilt/compose/headroom helpers
-
 (local jm1-warm
   (-> sp1.presets.dyson-jm1
       (sp1.compose [(sp1.shelf :lsq 105 1.5 0.71)])

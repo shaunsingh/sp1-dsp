@@ -1,6 +1,4 @@
-// portable walkplay hid (schemeno16, crinear protocol max) wire protocol core
-// computes exact 48 khz df2t biquads on-chip via sp1_peq_design_biquad(),
-// ignoring the incoming 96 khz q2.30 bytes from walkplayhidhandler.js
+// on-chip 48k df2t biquads, ignores incoming 96k q2.30 bytes
 #include "walkplay.h"
 #include "../data/dyson.h"
 

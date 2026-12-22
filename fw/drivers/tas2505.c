@@ -1,13 +1,11 @@
-// thin, datasheet-audited tas2505 hal driver (ti slau472d, i2c 0x18)
-// selects prb_p3 (p0/r60 = 0x03), loads te's decoded 5-biquad aac/dirac q1.23
-// excursion-protection table into buffer a (page 44), and supports adaptive
-// double-buffered swaps via p44/r1 (buffer b mirrors on page 62)
+// prb_p3 eq buf a on p44, buf b mirror on p62, swap via p44/r1
 #include "tas2505.h"
 #include "ui.h"
 #include "safety.h"
 #include "../dsp/peq.h"
 
 #include <errno.h>
+#include <math.h>
 #include <zephyr/drivers/i2c.h>
 #include <zephyr/kernel.h>
 
@@ -15,6 +13,7 @@ static const struct device *const i2c = DEVICE_DT_GET(DT_NODELABEL(i2c0));
 static K_MUTEX_DEFINE(tas_lock);
 
 static uint8_t g_cur_page = 0xFFU;
+static uint8_t g_dac_vol_reg = (uint8_t)(int8_t)(-40); // -20.0 db default
 static bool g_online;
 
 static int tas_select_page_locked(uint8_t page)
@@ -134,6 +133,22 @@ int sp1_tas2505_set_volume(uint8_t atten_reg)
 	return tas_write(1, 46, (atten_reg > 0x7FU) ? 0x7FU : atten_reg);
 }
 
+int sp1_tas2505_set_volume_db(float db)
+{
+	if (!g_online) {
+		return -ENODEV;
+	}
+	int v = (int)llroundf(db * 2.0f);
+
+	if (v > 0) {
+		v = 0;
+	} else if (v < -127) {
+		v = -127;
+	}
+	g_dac_vol_reg = (uint8_t)(int8_t)v;
+	return tas_write(0, 65, g_dac_vol_reg);
+}
+
 int sp1_tas2505_set_mute(bool mute)
 {
 	if (!g_online) {
@@ -151,7 +166,7 @@ int sp1_tas2505_set_mute(bool mute)
 	if (!err) err = tas_write(1, 48, 0x20); // safe +12 db class-d gain
 	if (!err) err = tas_write(1, 45, 0x02);
 	if (!err) err = tas_write(0, 63, 0xB0); // (l+r)/2 mono mix, soft stepping
-	if (!err) err = tas_write(0, 65, 0x00); // 0 db digital vol
+	if (!err) err = tas_write(0, 65, g_dac_vol_reg);
 	if (!err) err = tas_write(0, 64, 0x04);
 	return err;
 }

@@ -59,7 +59,7 @@ index ee95e643..2a3b787e 100644
  } entity_type_t;
  
  static size_t clock_frequencies(struct usbd_class_data *const c_data,
-@@ -742,6 +747,103 @@ static int set_clock_source_request(struct usbd_class_data *const c_data,
+@@ -742,6 +747,109 @@ static int set_clock_source_request(struct usbd_class_data *const c_data,
  	return 0;
  }
  
@@ -134,7 +134,10 @@ index ee95e643..2a3b787e 100644
 +			err = ctx->ops->get_volume(dev, entity_id, ch, &vol_q8,
 +						   ctx->user_data);
 +			if (err == 0) {
-+				net_buf_add_le16(buf, (uint16_t)vol_q8);
++				uint8_t r[2];
++
++				sys_put_le16((uint16_t)vol_q8, r);
++				net_buf_add_mem(buf, r, MIN(setup->wLength, sizeof(r)));
 +			}
 +		} else if (attr == RANGE && ctx->ops && ctx->ops->get_volume_range) {
 +			int16_t min_q8 = 0, max_q8 = 0, res_q8 = 0;
@@ -144,10 +147,13 @@ index ee95e643..2a3b787e 100644
 +							 &res_q8,
 +							 ctx->user_data);
 +			if (err == 0) {
-+				net_buf_add_le16(buf, 1); /* wNumSubRanges */
-+				net_buf_add_le16(buf, (uint16_t)min_q8);
-+				net_buf_add_le16(buf, (uint16_t)max_q8);
-+				net_buf_add_le16(buf, (uint16_t)res_q8);
++				uint8_t r[8];
++
++				sys_put_le16(1, &r[0]); /* wNumSubRanges */
++				sys_put_le16((uint16_t)min_q8, &r[2]);
++				sys_put_le16((uint16_t)max_q8, &r[4]);
++				sys_put_le16((uint16_t)res_q8, &r[6]);
++				net_buf_add_mem(buf, r, MIN(setup->wLength, sizeof(r)));
 +			}
 +		}
 +	} else {

@@ -15,6 +15,7 @@ static K_MUTEX_DEFINE(cs42_lock);
 static bool g_online;
 static uint8_t g_osc_stat;
 static uint8_t g_init_step;
+static uint8_t g_det_status;
 static uint8_t g_hp_ctl_cache = 0x0DU; // ana_mute_b/a=1, full_scale=0
 static uint8_t g_plug_stable_cnt;
 static bool g_plug_debounced;
@@ -68,6 +69,9 @@ static int cs42_write_seq(const struct cs42_reg *seq, size_t n)
 
 // ds1083f8 §5.1 pll & internal mclk setup from 3.072 mhz sclk
 static const struct cs42_reg cs42_clock_seq[] = {
+	{ 0x1101, 0xFF }, // pwr_ctl1: all pdn
+	{ 0x1501, 0x00 }, // pll_start = 0 before reconfig
+	{ 0x1102, 0x83 }, // pwr_ctl2: src/asp on, filt+ unclamped
 	{ 0x1508, 0x10 }, // pll_ctl3
 	{ 0x1504, 0x80 }, // pll_div_frac
 	{ 0x1505, 0x3E }, // pll_div_int
@@ -106,8 +110,8 @@ static const struct cs42_reg cs42_hp_seq[] = {
 	{ 0x1129, 0x01 }, // hs clamp disable
 	{ CS42L42_REG_HP_CTL, 0x0D }, // muted, 0 db fs
 	{ 0x1F06, 0x86 }, // dac_ctl2: dc blocking hpf on
+	{ 0x1B75, 0x9F }, // latch_to_vp=1 before tip_sense_ctl
 	{ 0x1B73, 0xC2 }, // tip sense ctl 2
-	{ 0x1B75, 0x9F }, // mic detect ctl 1
 };
 
 static int cs42_init_once(uint32_t reset_ms, uint32_t settle_ms)
@@ -131,16 +135,24 @@ static int cs42_init_once(uint32_t reset_ms, uint32_t settle_ms)
 		return err;
 	}
 
+	// ds1083f8 §4.7.1.1: no i2c during the 150us osc_switch window
+	k_msleep(1);
 	// poll 0x1109 (osc_switch_status) instead of masked irq reg 0x130e
 	g_init_step = 2U;
+	bool switched = false;
+
 	for (int i = 0; i < 20; i++) {
 		if (cs42_read(0x1109, &osc) == 0) {
 			g_osc_stat = osc;
 			if ((osc & 0x07U) == 0x02U) {
+				switched = true;
 				break;
 			}
 		}
 		k_msleep(1);
+	}
+	if (!switched) {
+		return -ETIMEDOUT;
 	}
 
 	g_init_step = 3U;
@@ -213,6 +225,11 @@ int sp1_cs42l42_set_full_scale_minus6(bool minus6_db)
 	if (!g_online) {
 		return -ENODEV;
 	}
+	bool cur = (g_hp_ctl_cache & 0x02U) != 0U;
+
+	if (cur == minus6_db) {
+		return 0;
+	}
 	// zero-pop ds1083f8 requirement: mute before toggling full_scale_vol (bit 1)
 	const bool was_muted = (g_hp_ctl_cache & 0x0CU) == 0x0CU;
 
@@ -265,10 +282,11 @@ bool sp1_cs42l42_poll_plug_inserted(bool *inserted_edge)
 	}
 	uint8_t raw = 0;
 
-	if (cs42_read(CS42L42_REG_TSRS_PLUG, &raw) != 0) {
+	if (cs42_read(CS42L42_REG_DET_STATUS1, &raw) != 0) {
 		return g_plug_debounced;
 	}
-	bool present = (raw & 0x03U) != 0U;
+	g_det_status = raw;
+	bool present = (raw & 0x80U) != 0U;
 
 	if (present != g_plug_debounced) {
 		g_plug_stable_cnt++;
@@ -298,4 +316,9 @@ uint8_t sp1_cs42l42_osc_stat(void)
 uint8_t sp1_cs42l42_init_step(void)
 {
 	return g_init_step;
+}
+
+uint8_t sp1_cs42l42_det_status(void)
+{
+	return g_det_status;
 }

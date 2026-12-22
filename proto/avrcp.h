@@ -1,11 +1,4 @@
-// portable wiced hci control protocol avrcp extension for cybt-353027-02
-// every opcode, group code, and payload layout in this header is verified
-// against infineon's official btsdk-include/hci_control_api.h and
-// mtb-example-btsdk-audio-watch (hci_control_rc_controller.c /
-// hci_control_rc_target.c). zero zephyr dependencies
-// important: stock sp-1 cybt-353027-02 firmware has only been observed with
-// group 0x00 (device) and group 0x05 (audio) on live hardware. always gate
-// group 0x04/0x07/0x11 commands on runtime version (0xff02) capability flags
+// gate 0x04/0x07/0x11 cmds on 0xff02 runtime caps
 #ifndef CYBT_AVRCP_H
 #define CYBT_AVRCP_H
 

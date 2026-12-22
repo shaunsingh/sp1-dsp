@@ -1,7 +1,4 @@
-// thin zephyr uart0 driver for stock-radio cybt-353027-02 wiced hci a2dp tx
-// with runtime version (0xff02) capability-gated classic avrcp control
-// zero power and zero uart interrupts when unused: cy_nrst (p0.10) is held low
-// on boot and whenever output mode is auto/hp/speaker
+// cy_nrst p0.10 held low when unused
 #include "../proto/cybt.h"
 #include "avrcp.h"
 #include "ui.h"
@@ -79,10 +76,6 @@ int sp1_cybt_init(void)
 void sp1_cybt_set_enabled(bool enable)
 {
 	if (!enable) {
-		if (g_cybt.state != CYBT_STATE_OFF) {
-			(void)sp1_cybt_stop_stream();
-			(void)sp1_cybt_disconnect();
-		}
 		sp1_board_bt_reset(true);
 		cybt_core_power_off(&g_cybt);
 		cybt_caps_reset(&g_caps);

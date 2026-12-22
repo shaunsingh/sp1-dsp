@@ -1,6 +1,3 @@
-// portable wiced hci-control encoder, streaming parser, and state machine
-// for the sp-1's factory stock cybt-353027-02 (cyw20706) radio
-// zero rtos/zephyr dependencies so it compiles & fuzzes directly on host
 #include "cybt.h"
 
 #include <string.h>

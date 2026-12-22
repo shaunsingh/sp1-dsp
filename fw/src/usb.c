@@ -7,6 +7,7 @@
 
 #include <errno.h>
 #include <string.h>
+#include <nrf.h>
 #include <zephyr/device.h>
 #include <zephyr/drivers/usb/udc.h>
 #include <zephyr/kernel.h>
@@ -34,7 +35,42 @@ static const uint8_t wp_hid_report_desc[] = {
 
 static wp_proto_state_t g_proto;
 static const struct device *g_hid_dev;
-UDC_STATIC_BUF_DEFINE(g_in_report, WP_HID_WIRE_LEN);
+
+#if defined(CONFIG_USBD_HID_IN_BUF_COUNT)
+#define WP_HID_IN_BUFS CONFIG_USBD_HID_IN_BUF_COUNT
+#else
+#define WP_HID_IN_BUFS 12
+#endif
+
+static struct {
+	uint8_t b[WP_HID_WIRE_LEN] __aligned(4);
+} g_in_bufs[WP_HID_IN_BUFS];
+static atomic_t g_in_busy;
+
+static void hid_in_report_done(const struct device *dev, const uint8_t *const report)
+{
+	ARG_UNUSED(dev);
+	for (int i = 0; i < WP_HID_IN_BUFS; i++) {
+		if (report == g_in_bufs[i].b) {
+			atomic_clear_bit(&g_in_busy, i);
+			return;
+		}
+	}
+}
+
+static void hid_submit_wire(const uint8_t *wire)
+{
+	for (int i = 0; i < WP_HID_IN_BUFS; i++) {
+		if (atomic_test_and_set_bit(&g_in_busy, i)) {
+			continue;
+		}
+		memcpy(g_in_bufs[i].b, wire, WP_HID_WIRE_LEN);
+		if (hid_device_submit_report(g_hid_dev, WP_HID_WIRE_LEN, g_in_bufs[i].b) != 0) {
+			atomic_clear_bit(&g_in_busy, i);
+		}
+		return;
+	}
+}
 
 static void hid_iface_ready(const struct device *dev, const bool ready)
 {
@@ -71,11 +107,11 @@ static int hid_set_report(const struct device *dev,
 			n--;
 		}
 		if (n > 0U && wp_proto_handle_payload(&g_proto, p, n, reply)) {
-			g_in_report[0] = WP_HID_REPORT_ID;
-			memcpy(&g_in_report[1], reply, WP_HID_PAYLOAD_LEN);
-			(void)hid_device_submit_report(g_hid_dev,
-						       WP_HID_WIRE_LEN,
-						       g_in_report);
+			uint8_t out_wire[WP_HID_WIRE_LEN];
+
+			out_wire[0] = WP_HID_REPORT_ID;
+			memcpy(&out_wire[1], reply, WP_HID_PAYLOAD_LEN);
+			hid_submit_wire(out_wire);
 		}
 		return 0;
 	}
@@ -92,10 +128,7 @@ static void hid_output_report(const struct device *dev,
 	uint8_t out_wire[WP_HID_WIRE_LEN];
 
 	if (wp_proto_handle_wire(&g_proto, buf, len, out_wire)) {
-		memcpy(g_in_report, out_wire, WP_HID_WIRE_LEN);
-		(void)hid_device_submit_report(g_hid_dev,
-					       WP_HID_WIRE_LEN,
-					       g_in_report);
+		hid_submit_wire(out_wire);
 	}
 }
 
@@ -104,6 +137,7 @@ static const struct hid_device_ops wp_hid_ops = {
 	.get_report = hid_get_report,
 	.set_report = hid_set_report,
 	.output_report = hid_output_report,
+	.input_report_done = hid_in_report_done,
 };
 
 int sp1_walkplay_hid_init(const wp_proto_ops_t *ops, void *ctx)
@@ -293,6 +327,18 @@ static const struct uac2_ops sp1_uac2_ops = {
 	.get_volume_range = uac2_get_volume_range,
 };
 
+static void sp1_usb_msg_cb(struct usbd_context *const ctx,
+			   const struct usbd_msg *const msg)
+{
+	if (msg->type == USBD_MSG_VBUS_READY) {
+		(void)usbd_enable(ctx);
+	} else if (msg->type == USBD_MSG_VBUS_REMOVED) {
+		atomic_set(&g_streaming, 0);
+		sp1_audio_set_streaming(false);
+		(void)usbd_disable(ctx);
+	}
+}
+
 int sp1_usb_init(const sp1_usb_vol_ops_t *vol_ops)
 {
 	const struct device *uac2_dev = DEVICE_DT_GET(DT_NODELABEL(uac2_dac));
@@ -307,11 +353,17 @@ int sp1_usb_init(const sp1_usb_vol_ops_t *vol_ops)
 	err |= usbd_add_descriptor(&sp1_usbd, &sp1_sn);
 	err |= usbd_add_configuration(&sp1_usbd, USBD_SPEED_FS, &sp1_config);
 	err |= usbd_register_all_classes(&sp1_usbd, USBD_SPEED_FS, 1, NULL);
+	err |= usbd_msg_register_cb(&sp1_usbd, sp1_usb_msg_cb);
 	err |= usbd_init(&sp1_usbd);
 	if (err) {
 		return err;
 	}
-	return usbd_enable(&sp1_usbd);
+	// udc_nrf only fires USBDETECTED on edge; enable immediately if vbus is already present at boot
+	if (!usbd_can_detect_vbus(&sp1_usbd) ||
+	    (NRF_POWER->USBREGSTATUS & POWER_USBREGSTATUS_VBUSDETECT_Msk) != 0U) {
+		return usbd_enable(&sp1_usbd);
+	}
+	return 0;
 }
 
 bool sp1_usb_is_streaming(void) { return atomic_get(&g_streaming) != 0; }

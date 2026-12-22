@@ -18,7 +18,7 @@
 #define SP1_BLOCK_BYTES       (SP1_BLOCK_FRAMES * 2U * sizeof(int32_t))
 #define SP1_MAX_IN_PULL       (SP1_BLOCK_FRAMES + 4U)
 #define SP1_USB_FRAME_BYTES   6U
-#define SP1_AUDIO_STACK_SIZE  2048U
+#define SP1_AUDIO_STACK_SIZE  3072U
 #define SP1_AUDIO_PRIO        K_PRIO_PREEMPT(1)
 
 static const struct device *const g_i2s = DEVICE_DT_GET(DT_NODELABEL(i2s0));
@@ -46,6 +46,7 @@ static double g_pi_integrator;
 
 K_MEM_SLAB_DEFINE_STATIC(g_i2s_tx_slab, SP1_BLOCK_BYTES, SP1_I2S_BLOCKS + 1U, 4);
 K_THREAD_STACK_DEFINE(g_audio_stack, SP1_AUDIO_STACK_SIZE);
+static K_MUTEX_DEFINE(g_dsp_lock);
 static struct k_thread g_audio_thread;
 static bool g_started;
 
@@ -96,17 +97,13 @@ void sp1_audio_usb_rx(const void *data, uint32_t bytes)
 		g_ring[wr * 2U + 1U] = s24le_to_f32(&src[i * SP1_USB_FRAME_BYTES + 3U]);
 		wr = next_wr;
 	}
+	__DMB();
 	atomic_set(&g_wr_idx, (atomic_val_t)wr);
 }
 
 void sp1_audio_set_streaming(bool on)
 {
 	atomic_set(&g_streaming, on ? 1 : 0);
-	if (!on) {
-		atomic_set(&g_rd_idx, atomic_get(&g_wr_idx));
-		g_pi_integrator = 0.0;
-		sp1_asrc_reset(&g_dsp);
-	}
 }
 
 static int i2s_prime_and_start(void)
@@ -142,8 +139,10 @@ static int i2s_prime_and_start(void)
 static void audio_thread_entry(void *a, void *b, void *c)
 {
 	ARG_UNUSED(a); ARG_UNUSED(b); ARG_UNUSED(c);
-	float asrc_in[SP1_MAX_IN_PULL * 2U];
-	float peq_in[SP1_BLOCK_FRAMES * 2U];
+	static float asrc_in[SP1_MAX_IN_PULL * 2U];
+	static float peq_in[SP1_BLOCK_FRAMES * 2U];
+	bool was_streaming = false;
+	bool primed = false;
 
 	if (i2s_prime_and_start() != 0) {
 		atomic_inc(&g_i2s_restarts);
@@ -161,13 +160,34 @@ static void audio_thread_entry(void *a, void *b, void *c)
 			continue;
 		}
 
+		bool streaming = atomic_get(&g_streaming) != 0;
+		if (was_streaming && !streaming) {
+			atomic_set(&g_rd_idx, atomic_get(&g_wr_idx));
+			g_pi_integrator = 0.0;
+			primed = false;
+			k_mutex_lock(&g_dsp_lock, K_FOREVER);
+			sp1_asrc_reset(&g_dsp);
+			k_mutex_unlock(&g_dsp_lock);
+		}
+		was_streaming = streaming;
+
 		uint32_t t_blk = dwt_now();
 		uint32_t c_asrc = 0U;
-		uint32_t fill = ring_fill_frames();
+		uint32_t wr = (uint32_t)atomic_get(&g_wr_idx);
+		__DMB();
+		uint32_t rd = (uint32_t)atomic_get(&g_rd_idx);
+		uint32_t fill = (wr - rd) & SP1_RING_MASK;
 
-		if (!atomic_get(&g_streaming) || fill < SP1_BLOCK_FRAMES) {
+		if (streaming && !primed && fill >= SP1_TARGET_FILL) {
+			primed = true;
+		}
+		k_mutex_lock(&g_dsp_lock, K_FOREVER);
+		if (!streaming || !primed || fill < SP1_BLOCK_FRAMES) {
 			memset(peq_in, 0, sizeof(peq_in));
-			if (atomic_get(&g_streaming)) atomic_inc(&g_underruns);
+			if (streaming && primed) {
+				atomic_inc(&g_underruns);
+				primed = false;
+			}
 		} else {
 			double err = (double)fill - (double)SP1_TARGET_FILL;
 			g_pi_integrator += err * 1e-8;
@@ -176,7 +196,6 @@ static void audio_thread_entry(void *a, void *b, void *c)
 			sp1_asrc_set_ratio(&g_dsp, 1.0 + err * 1.5e-6 + g_pi_integrator);
 
 			uint32_t avail = (fill > SP1_MAX_IN_PULL) ? SP1_MAX_IN_PULL : fill;
-			uint32_t rd = (uint32_t)atomic_get(&g_rd_idx);
 			for (uint32_t i = 0U; i < avail; i++) {
 				uint32_t idx = (rd + i) & SP1_RING_MASK;
 				asrc_in[i * 2U] = g_ring[idx * 2U];
@@ -189,6 +208,7 @@ static void audio_thread_entry(void *a, void *b, void *c)
 				&g_dsp, asrc_in, avail, peq_in, SP1_BLOCK_FRAMES, &consumed);
 			c_asrc = dwt_now() - t0;
 
+			__DMB();
 			atomic_set(&g_rd_idx, (atomic_val_t)((rd + (uint32_t)consumed) & SP1_RING_MASK));
 			if (produced < SP1_BLOCK_FRAMES) {
 				memset(&peq_in[produced * 2U], 0,
@@ -203,6 +223,7 @@ static void audio_thread_entry(void *a, void *b, void *c)
 		uint32_t t3 = dwt_now();
 		sp1_dsp_process_stereo_block(&g_dsp, peq_in, (int32_t *)blk, SP1_BLOCK_FRAMES);
 		uint32_t t4 = dwt_now();
+		k_mutex_unlock(&g_dsp_lock);
 
 		perf_record(&g_perf.asrc, c_asrc);
 		perf_record(&g_perf.spatial, t2 - t1);
@@ -250,7 +271,30 @@ void sp1_audio_set_spatial_mode(sp1_spatial_mode_t mode)
 {
 	if (mode >= SP1_SPATIAL_MODE_COUNT) mode = SP1_SPATIAL_OFF;
 	g_spatial_mode = mode;
+	k_mutex_lock(&g_dsp_lock, K_FOREVER);
 	sp1_spatial_set_mode(&g_spatial, mode);
+	k_mutex_unlock(&g_dsp_lock);
+}
+
+void sp1_audio_set_peq_profile(const sp1_peq_profile_t *prof)
+{
+	k_mutex_lock(&g_dsp_lock, K_FOREVER);
+	sp1_dsp_set_peq_profile(&g_dsp, prof);
+	k_mutex_unlock(&g_dsp_lock);
+}
+
+void sp1_audio_set_bypass(bool bypass)
+{
+	k_mutex_lock(&g_dsp_lock, K_FOREVER);
+	sp1_dsp_set_bypass(&g_dsp, bypass);
+	k_mutex_unlock(&g_dsp_lock);
+}
+
+void sp1_audio_set_digital_trim(float linear_gain)
+{
+	k_mutex_lock(&g_dsp_lock, K_FOREVER);
+	sp1_dsp_set_digital_trim(&g_dsp, linear_gain);
+	k_mutex_unlock(&g_dsp_lock);
 }
 
 sp1_spatial_mode_t sp1_audio_get_spatial_mode(void) { return g_spatial_mode; }
@@ -270,7 +314,9 @@ void sp1_audio_set_loudness_mode(sp1_loudness_mode_t mode)
 {
 	if (mode > SP1_LOUDNESS_FULL) mode = SP1_LOUDNESS_OFF;
 	g_loudness_mode = mode;
+	k_mutex_lock(&g_dsp_lock, K_FOREVER);
 	sp1_loudness_set_mode(&g_loudness, mode);
+	k_mutex_unlock(&g_dsp_lock);
 }
 
 sp1_loudness_mode_t sp1_audio_get_loudness_mode(void) { return g_loudness_mode; }
@@ -278,7 +324,9 @@ sp1_loudness_mode_t sp1_audio_get_loudness_mode(void) { return g_loudness_mode; 
 void sp1_audio_set_loudness_ref_spl(float ref_spl_db)
 {
 	g_loudness_ref_spl = ref_spl_db;
+	k_mutex_lock(&g_dsp_lock, K_FOREVER);
 	sp1_loudness_set_ref_spl(&g_loudness, ref_spl_db);
+	k_mutex_unlock(&g_dsp_lock);
 }
 
 float sp1_audio_get_loudness_ref_spl(void) { return g_loudness_ref_spl; }
@@ -286,7 +334,10 @@ float sp1_audio_get_loudness_ref_spl(void) { return g_loudness_ref_spl; }
 float sp1_audio_update_loudness_vol(float target_db)
 {
 	float makeup = 0.0f;
+
+	k_mutex_lock(&g_dsp_lock, K_FOREVER);
 	sp1_loudness_update(&g_loudness, target_db, &makeup);
+	k_mutex_unlock(&g_dsp_lock);
 	return makeup;
 }
 
@@ -357,3 +408,13 @@ uint32_t sp1_audio_ring_fill(void) { return ring_fill_frames(); }
 uint32_t sp1_audio_underruns(void) { return (uint32_t)atomic_get(&g_underruns); }
 uint32_t sp1_audio_overruns(void) { return (uint32_t)atomic_get(&g_overruns); }
 uint32_t sp1_audio_i2s_restarts(void) { return (uint32_t)atomic_get(&g_i2s_restarts); }
+
+size_t sp1_audio_stack_unused(void)
+{
+	size_t unused = 0U;
+
+	if (!g_started || k_thread_stack_space_get(&g_audio_thread, &unused) != 0) {
+		return 0U;
+	}
+	return unused;
+}

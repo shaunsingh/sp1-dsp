@@ -1,11 +1,4 @@
-// dyson zone (wp01 / machine571) ble attribute channel framing & constants
-// verified against nikships/dyson-zone-companion (docs/protocol.md,
-// sources/dysonzone/dyson/framing.swift, zonelink.swift)
-// note: stock sp-1 hardware cannot run this ble gatt transport directly:
-// - nrf52840 has no rf antenna/matching network on the sp-1 pcb
-// - stock cybt-353027-02 fw ignores the ble command group (0x01)
-// this module is for a mac/phone companion bridge or a future custom
-// cyw20706 firmware exposing hci_control_group_le (0x01) + gatt (0x02)
+// host/bridge only (nrf52840 has no rf antenna on sp-1)
 #ifndef DYSON_ZONE_ATTR_H
 #define DYSON_ZONE_ATTR_H
 

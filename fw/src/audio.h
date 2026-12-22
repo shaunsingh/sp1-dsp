@@ -51,10 +51,15 @@ uint32_t sp1_audio_atmos_selftest_cycles(void);
 void sp1_audio_get_perf(sp1_perf_t *out);
 void sp1_audio_reset_perf(void);
 
+void sp1_audio_set_peq_profile(const sp1_peq_profile_t *prof);
+void sp1_audio_set_bypass(bool bypass);
+void sp1_audio_set_digital_trim(float linear_gain);
+
 sp1_dsp_pipeline_t *sp1_audio_dsp(void);
 uint32_t sp1_audio_ring_fill(void);
 uint32_t sp1_audio_underruns(void);
 uint32_t sp1_audio_overruns(void);
 uint32_t sp1_audio_i2s_restarts(void);
+size_t sp1_audio_stack_unused(void);
 
 #endif

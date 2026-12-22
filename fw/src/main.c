@@ -27,6 +27,12 @@ static atomic_t g_dirty_class_h;
 static atomic_t g_dirty_prefs;
 static atomic_t g_dirty_slot_mask;
 static atomic_t g_pending_slot_select = ATOMIC_INIT(-1);
+static struct k_spinlock g_usb_lock;
+static int16_t g_pending_vol_q8;
+static bool g_pending_muted;
+static bool g_pending_bypass;
+static bool g_pending_high_gain;
+static bool g_pending_class_h;
 static sp1_peq_profile_t g_pending_prof;
 static sp1_peq_profile_t g_pending_slots[4];
 
@@ -37,12 +43,20 @@ static void apply_volume(void)
 	float makeup_db = sp1_audio_update_loudness_vol(target_db);
 
 	sp1_cs42l42_split_volume(target_db + makeup_db, g_muted, !g_prefs.high_gain, &split);
-	sp1_dsp_set_digital_trim(sp1_audio_dsp(), split.digital_trim_lin);
+	sp1_audio_set_digital_trim(split.digital_trim_lin);
+	if (split.hp_full_scale_minus6) {
+		(void)sp1_cs42l42_set_full_scale_minus6(true);
+	}
 	(void)sp1_cs42l42_set_mixer_vol(split.mixer_vol_reg, split.mixer_vol_reg);
-	(void)sp1_cs42l42_set_hp_mute(split.analog_mute);
+	if (!split.hp_full_scale_minus6) {
+		(void)sp1_cs42l42_set_full_scale_minus6(false);
+	}
+	(void)sp1_tas2505_set_volume_db(target_db + makeup_db);
 
 	// route output according to auto / force hp / force spk / bt-tx (dyson zone)
 	bool use_bt  = (g_prefs.output_mode == SP1_OUT_BT_TX);
+	bool use_hp  = !use_bt && ((g_prefs.output_mode == SP1_OUT_HP) ||
+				   (g_prefs.output_mode == SP1_OUT_AUTO && g_hp_inserted));
 	bool use_spk = (g_prefs.output_mode == SP1_OUT_SPK) ||
 		       (g_prefs.output_mode == SP1_OUT_AUTO && !g_hp_inserted);
 
@@ -59,6 +73,7 @@ static void apply_volume(void)
 		(void)sp1_cs42l42_set_hp_mute(true);
 		(void)sp1_tas2505_set_mute(true);
 	} else {
+		(void)sp1_cs42l42_set_hp_mute(split.analog_mute || !use_hp);
 		(void)sp1_tas2505_set_mute(g_muted || !use_spk);
 	}
 }
@@ -77,8 +92,14 @@ static void set_vol_db(float db)
 
 static void set_bypass(bool bypass)
 {
+	wp_proto_state_t *wp = sp1_walkplay_hid_state();
+	k_spinlock_key_t key = k_spin_lock(&g_usb_lock);
+
 	g_prefs.bypass = bypass;
-	sp1_dsp_set_bypass(sp1_audio_dsp(), bypass);
+	wp->live.global_bypass = bypass;
+	wp->staged.global_bypass = bypass;
+	k_spin_unlock(&g_usb_lock, key);
+	sp1_audio_set_bypass(bypass);
 }
 
 static void select_slot(uint8_t slot)
@@ -91,12 +112,17 @@ static void select_slot(uint8_t slot)
 	g_prefs.active_slot = slot;
 	if (sp1_nvs_load_slot(slot, &prof) == 0) {
 		wp_proto_state_t *wp = sp1_walkplay_hid_state();
+		sp1_peq_profile_t live_copy;
+		k_spinlock_key_t key = k_spin_lock(&g_usb_lock);
 
 		wp->live = prof;
 		wp->staged = prof;
 		wp->active_slot_idx = slot;
+		wp->active_slot_id = slot ? (uint8_t)(slot + 1U) : WP_DEFAULT_SLOT_ID;
 		wp->live.global_bypass = g_prefs.bypass;
-		sp1_dsp_set_peq_profile(sp1_audio_dsp(), &wp->live);
+		live_copy = wp->live;
+		k_spin_unlock(&g_usb_lock, key);
+		sp1_audio_set_peq_profile(&live_copy);
 	}
 }
 
@@ -115,25 +141,34 @@ static bool get_muted(void) { return g_muted; }
 static void wp_apply_cb(void *ctx, const sp1_peq_profile_t *prof)
 {
 	ARG_UNUSED(ctx);
+	k_spinlock_key_t key = k_spin_lock(&g_usb_lock);
+
 	g_pending_prof = *prof;
 	atomic_set(&g_dirty_apply_prof, 1);
+	k_spin_unlock(&g_usb_lock, key);
 }
 
 static void wp_bypass_cb(void *ctx, bool bypass)
 {
 	ARG_UNUSED(ctx);
-	g_prefs.bypass = bypass;
+	k_spinlock_key_t key = k_spin_lock(&g_usb_lock);
+
+	g_pending_bypass = bypass;
 	atomic_set(&g_dirty_bypass, 1);
+	k_spin_unlock(&g_usb_lock, key);
 }
 
 static void wp_commit_cb(void *ctx, uint8_t slot_idx, const sp1_peq_profile_t *prof)
 {
 	ARG_UNUSED(ctx);
+	k_spinlock_key_t key = k_spin_lock(&g_usb_lock);
+
 	if (slot_idx < 4U) {
 		g_pending_slots[slot_idx] = *prof;
 		atomic_or(&g_dirty_slot_mask, (atomic_val_t)(1U << slot_idx));
 	}
 	atomic_set(&g_dirty_prefs, 1);
+	k_spin_unlock(&g_usb_lock, key);
 }
 
 static void wp_slot_cb(void *ctx, uint8_t slot_idx)
@@ -147,15 +182,21 @@ static void wp_slot_cb(void *ctx, uint8_t slot_idx)
 static void wp_gain_mode_cb(void *ctx, bool high_gain)
 {
 	ARG_UNUSED(ctx);
-	g_prefs.high_gain = high_gain;
+	k_spinlock_key_t key = k_spin_lock(&g_usb_lock);
+
+	g_pending_high_gain = high_gain;
 	atomic_set(&g_dirty_gain, 1);
+	k_spin_unlock(&g_usb_lock, key);
 }
 
 static void wp_work_mode_cb(void *ctx, uint8_t mode)
 {
 	ARG_UNUSED(ctx);
-	g_prefs.class_h_adaptive = (mode == 0U);
+	k_spinlock_key_t key = k_spin_lock(&g_usb_lock);
+
+	g_pending_class_h = (mode == 0U);
 	atomic_set(&g_dirty_class_h, 1);
+	k_spin_unlock(&g_usb_lock, key);
 }
 
 static const wp_proto_ops_t g_wp_ops = {
@@ -169,14 +210,20 @@ static const wp_proto_ops_t g_wp_ops = {
 
 static void usb_vol_q8_cb(int16_t vol_q8)
 {
-	g_prefs.vol_q8 = vol_q8;
-	atomic_set(&g_dirty_vol, 1);
+	k_spinlock_key_t key = k_spin_lock(&g_usb_lock);
+
+	g_pending_vol_q8 = vol_q8;
+	atomic_or(&g_dirty_vol, 1);
+	k_spin_unlock(&g_usb_lock, key);
 }
 
 static void usb_mute_cb(bool mute)
 {
-	g_muted = mute;
-	atomic_set(&g_dirty_vol, 1);
+	k_spinlock_key_t key = k_spin_lock(&g_usb_lock);
+
+	g_pending_muted = mute;
+	atomic_or(&g_dirty_vol, 2);
+	k_spin_unlock(&g_usb_lock, key);
 }
 
 static int16_t usb_get_vol_q8_cb(void) { return g_prefs.vol_q8; }
@@ -261,7 +308,14 @@ int main(void)
 	sp1_audio_set_spatial_mode((sp1_spatial_mode_t)g_prefs.spatial_mode);
 	sp1_audio_set_loudness_ref_spl(g_prefs.loudness_ref_spl_db);
 	sp1_audio_set_loudness_mode((sp1_loudness_mode_t)g_prefs.loudness_mode);
+	(void)sp1_cs42l42_set_class_h(g_prefs.class_h_adaptive);
 	(void)sp1_walkplay_hid_init(&g_wp_ops, NULL);
+	{
+		wp_proto_state_t *wp = sp1_walkplay_hid_state();
+
+		wp->high_gain = g_prefs.high_gain;
+		wp->dac_work_mode = g_prefs.class_h_adaptive ? 0U : 1U;
+	}
 	select_slot(g_prefs.active_slot);
 	apply_volume();
 
@@ -275,45 +329,95 @@ int main(void)
 
 		sp1_safety_wdt_feed_all();
 
-		if (atomic_cas(&g_dirty_apply_prof, 1, 0)) {
-			sp1_dsp_set_peq_profile(sp1_audio_dsp(), &g_pending_prof);
+		if (atomic_get(&g_dirty_slot_mask) != 0) {
+			sp1_peq_profile_t slot_prof;
+			for (uint8_t s = 0U; s < 4U; s++) {
+				k_spinlock_key_t key = k_spin_lock(&g_usb_lock);
+				bool dirty = (atomic_get(&g_dirty_slot_mask) & (atomic_val_t)(1U << s)) != 0;
+
+				if (dirty) {
+					slot_prof = g_pending_slots[s];
+					atomic_and(&g_dirty_slot_mask, ~(atomic_val_t)(1U << s));
+				}
+				k_spin_unlock(&g_usb_lock, key);
+				if (dirty) {
+					(void)sp1_nvs_save_slot(s, &slot_prof);
+				}
+			}
 		}
-		if (atomic_cas(&g_dirty_bypass, 1, 0)) {
-			set_bypass(g_prefs.bypass);
+		if (atomic_get(&g_dirty_apply_prof) != 0) {
+			sp1_peq_profile_t prof;
+			k_spinlock_key_t key = k_spin_lock(&g_usb_lock);
+
+			prof = g_pending_prof;
+			atomic_set(&g_dirty_apply_prof, 0);
+			k_spin_unlock(&g_usb_lock, key);
+			sp1_audio_set_peq_profile(&prof);
+		}
+		if (atomic_get(&g_dirty_bypass) != 0) {
+			bool bypass;
+			k_spinlock_key_t key = k_spin_lock(&g_usb_lock);
+
+			bypass = g_pending_bypass;
+			atomic_set(&g_dirty_bypass, 0);
+			k_spin_unlock(&g_usb_lock, key);
+			set_bypass(bypass);
 		}
 		atomic_val_t pend_slot = atomic_set(&g_pending_slot_select, -1);
 
 		if (pend_slot >= 0 && pend_slot < 4) {
 			select_slot((uint8_t)pend_slot);
 		}
-		if (atomic_cas(&g_dirty_gain, 1, 0)) {
-			(void)sp1_cs42l42_set_full_scale_minus6(!g_prefs.high_gain);
-		}
-		if (atomic_cas(&g_dirty_class_h, 1, 0)) {
-			(void)sp1_cs42l42_set_class_h(g_prefs.class_h_adaptive);
-		}
-		if (atomic_cas(&g_dirty_vol, 1, 0)) {
+		if (atomic_get(&g_dirty_gain) != 0) {
+			bool high_gain;
+			k_spinlock_key_t key = k_spin_lock(&g_usb_lock);
+
+			high_gain = g_pending_high_gain;
+			atomic_set(&g_dirty_gain, 0);
+			k_spin_unlock(&g_usb_lock, key);
+			g_prefs.high_gain = high_gain;
 			apply_volume();
 		}
-		atomic_val_t smask = atomic_set(&g_dirty_slot_mask, 0);
+		if (atomic_get(&g_dirty_class_h) != 0) {
+			bool class_h;
+			k_spinlock_key_t key = k_spin_lock(&g_usb_lock);
 
-		for (uint8_t s = 0U; s < 4U; s++) {
-			if ((smask & (atomic_val_t)(1U << s)) != 0) {
-				(void)sp1_nvs_save_slot(s, &g_pending_slots[s]);
+			class_h = g_pending_class_h;
+			atomic_set(&g_dirty_class_h, 0);
+			k_spin_unlock(&g_usb_lock, key);
+			g_prefs.class_h_adaptive = class_h;
+			(void)sp1_cs42l42_set_class_h(g_prefs.class_h_adaptive);
+		}
+		if (atomic_get(&g_dirty_vol) != 0) {
+			k_spinlock_key_t key = k_spin_lock(&g_usb_lock);
+			atomic_val_t kind = atomic_set(&g_dirty_vol, 0);
+
+			if ((kind & 1) != 0) {
+				g_prefs.vol_q8 = g_pending_vol_q8;
 			}
+			if ((kind & 2) != 0) {
+				g_muted = g_pending_muted;
+			}
+			k_spin_unlock(&g_usb_lock, key);
+			apply_volume();
 		}
 		if (atomic_cas(&g_dirty_prefs, 1, 0)) {
 			(void)sp1_nvs_save_prefs(&g_prefs);
 		}
 
-		g_hp_inserted = sp1_cs42l42_poll_plug_inserted(&plug_edge);
-		if (plug_edge) {
-			// plug-insertion safety cap: prevent ear-splitting blasts on sensitive iems
-			float cur_db = get_vol_db();
+		bool prev_hp = g_hp_inserted;
 
-			if (cur_db > (float)g_prefs.plug_cap_db) {
-				set_vol_db((float)g_prefs.plug_cap_db);
+		g_hp_inserted = sp1_cs42l42_poll_plug_inserted(&plug_edge);
+		if (g_hp_inserted != prev_hp) {
+			if (g_hp_inserted) {
+				// plug-insertion safety cap: prevent ear-splitting blasts on sensitive iems
+				float cur_db = get_vol_db();
+
+				if (cur_db > (float)g_prefs.plug_cap_db) {
+					g_prefs.vol_q8 = (int16_t)llroundf((float)g_prefs.plug_cap_db * 256.0f);
+				}
 			}
+			apply_volume();
 		}
 
 		sp1_ui_poll(now);

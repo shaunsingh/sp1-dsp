@@ -4,6 +4,7 @@
 #include <zephyr/fatal.h>
 #include <zephyr/init.h>
 #include <zephyr/irq.h>
+#include <zephyr/kernel.h>
 #include <zephyr/sys/reboot.h>
 #include <cmsis_core.h>
 #include <nrf.h>
@@ -71,8 +72,18 @@ FUNC_NORETURN void sp1_safety_enter_dfu(void)
 
 FUNC_NORETURN void sp1_safety_system_off(void)
 {
+	sp1_board_codecs_kill();
+	sp1_leds_clear();
+	// p0.27 is active-low; arming sense_low while held triggers instant wake
+	while (sp1_board_fn_pressed()) {
+		sp1_safety_wdt_feed_all();
+		k_msleep(20);
+	}
+	k_msleep(50);
 	(void)irq_lock();
 	sp1_board_prepare_system_off();
+	NRF_P0->LATCH = 0xFFFFFFFFU;
+	NRF_P1->LATCH = 0xFFFFFFFFU;
 	NRF_POWER->RESETREAS = 0xFFFFFFFFU;
 	__DSB();
 	NRF_POWER->SYSTEMOFF = 1;

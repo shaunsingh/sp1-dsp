@@ -1,6 +1,4 @@
 /*
- * SPDX-License-Identifier: MIT
- *
  * Teenage Engineering SP-1 (nRF52840) — Audited USB-C DAC Devicetree
  *
  * Non-negotiable flash layout:

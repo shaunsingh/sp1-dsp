@@ -7,6 +7,7 @@
 #include "ui.h"
 #include "usb.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -55,6 +56,9 @@ static void cdc_uart_isr(const struct device *dev, void *user_data)
 
 				(void)ring_buf_get_finish(&g_tx_rb, sent > 0 ? (uint32_t)sent : 0U);
 				k_spin_unlock(&g_tx_lock, key);
+				if (sent <= 0) {
+					break;
+				}
 			}
 		}
 	}
@@ -127,12 +131,20 @@ static void handle_cmd(char *cmd)
 	} else if (strcmp(cmd, "perf reset") == 0) {
 		sp1_audio_reset_perf();
 		cli_puts("PERF RESET\r\n");
+	} else if (strcmp(cmd, "stacks") == 0) {
+		size_t main_unused = 0U;
+
+		(void)k_thread_stack_space_get(k_current_get(), &main_unused);
+		snprintf(out, sizeof(out), "STACKS main_unused=%u audio_unused=%u\r\n",
+			 (unsigned)main_unused, (unsigned)sp1_audio_stack_unused());
+		cli_puts(out);
 	} else if (strcmp(cmd, "selftest") == 0) {
 		snprintf(out, sizeof(out),
-			 "SELFTEST cs42=%s tas=%s osc=0x%02x step=%u i2s_rst=%u vbus=%u chg=%u pgood=%u fn=%u iset=%d\r\n",
+			 "SELFTEST cs42=%s tas=%s osc=0x%02x step=%u hp=%u det1=0x%02x i2s_rst=%u vbus=%u chg=%u pgood=%u fn=%u iset=%d\r\n",
 			 sp1_cs42l42_is_online() ? "OK" : "OFFLINE",
 			 sp1_tas2505_is_online() ? "OK" : "OFFLINE",
 			 sp1_cs42l42_osc_stat(), sp1_cs42l42_init_step(),
+			 sp1_cs42l42_poll_plug_inserted(NULL), sp1_cs42l42_det_status(),
 			 sp1_audio_i2s_restarts(),
 			 sp1_board_usb_vbus(), sp1_board_charging(),
 			 sp1_board_pgood(), sp1_board_fn_pressed(),
@@ -168,7 +180,13 @@ static void handle_cmd(char *cmd)
 			cli_puts(out);
 		}
 	} else if (strncmp(cmd, "vol ", 4) == 0 && g_ops) {
-		float db = strtof(cmd + 4, NULL);
+		char *end = NULL;
+		float db = strtof(cmd + 4, &end);
+
+		if (end == cmd + 4 || *end != '\0' || !isfinite(db)) {
+			cli_puts("ERR vol <dB>\r\n");
+			return;
+		}
 		g_ops->set_vol_db(db);
 		snprintf(out, sizeof(out), "VOL %.2fdB\r\n", (double)db);
 		cli_puts(out);
@@ -292,7 +310,7 @@ static void handle_cmd(char *cmd)
 		k_msleep(20);
 		sp1_safety_enter_dfu();
 	} else if (cmd[0] != '\0') {
-		cli_puts("cmds: status perf [reset] selftest pincheck peq vol <dB> bypass on|off slot <0..3> out auto|hp|spk|bt bt <cmd> spatial <mode> loudness <mode> atmos <cmd> dfu\r\n");
+		cli_puts("cmds: status perf [reset] stacks selftest pincheck peq vol <dB> bypass on|off slot <0..3> out auto|hp|spk|bt bt <cmd> spatial <mode> loudness <mode> atmos <cmd> dfu\r\n");
 	}
 }
 

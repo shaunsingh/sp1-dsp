@@ -42,6 +42,10 @@ gcc "${CFLAGS[@]}" "${INCS[@]}" \
   "$ROOT/proto/avrcp.c" "$ROOT/proto/dyson.c" "$ROOT/proto/cybt.c" "$ROOT/verify/avrcp.c" -lm -o "$TMP/avrcp"
 "$TMP/avrcp"
 
+echo "== ui ladder & button c unit (asan/ubsan) =="
+gcc "${CFLAGS[@]}" "${INCS[@]}" "$ROOT/verify/ui.c" -o "$TMP/ui"
+"$TMP/ui"
+
 echo "== walkplay js diff harness (asan/ubsan) =="
 gcc "${CFLAGS[@]}" "${INCS[@]}" \
   "$ROOT/proto/walkplay.c" "$ROOT/dsp/peq.c" "$ROOT/verify/harness.c" -lm -o "$TMP/harness"

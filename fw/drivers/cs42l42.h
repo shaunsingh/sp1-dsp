@@ -6,7 +6,7 @@
 
 #define CS42L42_I2C_ADDR          0x48U
 #define CS42L42_REG_SFTRAMP_RATE  0x100AU
-#define CS42L42_REG_TSRS_PLUG     0x130FU
+#define CS42L42_REG_DET_STATUS1   0x1B77U
 #define CS42L42_REG_HP_CTL        0x2001U
 #define CS42L42_REG_CLASSH_CTL    0x2101U
 #define CS42L42_REG_MIXER_CHA_VOL 0x2301U
@@ -22,5 +22,6 @@ bool sp1_cs42l42_poll_plug_inserted(bool *inserted_edge);
 bool sp1_cs42l42_is_online(void);
 uint8_t sp1_cs42l42_osc_stat(void);
 uint8_t sp1_cs42l42_init_step(void);
+uint8_t sp1_cs42l42_det_status(void);
 
 #endif // sp1_cs42l42_h

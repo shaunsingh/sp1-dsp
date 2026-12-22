@@ -1,5 +1,3 @@
-// portable walkplay hid (schemeno16, crinear protocol max) wire protocol core
-// zero zephyr/rtos dependencies so it compiles and fuzzes directly on host
 #ifndef WALKPLAY_PROTO_H
 #define WALKPLAY_PROTO_H
 
