@@ -1,6 +1,6 @@
 # sp1-dsp (Pre-sp1fw C v4 Snapshot)
 
-Archive snapshot of the pre-replacement local C firmware and DSP codebase from `shauryas-air` prior to consolidating into `sp1fw`.
+Archive snapshot of the pre-replacement local C firmware and DSP codebase prior to consolidating into `sp1fw`.
 
 ## Layout
 
