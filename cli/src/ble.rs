@@ -1,111 +1,12 @@
 use crate::Result;
 
-pub const AUTH_SERVICE: &str = "2DD10010-1C37-452D-8979-D1B4A787D0A4";
-pub const ATTR_SERVICE: &str = "2DD10020-1C37-452D-8979-D1B4A787D0A4";
-pub const ZONE_SERVICE: &str = "2DD12000-1C37-452D-8979-D1B4A787D0A4";
-pub const UUID_2007: &str = "2DD12007-1C37-452D-8979-D1B4A787D0A4";
-pub const UUIDS: [&str; 4] = [AUTH_SERVICE, ATTR_SERVICE, ZONE_SERVICE, UUID_2007];
-const MTU: usize = 20;
-const MAX_PAYLOAD: usize = 256;
-const MAX_CHUNKS: usize = (1 + MAX_PAYLOAD).div_ceil(MTU - 1);
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u16)]
-pub enum Attribute {
-    Anc = 0x400a,
-    Eq = 0x400b,
-    Battery = 0x401a,
-    VolumeLimiter = 0x4010,
-    AudioStatus = 0x4011,
-    ConversationMode = 0x4012,
-}
-
-impl Attribute {
-    pub fn get(self) -> Result<Vec<Vec<u8>>> {
-        fragment(0x90, &(self as u16).to_le_bytes())
-    }
-
-    pub fn set(self, value: &[u8]) -> Result<Vec<Vec<u8>>> {
-        if value.len() > MAX_PAYLOAD - 4 {
-            return Err("attribute value exceeds 252 bytes".into());
-        }
-        let mut payload = (self as u16).to_le_bytes().to_vec();
-        payload.extend((value.len() as u16).to_le_bytes());
-        payload.extend(value);
-        fragment(0x93, &payload)
-    }
-
-    pub fn subscribe(self) -> Result<Vec<Vec<u8>>> {
-        let [lo, hi] = (self as u16).to_le_bytes();
-        fragment(0x96, &[lo, hi, 0])
-    }
-}
-
-pub fn fragment(kind: u8, payload: &[u8]) -> Result<Vec<Vec<u8>>> {
-    if payload.len() > MAX_PAYLOAD {
-        return Err("wp01 payload exceeds 256 bytes".into());
-    }
-    let mut body = vec![kind];
-    body.extend(payload);
-    let parts = body.chunks(MTU - 1);
-    let first = 0x80 | (parts.len() as u8 - 1);
-    Ok(parts.enumerate().map(|(idx, part)| {
-        let mut frame = vec![if idx == 0 { first } else { idx as u8 & 0x7f }];
-        frame.extend(part);
-        frame
-    }).collect())
-}
-
-#[derive(Default)]
-pub struct Reassembler {
-    total: usize,
-    next: usize,
-    kind: u8,
-    payload: Vec<u8>,
-}
-
-impl Reassembler {
-    pub fn push(&mut self, frame: &[u8]) -> Result<Option<(u8, Vec<u8>)>> {
-        let result = self.consume(frame);
-        if !matches!(result, Ok(None)) {
-            *self = Self::default();
-        }
-        result
-    }
-
-    fn consume(&mut self, frame: &[u8]) -> Result<Option<(u8, Vec<u8>)>> {
-        if !(2..=MTU).contains(&frame.len()) {
-            return Err("invalid wp01 fragment size".into());
-        }
-        let index = usize::from(frame[0] & 0x7f);
-        if frame[0] & 0x80 != 0 {
-            if index >= MAX_CHUNKS {
-                return Err("too many wp01 fragments".into());
-            }
-            self.total = index + 1;
-            self.next = 1;
-            self.kind = frame[1];
-            self.payload.clear();
-            self.payload.extend(&frame[2..]);
-        } else {
-            if self.total == 0 || index != self.next {
-                return Err("stray or out-of-order wp01 fragment".into());
-            }
-            self.next += 1;
-            self.payload.extend(&frame[1..]);
-        }
-        if self.payload.len() > MAX_PAYLOAD {
-            return Err("wp01 payload exceeds 256 bytes".into());
-        }
-        if self.next == self.total {
-            return Ok(Some((self.kind, std::mem::take(&mut self.payload))));
-        }
-        if frame.len() != MTU {
-            return Err("short non-final wp01 fragment".into());
-        }
-        Ok(None)
-    }
-}
+#[cfg(target_os = "macos")]
+const UUIDS: [&str; 4] = [
+    "2DD10010-1C37-452D-8979-D1B4A787D0A4",
+    "2DD10020-1C37-452D-8979-D1B4A787D0A4",
+    "2DD12000-1C37-452D-8979-D1B4A787D0A4",
+    "2DD12007-1C37-452D-8979-D1B4A787D0A4",
+];
 
 #[cfg(any(target_os = "macos", test))]
 fn zone(name: &str) -> bool {
@@ -121,12 +22,9 @@ fn classic(data: &serde_json::Value) -> Vec<(&str, &'static str)> {
             ("device_connected", "connected"),
             ("device_not_connected", "not connected"),
         ] {
-            for entry in controller[group].as_array().into_iter().flatten() {
-                if let Some(devices) = entry.as_object() {
-                    for name in devices.keys().filter(|name| zone(name)) {
-                        matches.push((name.as_str(), state));
-                    }
-                }
+            let entries = controller[group].as_array().into_iter().flatten();
+            for devices in entries.filter_map(serde_json::Value::as_object) {
+                matches.extend(devices.keys().filter(|s| zone(s)).map(|s| (s.as_str(), state)));
             }
         }
     }
@@ -159,9 +57,7 @@ print(json.dumps([(d.name or '', a.local_name or '', a.service_uuids, a.rssi)
             found = true;
         }
     }
-    if !found {
-        println!("BLE: no matching advertisements in 5 s");
-    }
+    if !found { println!("BLE: no matching advertisements in 5 s"); }
     Ok(())
 }
 
@@ -205,12 +101,61 @@ mod tests {
         assert_eq!(classic(&data), [("Dyson Zone", "connected"), ("WP01", "not connected")]);
     }
 
+    const MTU: usize = 20;
+    const MAX_PAYLOAD: usize = 256;
+
+    fn fragment(kind: u8, payload: &[u8]) -> Result<Vec<Vec<u8>>> {
+        if payload.len() > MAX_PAYLOAD { return Err("wp01 payload exceeds 256 bytes".into()); }
+        let body = [&[kind][..], payload].concat();
+        let parts = body.chunks(MTU - 1);
+        let first = 0x80 | (parts.len() as u8 - 1);
+        Ok(parts.enumerate().map(|(idx, part)| {
+            let header = if idx == 0 { first } else { idx as u8 };
+            [&[header][..], part].concat()
+        }).collect())
+    }
+
+    #[derive(Default)]
+    struct Reassembler {
+        total: usize,
+        next: usize,
+        body: Vec<u8>,
+    }
+
+    impl Reassembler {
+        fn push(&mut self, frame: &[u8]) -> Result<Option<(u8, Vec<u8>)>> {
+            // keep partial data only after a valid non-final fragment
+            let mut msg = std::mem::take(self);
+            if !(2..=MTU).contains(&frame.len()) { return Err("invalid wp01 fragment size".into()); }
+            let index = usize::from(frame[0] & 0x7f);
+            if frame[0] & 0x80 != 0 {
+                if index > MAX_PAYLOAD / (MTU - 1) { return Err("too many wp01 fragments".into()); }
+                msg = Self { total: index + 1, ..Self::default() };
+            } else if msg.total == 0 || index != msg.next {
+                return Err("stray or out-of-order wp01 fragment".into());
+            }
+            msg.next += 1;
+            msg.body.extend_from_slice(&frame[1..]);
+            if msg.body.len() > MAX_PAYLOAD + 1 { return Err("wp01 payload exceeds 256 bytes".into()); }
+            if msg.next == msg.total { return Ok(Some((msg.body[0], msg.body[1..].to_vec()))); }
+            if frame.len() != MTU { return Err("short non-final wp01 fragment".into()); }
+            *self = msg;
+            Ok(None)
+        }
+    }
+
     #[test]
     fn attribute_packets() {
-        assert_eq!(Attribute::Anc.get().unwrap(), [[0x80, 0x90, 0x0a, 0x40]]);
-        assert_eq!(Attribute::Eq.set(&[5, 6]).unwrap(), [[0x80, 0x93, 0x0b, 0x40, 2, 0, 5, 6]]);
-        assert_eq!(Attribute::Battery.subscribe().unwrap(), [[0x80, 0x96, 0x1a, 0x40, 0]]);
-        assert!(Attribute::VolumeLimiter.set(&[0; 253]).is_err());
+        let get = |id: u16| fragment(0x90, &id.to_le_bytes());
+        let set = |id: u16, value: &[u8]| {
+            let len = (value.len() as u16).to_le_bytes();
+            fragment(0x93, &[&id.to_le_bytes()[..], &len, value].concat())
+        };
+        let subscribe = |id: u16| fragment(0x96, &[&id.to_le_bytes()[..], &[0]].concat());
+        assert_eq!(get(0x400a).unwrap(), [[0x80, 0x90, 0x0a, 0x40]]);
+        assert_eq!(set(0x400b, &[5, 6]).unwrap(), [[0x80, 0x93, 0x0b, 0x40, 2, 0, 5, 6]]);
+        assert_eq!(subscribe(0x401a).unwrap(), [[0x80, 0x96, 0x1a, 0x40, 0]]);
+        assert!(set(0x4010, &[0; 253]).is_err());
     }
 
     #[test]

@@ -1,12 +1,8 @@
-SPDX-License-Identifier: Apache-2.0
-This patch modifies the Zephyr Project, which is licensed under Apache-2.0.
-
-usbd_uac2: add an 'adaptive' property for isochronous OUT streaming
-interfaces: adaptive synchronization type, no explicit feedback endpoint.
-Against Zephyr v4.3.1; applied by scripts/apply-zephyr-patches.sh.
+usbd_uac2: add adaptive property for iso OUT streaming interfaces
+against zephyr v4.5.1
 
 diff --git a/dts/bindings/usb/uac2/zephyr,uac2-audio-streaming.yaml b/dts/bindings/usb/uac2/zephyr,uac2-audio-streaming.yaml
-index d1742344..d7a96e7a 100644
+index d1742344855..d7a96e7a5df 100644
 --- a/dts/bindings/usb/uac2/zephyr,uac2-audio-streaming.yaml
 +++ b/dts/bindings/usb/uac2/zephyr,uac2-audio-streaming.yaml
 @@ -29,6 +29,13 @@ properties:
@@ -24,7 +20,7 @@ index d1742344..d7a96e7a 100644
      type: boolean
      description: |
 diff --git a/subsys/usb/device_next/class/usbd_uac2_macros.h b/subsys/usb/device_next/class/usbd_uac2_macros.h
-index bd83a3c4..cf02a126 100644
+index 721a9a3c200..98b3719c71d 100644
 --- a/subsys/usb/device_next/class/usbd_uac2_macros.h
 +++ b/subsys/usb/device_next/class/usbd_uac2_macros.h
 @@ -627,9 +627,13 @@
@@ -61,7 +57,7 @@ index bd83a3c4..cf02a126 100644
  
  #define AS_DATA_EP_USAGE_TYPE(node)						\
  	COND_CODE_1(UTIL_AND(DT_PROP(node, implicit_feedback),			\
-@@ -1115,6 +1120,12 @@
+@@ -1123,6 +1128,12 @@ Apply only for working with non-compliant Windows UAC2 driver"
  		BUILD_ASSERT(!DT_PROP(node, implicit_feedback) ||		\
  			!AS_IS_SOF_SYNCHRONIZED(node),				\
  			"Implicit feedback on SOF synchronized clock");		\

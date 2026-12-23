@@ -1,4 +1,5 @@
 #include "safety.h"
+#include "audio.h"
 #include "ui.h"
 
 #include <zephyr/fatal.h>
@@ -7,7 +8,7 @@
 #include <zephyr/kernel.h>
 #include <zephyr/sys/reboot.h>
 #include <cmsis_core.h>
-#include <nrf.h>
+#include <nrfx.h>
 
 #define SP1_GPREGRET_DFU  0x57U
 #define SP1_WDT_TIMEOUT_S 8U
@@ -16,7 +17,7 @@ static uint32_t g_reset_reason;
 
 void sp1_safety_wdt_feed_all(void)
 {
-	// feed all 8 nrf52840 wdt reload channels (<5s bootloader trap)
+	// feed all 8 nrf52840 wdt reload channels (8s timeout)
 	const uint32_t rren = NRF_WDT->RREN;
 	for (uint32_t i = 0; i < 8U; i++) {
 		if ((rren & (1UL << i)) != 0U) NRF_WDT->RR[i] = WDT_RR_RR_Reload;
@@ -27,15 +28,17 @@ static int sp1_safety_early_init(void)
 {
 	sp1_safety_wdt_feed_all();
 #if defined(__FPU_PRESENT) && (__FPU_PRESENT == 1) && defined(__FPU_USED) && (__FPU_USED == 1)
-	// fpscr.fz (bit 24) flushes subnormals in hw
+	// flush subnormals in hw for all threads
+	FPU->FPDSCR |= (1UL << 24);
 	__set_FPSCR(__get_FPSCR() | (1UL << 24));
 #endif
 #if defined(CoreDebug_DEMCR_TRCENA_Msk) && defined(DWT_CTRL_CYCCNTENA_Msk)
-	// enable dwt cycle counter once at boot for zero-cost stage profiling
+	// enable dwt cycle counter once at boot for stage profiling
 	CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
 	DWT->CYCCNT = 0U;
 	DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
 #endif
+	NRF_NVMC->ICACHECNF |= NVMC_ICACHECNF_CACHEPROFEN_Msk;
 	return 0;
 }
 
@@ -43,6 +46,9 @@ SYS_INIT(sp1_safety_early_init, PRE_KERNEL_1, 1);
 
 void sp1_safety_boot(void)
 {
+#if defined(__FPU_PRESENT) && (__FPU_PRESENT == 1) && defined(__FPU_USED) && (__FPU_USED == 1)
+	FPU->FPDSCR |= (1UL << 24);
+#endif
 	g_reset_reason = NRF_POWER->RESETREAS;
 	NRF_POWER->RESETREAS = 0xFFFFFFFFU;
 	NRF_POWER->GPREGRET = 0U;
@@ -61,6 +67,7 @@ uint32_t sp1_safety_reset_reason(void) { return g_reset_reason; }
 
 FUNC_NORETURN void sp1_safety_enter_dfu(void)
 {
+	sp1_audio_stop();
 	(void)irq_lock();
 	sp1_board_codecs_kill();
 	NRF_POWER->RESETREAS = 0xFFFFFFFFU;
@@ -72,10 +79,14 @@ FUNC_NORETURN void sp1_safety_enter_dfu(void)
 
 FUNC_NORETURN void sp1_safety_system_off(void)
 {
+	sp1_audio_stop();
 	sp1_board_codecs_kill();
 	sp1_leds_clear();
-	// p0.27 is active-low; arming sense_low while held triggers instant wake
-	while (sp1_board_fn_pressed()) {
+	// p0.27 is active-low and lpcomp ain0 triggers on t4; wait for release (bounded)
+	for (uint32_t waited = 0U; waited < 3000U; waited += 20U) {
+		if (!sp1_board_fn_pressed() && !sp1_board_l1_high()) {
+			break;
+		}
 		sp1_safety_wdt_feed_all();
 		k_msleep(20);
 	}

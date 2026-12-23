@@ -2,12 +2,11 @@ cmake_minimum_required(VERSION 3.20.0)
 
 set(BOARD_ROOT ${CMAKE_CURRENT_SOURCE_DIR})
 find_package(Zephyr REQUIRED HINTS $ENV{ZEPHYR_BASE})
-project(spfw LANGUAGES C)
+project(spfw LANGUAGES C ASM)
 
 target_include_directories(app PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}/drivers
   ${CMAKE_CURRENT_SOURCE_DIR}/src
-  ${CMAKE_CURRENT_SOURCE_DIR}/../data
   ${CMAKE_CURRENT_SOURCE_DIR}/../proto
   ${CMAKE_CURRENT_SOURCE_DIR}/../dsp
 )
@@ -24,27 +23,58 @@ target_sources(app PRIVATE
   drivers/tas2505.c
   drivers/cybt.c
   ../proto/walkplay.c
-  ../proto/cybt.c
+  ../proto/wiced.c
   ../proto/avrcp.c
-  ../proto/dyson.c
   ../dsp/asrc.c
   ../dsp/atmos.c
+  ../dsp/bed.c
   ../dsp/codec.c
   ../dsp/loudness.c
   ../dsp/peq.c
   ../dsp/spatial.c
-  ../dsp/emmc.c
+  ../dsp/m4f/asrc.S
+  ../dsp/m4f/biquad.S
+  ../dsp/m4f/emit.S
+  ../dsp/m4f/fdn.S
+  ../dsp/m4f/hrtf.S
+  ../dsp/m4f/spatial.S
 )
 
-# fpv4-sp-d16 vfma/vfms=3cyc vs vmul+vadd=2cyc: off saves 6,860 cyc/ms (-10.7% cpu)
+# disable fma contraction on fpv4-sp-d16 where vfma/vfms is slower than vmul+vadd
 set_source_files_properties(
+  src/audio.c
   ../dsp/spatial.c
   ../dsp/loudness.c
   ../dsp/atmos.c
   ../dsp/asrc.c
   ../dsp/peq.c
+  ../dsp/bed.c
   PROPERTIES
   COMPILE_OPTIONS "-O3;-fno-math-errno;-fno-trapping-math;-ffp-contract=off;-fno-tree-loop-distribute-patterns"
 )
 
+zephyr_linker_sources(RAMFUNC_SECTION ramfunc.ld)
 target_link_libraries(app PRIVATE m)
+
+# strip source, build, and sdk roots from C and assembly debug info
+get_filename_component(SP1_ROOT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/.." ABSOLUTE)
+get_filename_component(SP1_BIN_DIR "${CMAKE_BINARY_DIR}" ABSOLUTE)
+set(SP1_C_MAPS
+  "-ffile-prefix-map=${SP1_ROOT_DIR}=."
+  "-ffile-prefix-map=${SP1_BIN_DIR}=build"
+  "-fdebug-prefix-map=${SP1_ROOT_DIR}=."
+  "-fdebug-prefix-map=${SP1_BIN_DIR}=build"
+)
+set(SP1_ASM_MAP_LIST "--debug-prefix-map=${SP1_ROOT_DIR}=.,--debug-prefix-map=${SP1_BIN_DIR}=build")
+if(DEFINED ZEPHYR_BASE AND NOT "${ZEPHYR_BASE}" STREQUAL "")
+  get_filename_component(SP1_ZBASE "${ZEPHYR_BASE}" ABSOLUTE)
+  list(APPEND SP1_C_MAPS
+    "-ffile-prefix-map=${SP1_ZBASE}=zephyr"
+    "-fdebug-prefix-map=${SP1_ZBASE}=zephyr"
+  )
+  string(APPEND SP1_ASM_MAP_LIST ",--debug-prefix-map=${SP1_ZBASE}=zephyr")
+endif()
+target_compile_options(app PRIVATE
+  $<$<COMPILE_LANGUAGE:C>:${SP1_C_MAPS}>
+  $<$<COMPILE_LANGUAGE:ASM>:-Wa,${SP1_ASM_MAP_LIST}>
+)

@@ -12,6 +12,7 @@ Loads the compiled shared library libsp1_loudness.so and verifies:
   5. APPLE (0.65x) mode ergonomics and graceful max boost capping at whisper levels.
   6. Hypothesis randomized volume-ramp / mode-switch property suite (>= 50 examples).
 """
+import tempfile
 import ctypes
 import json
 import os
@@ -144,7 +145,6 @@ class LoudnessState(ctypes.Structure):
         ("mode", ctypes.c_uint8),
         ("bypass_active", ctypes.c_uint8),
         ("ramping", ctypes.c_uint8),
-        ("reserved", ctypes.c_uint8),
     ]
 
 
@@ -196,11 +196,11 @@ def measure_ir_mag_db(lib, mode, vol_db, freqs, ref_spl=80.0, n_fft=16384):
 
 
 def build_shared_lib(root):
-    so_path = os.path.join(root, "build", "libsp1_loudness.so")
+    so_path = os.path.join(tempfile.gettempdir(), "libsp1_loudness.so")
     os.makedirs(os.path.dirname(so_path), exist_ok=True)
     subprocess.run(
         [
-            "gcc", "-std=c11", "-O2", "-shared", "-fPIC",
+            os.environ.get("CC", "clang"), "-std=c11", "-O2", "-ffp-contract=off", "-shared", "-fPIC",
             "-Wall", "-Wextra", "-Werror",
             f"-I{os.path.join(root, 'dsp')}",
             f"-I{os.path.join(root, 'data')}",
@@ -231,7 +231,7 @@ def main():
 
     # 2. Exact 0.000 dB unity at V = 0 dB and OFF
     freqs_eval = np.geomspace(30.0, 16000.0, 400)
-    freqs_full = np.geomspace(20.0, 20000.0, 800)
+    freqs_full = np.r_[0., np.geomspace(20.0, 24000.0, 800)]
 
     mag_off, _, _ = measure_ir_mag_db(lib, SP1_LOUDNESS_OFF, -25.0, freqs_full)
     mag_u0, _, _ = measure_ir_mag_db(lib, SP1_LOUDNESS_FULL, 0.0, freqs_full)
@@ -357,8 +357,8 @@ def main():
         "sizeof_state_bytes": ctypes.sizeof(LoudnessState),
         "hypothesis_examples": 60,
     }
-    os.makedirs(os.path.join(root, "build"), exist_ok=True)
-    with open(os.path.join(root, "build", "oracle_summary.json"), "w") as f:
+    os.makedirs(os.path.join(tempfile.gettempdir()), exist_ok=True)
+    with open(os.path.join(tempfile.gettempdir(), "oracle_summary.json"), "w") as f:
         json.dump(summary, f, indent=2)
     print("\nALL TIER 2 ORACLE CHECKS PASSED!")
 

@@ -1,7 +1,7 @@
 #ifndef SP1_DATA_LOUDNESS_H
 #define SP1_DATA_LOUDNESS_H
 
-#include "../dsp/loudness.h"
+#include "../loudness.h"
 
 // iso 226:2023 9-pt pole-matched rbj lut @ 48khz (ls fc=135.6 q=0.358, hs fc=9526 q=0.909)
 #define SP1_LUT_SIZE     9u

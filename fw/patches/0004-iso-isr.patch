@@ -1,0 +1,67 @@
+--- a/drivers/usb/udc/udc_nrf.c
++++ b/drivers/usb/udc/udc_nrf.c
+@@ -156,6 +156,15 @@
+  * When endpoint is ready it responds with NAK to any further traffic.
+  */
+ static uint32_t m_ep_ready;
++static uint8_t iso_rx[2][1024] __aligned(4);
++static uint8_t iso_sel;
++static void (*iso_cb)(const uint8_t *, uint32_t);
++
++void udc_nrf_iso_out_set_cb(void (*cb)(const uint8_t *, uint32_t));
++void udc_nrf_iso_out_set_cb(void (*cb)(const uint8_t *, uint32_t))
++{
++	iso_cb = cb;
++}
+ 
+ /* Set bit indicates that endpoint is waiting for DMA transfer, i.e. there is
+  * USB stack buffer queued for the transfer.
+@@ -408,6 +417,17 @@
+ 	m_dma_odd ^= usbd_ep_amount_get(ep) & 1;
+ 	usbd_dma_pending_clear();
+ 
++	if (iso_cb && ep == NRF_USBD_COMMON_EPOUT8) {
++		const uint8_t *done = iso_rx[iso_sel];
++		uint32_t len = usbd_ep_amount_get(ep);
++
++		iso_sel ^= 1U;
++		dma_ep = NRF_USBD_COMMON_EPIN1;
++		k_sem_give(&dma_available);
++		iso_cb(done, len);
++		return;
++	}
++
+ 	if ((m_ep_dma_waiting & BIT(ep2bit(ep))) == 0) {
+ 		if (NRF_USBD_COMMON_EP_IS_OUT(ep) || (ep == NRF_USBD_COMMON_EPIN8)) {
+ 			/* Send event to the user - for an ISO IN or any OUT endpoint,
+@@ -459,8 +479,10 @@
+ 	m_ep_ready |= iso_ready_mask;
+ 
+ 	m_ep_armed &= ~USBD_EPISO_BIT_MASK;
+ 
+-	udc_submit_sof_event(udc_nrf_dev);
++	if (!iso_cb) {
++		udc_submit_sof_event(udc_nrf_dev);
++	}
+ }
+ 
+ static void usbd_in_packet_sent(uint8_t ep)
+@@ -596,7 +618,18 @@
+ 	size_t payload_len;
+ 	bool last_packet;
+ 	uint8_t pos;
++
++	if (iso_cb && (m_ep_ready & BIT(ep2bit(NRF_USBD_COMMON_EPOUT8))) &&
++	    !nrf_usbd_legacy_suspend_check() && k_sem_take(&dma_available, K_NO_WAIT) == 0) {
++		size_t len = nrf_usbd_legacy_epout_size_get(NRF_USBD_COMMON_EPOUT8);
+ 
++		m_ep_ready &= ~BIT(ep2bit(NRF_USBD_COMMON_EPOUT8));
++		usbd_dma_pending_set();
++		dma_ep = NRF_USBD_COMMON_EPOUT8;
++		usbd_ep_dma_start(dma_ep, (uint32_t)iso_rx[iso_sel], MIN(len, 1023U));
++		return;
++	}
++
+ 	if (req == 0 || nrf_usbd_legacy_suspend_check() ||
+ 	    k_sem_take(&dma_available, K_NO_WAIT) != 0) {
+ 		/* DMA cannot be started */

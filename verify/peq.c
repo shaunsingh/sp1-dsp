@@ -5,7 +5,8 @@
  *   -std=c11 -Wall -Wextra -Werror -Wpedantic -Wconversion
  *   -fsanitize=address,undefined -fno-omit-frame-pointer
  */
-#include "peq.h"
+#include "resample.h"
+#include "loudness.h"
 
 #include <assert.h>
 #include <math.h>
@@ -233,9 +234,7 @@ static void test_extreme_biquad_params_and_null_guards(void)
     sp1_cs42l42_split_volume(-10.0f, false, false, NULL);
     sp1_asrc_reset(NULL);
     sp1_asrc_set_ratio(NULL, 1.0);
-    assert(sp1_asrc_process_stereo(NULL, NULL, 0, NULL, 0, NULL) == 0U);
-    assert(!sp1_emmc_decode_sector(NULL, NULL, NULL));
-    assert(!sp1_emmc_encode_sector(NULL, NULL, NULL));
+    assert(sp1_asrc_process_q31(NULL, NULL, 0, NULL, 0, NULL) == 0U);
 }
 
 static void test_codec_math_and_tas2505_encoding(void)
@@ -277,37 +276,6 @@ static void test_codec_math_and_tas2505_encoding(void)
     }
 }
 
-static void test_emmc_sector_round_trip(void)
-{
-    int32_t pcm[SP1_EMMC_SECTOR_FRAMES * 8U];
-    int32_t dec[SP1_EMMC_SECTOR_FRAMES * 8U];
-    uint8_t trailers[4][8];
-    uint8_t dec_trailers[4][8];
-    uint8_t sector[SP1_EMMC_SECTOR_BYTES];
-
-    for (size_t i = 0; i < SP1_EMMC_SECTOR_FRAMES * 8U; i++) {
-        if (i == 0) pcm[i] = -8388608;
-        else if (i == 1) pcm[i] = 8388607;
-        else if (i == 2) pcm[i] = -1;
-        else if (i == 3) pcm[i] = 0;
-        else pcm[i] = (int32_t)(((i * 2654435761U) >> 8) & 0x00FFFFFFU) - 8388608;
-    }
-    for (size_t sb = 0; sb < 4; sb++) {
-        for (size_t t = 0; t < 8; t++) {
-            trailers[sb][t] = (uint8_t)(sb * 31U + t * 7U + 0xA5U);
-        }
-    }
-
-    assert(sp1_emmc_encode_sector(pcm, (const uint8_t (*)[8])trailers, sector));
-    assert(sp1_emmc_decode_sector(sector, dec, dec_trailers));
-    assert(memcmp(pcm, dec, sizeof(pcm)) == 0);
-    assert(memcmp(trailers, dec_trailers, sizeof(trailers)) == 0);
-
-    /* Out-of-range 25-bit sample rejected */
-    pcm[10] = 8388608;
-    assert(!sp1_emmc_encode_sector(pcm, (const uint8_t (*)[8])trailers, sector));
-}
-
 static void test_asrc_nonfinite_lane(void)
 {
     sp1_dsp_pipeline_t p;
@@ -318,7 +286,10 @@ static void test_asrc_nonfinite_lane(void)
         in[2U * i + 1U] = 0.25f;
     }
     size_t consumed;
-    size_t n = sp1_asrc_process_stereo(&p, in, SP1_BLOCK_FRAMES, out, SP1_BLOCK_FRAMES, &consumed);
+    int32_t x[2 * (SP1_ASRC_TAPS + SP1_BLOCK_FRAMES)] = {0};
+    for (size_t i = 0; i < 2 * SP1_BLOCK_FRAMES; ++i)
+        x[2 * SP1_ASRC_TAPS + i] = sp1_asrc_f32_to_q31(in[i]);
+    size_t n = sp1_asrc_process_q31(&p, x, SP1_BLOCK_FRAMES, out, SP1_BLOCK_FRAMES, &consumed);
     assert(n == SP1_BLOCK_FRAMES);
     for (size_t i = 0; i < n; i++) {
         assert(out[2U * i] == 0.0f);
@@ -338,10 +309,315 @@ static void test_unity_and_ceiling(void)
     const float in[] = {0.95f, -0.5f, 0.25f, -1.0f, 1.0f, 0.0f};
     int32_t out[6];
     sp1_dsp_process_stereo_block(&p, in, out, 3U);
-    const float expected[] = {0.95f, -0.5f, 0.25f, -0.975f, 0.975f, 0.0f};
+    // c2 quartic knee: at |x|=1.0f (u=0.5005005), y = 0.95 + 0.0999*p(u) = 0.9906094f
+    const float expected[] = {0.95f, -0.5f, 0.25f, -0.9906094f, 0.9906094f, 0.0f};
     for (size_t i = 0; i < 6U; i++) {
         assert(fabsf((float)out[i] - expected[i] * 8388607.0f) <= 2.0f);
     }
+}
+
+static void test_prepared_profile(void)
+{
+    sp1_dsp_pipeline_t p, reference;
+    sp1_dsp_init(&p);
+    sp1_dsp_init(&reference);
+    sp1_peq_profile_t prof = {0};
+    sp1_peq_prepared_t prepared;
+    sp1_dsp_prepare_peq_profile(&prof, &prepared);
+    sp1_dsp_apply_peq_profile(&p, &prepared);
+    sp1_dsp_set_peq_profile(&reference, &prof);
+    assert(!p.profile_xfading);
+    for (unsigned i = 0; i < SP1_PEQ_MAX_BANDS; ++i) {
+        prof.bands[i] = (sp1_peq_band_cfg_t){
+            i == 0 ? SP1_PEQ_LOW_SHELF : SP1_PEQ_PEAKING,
+            100.0f * (float)(i+1U), 0.5f, 0.7f, true
+        };
+    }
+    sp1_dsp_prepare_peq_profile(&prof, &prepared);
+    sp1_dsp_prepare_preamp(&prepared, -6.0f);
+    assert(fabsf(prepared.preamp_lin - 0.5011872f) < 1e-6f);
+    prof.preamp_db = -6.0f;
+    sp1_dsp_set_peq_profile(&reference, &prof);
+    sp1_dsp_apply_peq_profile(&p, &prepared);
+    memset(&prepared, 0, sizeof(prepared));
+    assert(p.profile_xfading && p.peq_n_gen == 1 && p.peq_n_peak == 9);
+    float in[256] = {0.25f, -0.125f};
+    int32_t out[256], expected[256];
+    sp1_dsp_process_stereo_block(&p, in, out, 128);
+    sp1_dsp_process_stereo_block(&reference, in, expected, 128);
+    assert(memcmp(out, expected, sizeof(out)) == 0);
+}
+
+static void test_rapid_tone_drag(void)
+{
+    sp1_dsp_pipeline_t p;
+    sp1_dsp_init(&p);
+    float in[128];
+    int32_t out[128], expected[128];
+    for (unsigned i = 0; i < 128; ++i) in[i] = 0.125f * sinf(0.17f * (float)i);
+    sp1_dsp_set_tone_db(&p, 0, 8.0f);
+    sp1_dsp_process_stereo_block(&p, in, out, 17);
+    sp1_dsp_pipeline_t reference = p;
+    sp1_dsp_set_tone_db(&p, 0, 12.0f);
+    assert(sp1_dsp_get_tone_peak_db(&p) == 9.0f);
+    sp1_dsp_set_tone_db(&p, 0, -4.0f);
+    sp1_dsp_set_tone_db(&p, 1, 3.0f);
+    assert(sp1_dsp_get_tone_target_peak_db(&p) == 3.0f);
+    assert(sp1_dsp_get_tone_peak_db(&p) == 8.0f);
+    // compare to submitting only final control values at exact boundary
+    sp1_dsp_process_stereo_block(&p, in, out, 64);
+    sp1_dsp_process_stereo_block(&reference, in, expected, 47);
+    sp1_dsp_set_tone_db(&reference, 0, -4.0f);
+    sp1_dsp_set_tone_db(&reference, 1, 3.0f);
+    sp1_dsp_process_stereo_block(&reference, in+94, expected+94, 17);
+    assert(memcmp(out, expected, sizeof(out)) == 0);
+    assert(p.tone_db[0] == -4.0f && p.tone_db[1] == 3.0f && p.tone_fade == 47);
+    assert(sp1_dsp_get_tone_peak_db(&p) == 8.0f);
+    sp1_dsp_set_tone_db(&p, 2, 10.0f);
+    sp1_dsp_set_tone_db(&p, 2, 0.0f);
+    sp1_dsp_process_stereo_block(&p, in, out, 47);
+    assert(!p.tone_fade && sp1_dsp_get_tone_peak_db(&p) == 3.0f);
+}
+
+static void test_unfactored_lp_and_loud_ramp(void)
+{
+    sp1_dsp_pipeline_t p;
+    sp1_dsp_init(&p);
+    sp1_peq_profile_t prof = {0};
+    prof.bands[0] = (sp1_peq_band_cfg_t){SP1_PEQ_LOW_PASS, 100.0f, 0.0f, 181.0f / 256.0f, true};
+    sp1_dsp_set_peq_profile(&p, &prof);
+    float in[128];
+    int32_t out[128];
+    for (unsigned i = 0; i < 128; ++i) in[i] = 0.1f;
+    // settle on steady path then trigger trim transition
+    for (unsigned b = 0; b < 32; ++b)
+        sp1_dsp_process_stereo_block(&p, in, out, 64);
+    sp1_dsp_set_digital_trim(&p, 0.9f);
+    sp1_dsp_process_stereo_block(&p, in, out, 64);
+    for (unsigned i = 0; i < 128; ++i) {
+        float y = (float)out[i] / 8388607.0f;
+        assert(isfinite(y) && fabsf(y) < 0.25f);
+    }
+
+    // 10x cascaded 100 Hz LP must not underflow cumulative gain or go nonfinite
+    sp1_dsp_init(&p);
+    for (unsigned b = 0; b < 10; ++b)
+        prof.bands[b] = (sp1_peq_band_cfg_t){SP1_PEQ_LOW_PASS, 100.0f, 0.0f, 181.0f / 256.0f, true};
+    sp1_dsp_set_peq_profile(&p, &prof);
+    for (unsigned b = 0; b < 64; ++b) {
+        sp1_dsp_process_stereo_block(&p, in, out, 64);
+        for (unsigned i = 0; i < 128; ++i) {
+            float y = (float)out[i] / 8388607.0f;
+            assert(isfinite(y) && fabsf(y) < 0.25f);
+        }
+    }
+    float tail = (float)out[126] / 8388607.0f;
+    assert(tail > 0.095f && tail < 0.105f);
+
+    // bypassed PEQ with active loudness ramp must keep soft ceiling & dither active
+    sp1_dsp_init(&p);
+    prof = (sp1_peq_profile_t){0};
+    prof.global_bypass = true;
+    sp1_dsp_set_peq_profile(&p, &prof);
+    sp1_loudness_state_t loud;
+    sp1_loudness_init(&loud, SP1_LOUDNESS_FULL, 80.0f);
+    sp1_loudness_update(&loud, -20.0f, NULL);
+    assert(loud.ramping);
+    memset(in, 0, sizeof(in));
+    sp1_dsp_process_unified(&p, &loud, in, out, 64);
+    int nonzero = 0;
+    for (unsigned i = 0; i < 128; ++i) nonzero += (out[i] != 0);
+    assert(nonzero > 0);
+    // verify soft ceiling clamps over-unity signal during loudness ramp
+    for (unsigned i = 0; i < 128; ++i) in[i] = 1.5f;
+    sp1_dsp_process_unified(&p, &loud, in, out, 64);
+    for (unsigned i = 0; i < 128; ++i) assert(out[i] <= 8388200 && out[i] >= -8388200);
+}
+
+// block kernels take even chunks, odd splits force the scalar path over the same frames
+static void test_trim_ramp_paths_agree(void)
+{
+    static const float drag[] = {0.8f, 0.35f, 0.36f, 0.05f, 0.0f, 1.0f};
+    sp1_dsp_pipeline_t fast, slow;
+    sp1_dsp_init(&fast);
+    sp1_peq_profile_t prof = {.preamp_db = -3.0f};
+    prof.bands[0] = (sp1_peq_band_cfg_t){SP1_PEQ_LOW_SHELF, 120.0f, 4.0f, 0.7f, true};
+    prof.bands[1] = (sp1_peq_band_cfg_t){SP1_PEQ_PEAKING, 1500.0f, -3.0f, 1.2f, true};
+    sp1_dsp_set_peq_profile(&fast, &prof);
+    float in[128];
+    int32_t a[128], b[128];
+    for (unsigned i = 0; i < 128; ++i) in[i] = 0.3f * sinf(0.11f * (float)i);
+    sp1_dsp_process_stereo_block(&fast, in, a, 64);
+    slow = fast;
+    for (unsigned d = 0; d < sizeof(drag) / sizeof(drag[0]); ++d) {
+        sp1_dsp_set_digital_trim(&fast, drag[d]);
+        sp1_dsp_set_digital_trim(&slow, drag[d]);
+        // every other move lands on a half finished ramp
+        const size_t n = d & 1U ? 64U : 32U;
+        sp1_dsp_process_stereo_block(&fast, in, a, n);
+        sp1_dsp_process_stereo_block(&slow, in, b, 15);
+        sp1_dsp_process_stereo_block(&slow, in + 30, b + 30, n - 15U);
+        for (unsigned i = 0; i < 2U * n; ++i) assert(abs(a[i] - b[i]) <= 1);
+        assert(fast.digital_trim_rem == 64U - n && slow.digital_trim_rem == 64U - n);
+        assert(fast.digital_trim_cur == slow.digital_trim_cur);
+        if (n == 64U) assert(fast.digital_trim_cur == drag[d]);
+    }
+}
+
+// drive both paths through one ramp, odd splits take the scalar path
+static void compare_ramp(sp1_dsp_pipeline_t *fast, const float *in, float target, float boost)
+{
+    sp1_dsp_pipeline_t slow = *fast;
+    sp1_dsp_pipeline_t *both[2] = { fast, &slow };
+    for (unsigned i = 0; i < 2; ++i) {
+        // the firmware installs trims above unity directly
+        if (boost > 1.0f) {
+            both[i]->digital_trim_target = boost;
+            both[i]->digital_trim_rem = SP1_XFADE_FRAMES;
+            both[i]->digital_trim_step = (boost - both[i]->digital_trim_cur) / SP1_XFADE_FRAMES;
+        } else {
+            sp1_dsp_set_digital_trim(both[i], target);
+        }
+    }
+    int32_t a[256], b[256];
+    sp1_dsp_process_stereo_block(fast, in, a, 40);
+    sp1_dsp_process_stereo_block(fast, in + 80, a + 80, 64);
+    sp1_dsp_process_stereo_block(fast, in + 208, a + 208, 24);
+    for (unsigned pos = 0; pos < 128; ) {
+        unsigned n = pos == 127 ? 1 : 63;
+        if (pos + n > 128) n = 128 - pos;
+        if (!(n & 1U)) --n;
+        sp1_dsp_process_stereo_block(&slow, in + 2 * pos, b + 2 * pos, n);
+        pos += n;
+    }
+    for (unsigned i = 0; i < 256; ++i) assert(abs(a[i] - b[i]) <= 1);
+    assert(fast->rng_state == slow.rng_state && fast->rng_prev == slow.rng_prev);
+    assert(fast->digital_trim_cur == slow.digital_trim_cur && !fast->digital_trim_rem);
+}
+
+static void test_unity_ramp_endpoint(void)
+{
+    sp1_dsp_pipeline_t p;
+    sp1_dsp_init(&p);
+    sp1_peq_profile_t prof = {.global_bypass = true};
+    sp1_dsp_set_peq_profile(&p, &prof);
+    float in[256];
+    int32_t out[256];
+    for (unsigned i = 0; i < 256; ++i) in[i] = 1.0f;
+    p.digital_trim_cur = p.digital_trim_target = 0.5f;
+    sp1_dsp_pipeline_t start = p;
+    sp1_dsp_set_digital_trim(&p, 1.0f);
+    sp1_dsp_process_stereo_block(&p, in, out, 64);
+    assert(out[126] == 8388607 && out[127] == 8388607 && out[124] < 8388607);
+    // one dither draw per scaled frame, none for the frame at unity
+    sp1_dsp_pipeline_t count = start;
+    sp1_dsp_process_stereo_block(&count, in, out, 63);
+    assert(p.rng_state == count.rng_state && p.rng_prev == count.rng_prev);
+    sp1_dsp_process_stereo_block(&p, in, out, 64);
+    for (unsigned i = 0; i < 128; ++i) assert(out[i] == 8388607);
+
+    p = start;
+    compare_ramp(&p, in, 1.0f, 0);
+    compare_ramp(&p, in, 0.25f, 0);
+    for (unsigned i = 0; i < 256; ++i) in[i] = (i & 2U ? -1.0f : 1.0f) * (0.93f + 0.0005f * (float)i);
+    compare_ramp(&p, in, 1.0f, 0);
+    compare_ramp(&p, in, 0, 1.4f);
+    compare_ramp(&p, in, 1.0f, 0);
+    // so close to unity that rounding can land there early
+    p.digital_trim_cur = p.digital_trim_target = 0.9999f;
+    compare_ramp(&p, in, 1.0f, 0);
+}
+
+static void test_nonfinite_recovery(void)
+{
+    const float bad[3] = { NAN, INFINITY, -INFINITY };
+    sp1_peq_profile_t wet = {.preamp_db = -3.0f};
+    wet.bands[0] = (sp1_peq_band_cfg_t){SP1_PEQ_LOW_SHELF, 120.0f, 4.0f, 0.7f, true};
+    wet.bands[1] = (sp1_peq_band_cfg_t){SP1_PEQ_PEAKING, 1500.0f, -3.0f, 1.2f, true};
+    sp1_peq_profile_t dry = {.global_bypass = true};
+    float in[128];
+    int32_t out[128];
+    for (unsigned k = 0; k < 3; ++k) {
+        for (unsigned n = 63; n <= 64; ++n) {
+            sp1_dsp_pipeline_t p;
+            sp1_dsp_init(&p);
+            sp1_dsp_set_peq_profile(&p, &dry);
+            for (unsigned i = 0; i < 128; ++i) in[i] = bad[k];
+            sp1_dsp_process_stereo_block(&p, in, out, n);
+            for (unsigned i = 0; i < 2 * n; ++i) assert(out[i] == 0);
+            // finite overs still saturate
+            for (unsigned i = 0; i < 128; ++i) in[i] = i & 1U ? -1.0e30f : 3.0f;
+            sp1_dsp_process_stereo_block(&p, in, out, n);
+            for (unsigned i = 0; i < 2 * n; ++i) assert(out[i] == (i & 1U ? -8388608 : 8388607));
+
+            sp1_dsp_init(&p);
+            sp1_dsp_set_peq_profile(&p, &wet);
+            for (unsigned i = 0; i < 128; ++i) in[i] = bad[k];
+            sp1_dsp_process_stereo_block(&p, in, out, n);
+            for (unsigned i = 0; i < 2 * n; ++i) assert(abs(out[i]) <= 1);
+            for (unsigned i = 0; i < 128; ++i) in[i] = 0.25f;
+            for (unsigned b = 0; b < 40; ++b) sp1_dsp_process_stereo_block(&p, in, out, n);
+            assert(out[2 * n - 1] > 1000000 && out[2 * n - 1] < 8000000);
+        }
+    }
+
+    // corrupt state and coefficients, on both paths: one exactly silent block, then audio again
+    for (unsigned n = 63; n <= 64; ++n) {
+        for (unsigned fault = 0; fault < 8; ++fault) {
+            sp1_dsp_pipeline_t p;
+            sp1_loudness_state_t loud;
+            sp1_dsp_init(&p);
+            sp1_loudness_init(&loud, SP1_LOUDNESS_FULL, 80.0f);
+            sp1_loudness_update_immediate(&loud, -20.0f, NULL);
+            sp1_dsp_set_peq_profile(&p, &wet);
+            sp1_dsp_set_tone_db(&p, 0, 3.0f);
+            for (unsigned i = 0; i < 128; ++i) in[i] = 0.1f;
+            for (unsigned b = 0; b < 4; ++b) sp1_dsp_process_unified(&p, &loud, in, out, 64);
+            const uint32_t rng = p.rng_state;
+            switch (fault) {
+            case 0: p.peq_d1[0][0] = NAN; break;
+            case 1: p.peq_d2[1][1] = INFINITY; break;
+            case 2: p.tone_d2[0][0] = NAN; break;
+            case 3: p.peq_bq[0].a1_neg = NAN; p.gen_run[0].a1n = NAN; break;
+            case 4: p.tone_bq[0].b0 = INFINITY; break;
+            case 5: loud.ls.b1 = NAN; break;
+            case 6: p.peq_preamp_lin = NAN; break;
+            default: p.digital_trim_cur = NAN; break;
+            }
+            sp1_dsp_process_unified(&p, &loud, in, out, n);
+            for (unsigned i = 0; i < 2 * n; ++i) assert(out[i] == 0);
+            assert(p.rng_state == rng);
+            for (unsigned b = 0; b < 40; ++b) sp1_dsp_process_unified(&p, &loud, in, out, n);
+            assert(out[0] > 100000 && out[0] < 8000000 && isfinite(p.peq_bq[0].a1_neg) && isfinite(loud.ls.b1));
+        }
+    }
+}
+
+static void test_preamp_before_tone_continuity(void)
+{
+    sp1_dsp_pipeline_t a, b;
+    sp1_dsp_init(&a);
+    sp1_peq_profile_t prof = {0};
+    prof.preamp_db = -6.0f;
+    sp1_dsp_set_peq_profile(&a, &prof);
+    sp1_dsp_set_tone_db(&a, 1, 6.0f);
+    float imp[128] = {0}, zero[128] = {0};
+    imp[126] = 1.0f; imp[127] = 1.0f;
+    int32_t oa[128], ob[128];
+    // run slow path through impulse, then compare fast-path silence vs slow-path silence
+    sp1_dsp_set_digital_trim(&a, 0.9f);
+    sp1_dsp_process_stereo_block(&a, imp, oa, 64);
+    b = a;
+    a.digital_trim_rem = 0U;
+    a.digital_trim_cur = a.digital_trim_target;
+    a.tone_fade = 0U;
+    b.tone_fade = 0U;
+    sp1_dsp_process_stereo_block(&a, zero, oa, 64);
+    sp1_dsp_process_stereo_block(&b, zero, ob, 64);
+    // first frame after impulse must match within trim step (~10%), not drop 2x (-6 dB)
+    float fa = (float)oa[0] / 8388607.0f;
+    float fb = (float)ob[0] / 8388607.0f;
+    assert(fabsf(fa) > 0.04f && fabsf(fb) > 0.04f && fabsf(fa - fb) < 0.01f);
 }
 
 int main(void)
@@ -353,11 +629,17 @@ int main(void)
     RUN_TEST(test_nan_inf_subnormal_injection);
     RUN_TEST(test_asrc_nonfinite_lane);
     RUN_TEST(test_unity_and_ceiling);
+    RUN_TEST(test_prepared_profile);
+    RUN_TEST(test_rapid_tone_drag);
     RUN_TEST(test_dc_nyquist_impulse_and_full_scale);
     RUN_TEST(test_rapid_bypass_toggle_click_free);
     RUN_TEST(test_extreme_biquad_params_and_null_guards);
     RUN_TEST(test_codec_math_and_tas2505_encoding);
-    RUN_TEST(test_emmc_sector_round_trip);
+    RUN_TEST(test_unfactored_lp_and_loud_ramp);
+    RUN_TEST(test_trim_ramp_paths_agree);
+    RUN_TEST(test_unity_ramp_endpoint);
+    RUN_TEST(test_nonfinite_recovery);
+    RUN_TEST(test_preamp_before_tone_continuity);
 
     printf("ALL %d C UNIT TESTS PASSED\n", g_tests_run);
     return 0;

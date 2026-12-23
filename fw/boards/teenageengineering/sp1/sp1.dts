@@ -71,87 +71,20 @@
 	nfct-pins-as-gpios;
 };
 
+&lfclk {
+	/* both crystal pins drive leds */
+	k32src = "synth";
+};
+
 &gpiote { status = "okay"; };
 &gpio0  { status = "okay"; };
 &gpio1  { status = "okay"; };
-
-&adc {
-	status = "okay";
-	#address-cells = <1>;
-	#size-cells = <0>;
-
-	/* 0: LADDER1 (P0.02 / AIN0) — Play + Track 1-4 */
-	channel@0 {
-		reg = <0>;
-		zephyr,gain = "ADC_GAIN_1_6";
-		zephyr,reference = "ADC_REF_INTERNAL";
-		zephyr,acquisition-time = <ADC_ACQ_TIME(ADC_ACQ_TIME_MICROSECONDS, 20)>;
-		zephyr,input-positive = <NRF_SAADC_AIN0>;
-		zephyr,resolution = <12>;
-	};
-
-	/* 1: LADDER2 (P0.03 / AIN1) — Vol+/-, Prev/Next */
-	channel@1 {
-		reg = <1>;
-		zephyr,gain = "ADC_GAIN_1_6";
-		zephyr,reference = "ADC_REF_INTERNAL";
-		zephyr,acquisition-time = <ADC_ACQ_TIME(ADC_ACQ_TIME_MICROSECONDS, 20)>;
-		zephyr,input-positive = <NRF_SAADC_AIN1>;
-		zephyr,resolution = <12>;
-	};
-
-	/* 2-5: Faders 1-4 (P0.05/AIN3, P0.30/AIN6, P0.04/AIN2, P0.31/AIN7) */
-	channel@2 {
-		reg = <2>;
-		zephyr,gain = "ADC_GAIN_1_6";
-		zephyr,reference = "ADC_REF_INTERNAL";
-		zephyr,acquisition-time = <ADC_ACQ_TIME(ADC_ACQ_TIME_MICROSECONDS, 20)>;
-		zephyr,input-positive = <NRF_SAADC_AIN3>;
-		zephyr,resolution = <12>;
-	};
-
-	channel@3 {
-		reg = <3>;
-		zephyr,gain = "ADC_GAIN_1_6";
-		zephyr,reference = "ADC_REF_INTERNAL";
-		zephyr,acquisition-time = <ADC_ACQ_TIME(ADC_ACQ_TIME_MICROSECONDS, 20)>;
-		zephyr,input-positive = <NRF_SAADC_AIN6>;
-		zephyr,resolution = <12>;
-	};
-
-	channel@4 {
-		reg = <4>;
-		zephyr,gain = "ADC_GAIN_1_6";
-		zephyr,reference = "ADC_REF_INTERNAL";
-		zephyr,acquisition-time = <ADC_ACQ_TIME(ADC_ACQ_TIME_MICROSECONDS, 20)>;
-		zephyr,input-positive = <NRF_SAADC_AIN2>;
-		zephyr,resolution = <12>;
-	};
-
-	channel@5 {
-		reg = <5>;
-		zephyr,gain = "ADC_GAIN_1_6";
-		zephyr,reference = "ADC_REF_INTERNAL";
-		zephyr,acquisition-time = <ADC_ACQ_TIME(ADC_ACQ_TIME_MICROSECONDS, 20)>;
-		zephyr,input-positive = <NRF_SAADC_AIN7>;
-		zephyr,resolution = <12>;
-	};
-
-	/* 6: VBATT (P0.28 / AIN4) */
-	channel@6 {
-		reg = <6>;
-		zephyr,gain = "ADC_GAIN_1_6";
-		zephyr,reference = "ADC_REF_INTERNAL";
-		zephyr,acquisition-time = <ADC_ACQ_TIME(ADC_ACQ_TIME_MICROSECONDS, 20)>;
-		zephyr,input-positive = <NRF_SAADC_AIN4>;
-		zephyr,resolution = <12>;
-	};
-};
 
 &i2c0 {
 	compatible = "nordic,nrf-twim";
 	status = "okay";
 	clock-frequency = <I2C_BITRATE_FAST>;
+	interrupts = <3 3>;
 	pinctrl-0 = <&i2c0_default>;
 	pinctrl-1 = <&i2c0_sleep>;
 	pinctrl-names = "default", "sleep";
@@ -159,6 +92,7 @@
 
 &i2s0 {
 	status = "okay";
+	interrupts = <37 0>;
 	pinctrl-0 = <&i2s0_default>;
 	pinctrl-1 = <&i2s0_sleep>;
 	pinctrl-names = "default", "sleep";
@@ -169,6 +103,7 @@
 	status = "okay";
 	current-speed = <115200>;
 	hw-flow-control;
+	interrupts = <2 2>;
 	pinctrl-0 = <&uart0_default>;
 	pinctrl-1 = <&uart0_sleep>;
 	pinctrl-names = "default", "sleep";
@@ -192,6 +127,7 @@
 
 zephyr_udc0: &usbd {
 	compatible = "nordic,nrf-usbd";
+	interrupts = <39 1>;
 	status = "okay";
 };
 

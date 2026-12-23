@@ -1,12 +1,8 @@
-SPDX-License-Identifier: Apache-2.0
-This patch modifies the Zephyr Project, which is licensed under Apache-2.0.
-
-udc_nrf: add CONFIG_UDC_NRF_ISO_OUT_ONLY, which sets ISOSPLIT to OneDir so the
-whole 1 KiB isochronous buffer serves ISO OUT (packets up to 1023 bytes).
-Against Zephyr v4.3.1; applied by scripts/apply-zephyr-patches.sh.
+udc_nrf: add CONFIG_UDC_NRF_ISO_OUT_ONLY for ISOSPLIT OneDir (1 KiB ISO OUT)
+against zephyr v4.5.1
 
 diff --git a/drivers/usb/udc/Kconfig.nrf b/drivers/usb/udc/Kconfig.nrf
-index bcb0e1f0..5381cc77 100644
+index bcb0e1f017b..5381cc771fa 100644
 --- a/drivers/usb/udc/Kconfig.nrf
 +++ b/drivers/usb/udc/Kconfig.nrf
 @@ -19,4 +19,11 @@ config UDC_NRF_THREAD_STACK_SIZE
@@ -22,10 +18,10 @@ index bcb0e1f0..5381cc77 100644
 +
  endif # UDC_NRF
 diff --git a/drivers/usb/udc/udc_nrf.c b/drivers/usb/udc/udc_nrf.c
-index 7b18862f..e2790fed 100644
+index 81aa85c2266..117e2f9653e 100644
 --- a/drivers/usb/udc/udc_nrf.c
 +++ b/drivers/usb/udc/udc_nrf.c
-@@ -835,7 +835,11 @@ static void nrf_usbd_legacy_enable(void)
+@@ -859,7 +859,11 @@ static void nrf_usbd_legacy_enable(void)
  		__DSB();
  	}
  

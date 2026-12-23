@@ -1,17 +1,20 @@
-/*
- *
- * Host unit & fuzz test for portable WICED HCI-Control encoder/parser/state machine
- * (proto/cybt_hci_core.c). Built with -fsanitize=address,undefined -Wall -Wextra -Werror.
- */
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
 
-#include "cybt.h"
+#include "wiced.h"
 
 static void feed_cb(void *ctx, const cybt_frame_t *frame)
 {
-	cybt_core_handle_frame((cybt_ctx_t *)ctx, frame);
+	cybt_core_handle_frame(ctx, frame);
+}
+
+static void event(cybt_ctx_t *ctx, uint16_t opcode, const uint8_t *payload, uint16_t len)
+{
+	uint8_t frame[256];
+	size_t n = cybt_encode_frame(opcode, payload, len, frame, sizeof(frame));
+	assert(n == CYBT_HDR_LEN + len);
+	cybt_parser_feed(&ctx->parser, frame, n, feed_cb, ctx);
 }
 
 int main(void)
@@ -22,83 +25,168 @@ int main(void)
 	cybt_core_init(&ctx);
 	assert(ctx.state == CYBT_STATE_OFF);
 
-	/* 1. Reset/power-down invariant: frames ignored while OFF */
+	// ignore startup while powered down
 	size_t n = cybt_encode_frame(CYBT_EVT_DEVICE_STARTED, NULL, 0, buf, sizeof(buf));
 	assert(n == 5U && buf[0] == 0x19U && buf[1] == 0x05U && buf[2] == 0x00U);
 	cybt_parser_feed(&ctx.parser, buf, n, feed_cb, &ctx);
 	assert(ctx.state == CYBT_STATE_OFF);
 
-	/* 2. Power on -> BOOTING -> DEVICE_STARTED -> IDLE */
 	cybt_core_power_on(&ctx);
 	assert(ctx.state == CYBT_STATE_BOOTING);
 	cybt_parser_feed(&ctx.parser, buf, n, feed_cb, &ctx);
 	assert(ctx.state == CYBT_STATE_IDLE);
 
-	/* 3. Inquiry command & EIR name parsing (Dyson Zone) */
 	n = cybt_encode_inquiry(true, buf, sizeof(buf));
 	assert(n == 6U && buf[1] == 0x07U && buf[5] == 0x01U);
 
-	const char *name = "Dyson Zone";
-	uint8_t inq[32];
-	size_t name_len = strlen(name);
-	inq[0] = 0x11; inq[1] = 0x22; inq[2] = 0x33; inq[3] = 0x44; inq[4] = 0x55; inq[5] = 0x66;
-	inq[6] = 0x04; inq[7] = 0x04; inq[8] = 0x24; /* Audio/Video major class */
-	inq[9] = (uint8_t)(int8_t)-48;
-	inq[10] = (uint8_t)(name_len + 1U);
-	inq[11] = 0x09U; /* Complete Local Name */
-	memcpy(&inq[12], name, name_len);
-	uint16_t inq_len = (uint16_t)(12U + name_len);
-
-	n = cybt_encode_frame(CYBT_EVT_INQUIRY_RESULT, inq, inq_len, buf, sizeof(buf));
+	const char name[] = "Dyson Zone";
+	uint8_t inq[12 + sizeof(name) - 1] = {
+		0x11, 0x22, 0x33, 0x44, 0x55, 0x66,
+		0x04, 0x04, 0x24, (uint8_t)-48, sizeof(name), 0x09
+	};
+	memcpy(inq + 12, name, sizeof(name) - 1);
 	ctx.state = CYBT_STATE_SCANNING;
-	cybt_parser_feed(&ctx.parser, buf, n, feed_cb, &ctx);
+	event(&ctx, CYBT_EVT_INQUIRY_RESULT, inq, sizeof(inq));
 	assert(ctx.scan_count == 1U);
-	assert(strcmp(ctx.scan_results[0].name, "Dyson Zone") == 0);
+	assert(strcmp(ctx.scan_results[0].name, name) == 0);
 	assert(ctx.scan_results[0].rssi == -48);
+	assert(ctx.scan_results[0].is_audio_sink);
+	assert(cybt_device_is_audio_sink(&ctx.scan_results[0]));
 	assert(ctx.scan_results[0].bda[0] == 0x11U && ctx.scan_results[0].bda[5] == 0x66U);
 
-	/* 4. CONNECT_I2S (0x0501, route=0) & START_STEREO (0x0503) encoding */
+	n = cybt_encode_inquiry(false, buf, sizeof(buf));
+	assert(n == 6U && buf[0] == 0x19U && buf[1] == 0x07U && buf[2] == 0x00U && buf[5] == 0x00U);
+
+	// duplicates retain the strongest signal and non-empty name
+	const int8_t rssi[] = {-80, -35};
+	for (size_t i = 0; i < sizeof(rssi); ++i) {
+		inq[9] = (uint8_t)rssi[i];
+		event(&ctx, CYBT_EVT_INQUIRY_RESULT, inq, 10);
+		assert(ctx.scan_count == 1U);
+		assert(ctx.scan_results[0].rssi == (i ? -35 : -48));
+		assert(strcmp(ctx.scan_results[0].name, name) == 0);
+	}
+
+	// speaker and headphones without rendering bit, microphone, phone
+	const uint32_t cod[] = {(4U << 8) | (5U << 2), (4U << 8) | (6U << 2),
+	                        (4U << 8) | (4U << 2), 0x5A020CU};
+	for (size_t i = 0; i < sizeof(cod) / sizeof(*cod); ++i) {
+		cybt_device_t dev = {.cod = cod[i]};
+		assert(cybt_device_is_audio_sink(&dev) == (i < 2));
+	}
+
+	// unknown class with sink uuid in incomplete list
+	uint8_t eir_sink[] = {
+		0x21, 0x22, 0x23, 0x24, 0x25, 0x26,
+		0, 0, 0, (uint8_t)-70,
+		0x05, 0x02, 0x0A, 0x11, 0x0B, 0x11,
+	};
+	event(&ctx, CYBT_EVT_INQUIRY_RESULT, eir_sink, sizeof(eir_sink));
+	assert(ctx.scan_count == 2U);
+	assert(ctx.scan_results[1].is_audio_sink);
+	assert(ctx.scan_results[1].name[0] == '\0');
+
+	// same address, stronger signal and name
+	uint8_t eir_sink_named[] = {
+		0x21, 0x22, 0x23, 0x24, 0x25, 0x26,
+		0x04, 0x04, 0x24, (uint8_t)-55,
+		0x04, 0x09, 'F', 'o', 'o',
+	};
+	event(&ctx, CYBT_EVT_INQUIRY_RESULT, eir_sink_named, sizeof(eir_sink_named));
+	assert(ctx.scan_count == 2U);
+	assert(ctx.scan_results[1].rssi == -55);
+	assert(strcmp(ctx.scan_results[1].name, "Foo") == 0);
+	assert(ctx.scan_results[1].cod == 0x240404U);
+	assert(ctx.scan_results[1].is_audio_sink);
+
+	uint8_t phone_inq[] = {
+		0x31, 0x32, 0x33, 0x34, 0x35, 0x36,
+		0x0C, 0x02, 0x5A, (uint8_t)-40,
+		0x06, 0x09, 'P', 'h', 'o', 'n', 'e',
+	};
+	event(&ctx, CYBT_EVT_INQUIRY_RESULT, phone_inq, sizeof(phone_inq));
+	assert(ctx.scan_count == 3U);
+	assert(!ctx.scan_results[2].is_audio_sink);
+
+	// at capacity, drop new addresses but update existing entries
+	for (uint8_t i = 3U; i < CYBT_MAX_SCAN_RESULTS; i++) {
+		uint8_t extra[10] = { i, 0x40, 0x41, 0x42, 0x43, 0x44, 0x0C, 0x02, 0x5A, (uint8_t)(int8_t)-65 };
+		event(&ctx, CYBT_EVT_INQUIRY_RESULT, extra, sizeof(extra));
+	}
+	assert(ctx.scan_count == CYBT_MAX_SCAN_RESULTS);
+	uint8_t overflow_inq[10] = { 0x99, 0x40, 0x41, 0x42, 0x43, 0x44, 0x04, 0x04, 0x24, (uint8_t)(int8_t)-20 };
+	event(&ctx, CYBT_EVT_INQUIRY_RESULT, overflow_inq, sizeof(overflow_inq));
+	assert(ctx.scan_count == CYBT_MAX_SCAN_RESULTS);
+	inq[9] = (uint8_t)-25;
+	event(&ctx, CYBT_EVT_INQUIRY_RESULT, inq, 10);
+	assert(ctx.scan_count == CYBT_MAX_SCAN_RESULTS);
+	assert(ctx.scan_results[0].rssi == -25);
+
 	n = cybt_encode_connect_i2s(ctx.scan_results[0].bda, buf, sizeof(buf));
 	assert(n == 12U && buf[1] == 0x01U && buf[2] == 0x05U && buf[11] == 0x00U);
-	n = cybt_encode_start_stereo(0x0042U, buf, sizeof(buf));
-	assert(n == 10U && buf[1] == 0x03U && buf[2] == 0x05U && buf[5] == 0x42U && buf[6] == 0x00U && buf[7] == 0x00U && buf[8] == 0x03U && buf[9] == 0x01U);
+	assert(memcmp(buf + 5, inq, 6) == 0);
 
-	/* 5. Connected -> Streaming -> Stopped -> Disconnected transitions */
-	uint8_t conn_evt[2] = { 0x42U, 0x00U };
+	// unlike stream events, the handle follows the peer address
+	uint8_t conn_evt[] = { 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x42, 0x01 };
+	ctx.state = CYBT_STATE_CONNECTING;
+	memcpy(ctx.peer_bda, inq, 6);
+	for (uint16_t len = 0; len < 8; ++len) {
+		event(&ctx, CYBT_EVT_AUDIO_CONNECTED, conn_evt, len);
+		assert(ctx.state == CYBT_STATE_CONNECTING);
+	}
 	n = cybt_encode_frame(CYBT_EVT_AUDIO_CONNECTED, conn_evt, sizeof(conn_evt), buf, sizeof(buf));
+	buf[5] ^= 1;
 	cybt_parser_feed(&ctx.parser, buf, n, feed_cb, &ctx);
-	assert(ctx.state == CYBT_STATE_CONNECTED && ctx.audio_handle == 0x0042U);
-	n = cybt_encode_frame(CYBT_EVT_AUDIO_STARTED, NULL, 0, buf, sizeof(buf));
+	assert(ctx.state == CYBT_STATE_CONNECTING);
+	buf[5] ^= 1;
 	cybt_parser_feed(&ctx.parser, buf, n, feed_cb, &ctx);
+	assert(ctx.state == CYBT_STATE_CONNECTED && ctx.audio_handle == 0x0142U);
+	n = cybt_encode_start_stereo(ctx.audio_handle, buf, sizeof(buf));
+	const uint8_t start[] = {0x19, 3, 5, 4, 0, 0x42, 1, 3, 1};
+	assert(n == sizeof(start) && memcmp(buf, start, n) == 0);
+	const uint8_t *handle = conn_evt + 6;
+	event(&ctx, CYBT_EVT_AUDIO_STARTED, handle, 2);
 	assert(ctx.state == CYBT_STATE_STREAMING);
-	n = cybt_encode_frame(CYBT_EVT_AUDIO_STOPPED, NULL, 0, buf, sizeof(buf));
-	cybt_parser_feed(&ctx.parser, buf, n, feed_cb, &ctx);
+	event(&ctx, CYBT_EVT_AUDIO_DISCONN, conn_evt, 2);
+	assert(ctx.state == CYBT_STATE_STREAMING);
+	event(&ctx, CYBT_EVT_AUDIO_STOPPED, handle, 2);
 	assert(ctx.state == CYBT_STATE_CONNECTED);
-	n = cybt_encode_frame(CYBT_EVT_AUDIO_DISCONN, NULL, 0, buf, sizeof(buf));
-	cybt_parser_feed(&ctx.parser, buf, n, feed_cb, &ctx);
+	event(&ctx, CYBT_EVT_AUDIO_DISCONN, handle, 2);
 	assert(ctx.state == CYBT_STATE_IDLE && ctx.audio_handle == 0U);
 
-	/* 6. Bond serialization & round-trip */
-	uint8_t nv_evt[18];
-	nv_evt[0] = 0x34U; nv_evt[1] = 0x12U; /* nvram_id = 0x1234 */
-	for (int i = 0; i < 16; i++) {
+	uint8_t nv_evt[142] = {0x34, 0x12};
+	for (int i = 0; i < 140; i++) {
 		nv_evt[2 + i] = (uint8_t)(0xA0U + i);
 	}
-	n = cybt_encode_frame(CYBT_EVT_NVRAM_DATA, nv_evt, sizeof(nv_evt), buf, sizeof(buf));
-	cybt_parser_feed(&ctx.parser, buf, n, feed_cb, &ctx);
+	event(&ctx, CYBT_EVT_NVRAM_DATA, nv_evt, sizeof(nv_evt));
 	assert(ctx.bond_dirty && ctx.bond.valid);
-	assert(ctx.bond.nvram_id == 0x1234U && ctx.bond.link_key_len == 16U);
+	assert(ctx.bond.nvram_id == 0x1234U && ctx.bond.link_key_len == 140U);
+	assert(ctx.bond.bda[0] == 0xA5U && ctx.bond.bda[5] == 0xA0U);
 
-	uint8_t push_buf[128];
+	uint8_t push_buf[200];
 	n = cybt_encode_push_bond(&ctx.bond, push_buf, sizeof(push_buf));
-	assert(n == 23U && push_buf[1] == 0x05U && push_buf[2] == 0x00U);
+	assert(n == 147U && push_buf[1] == 0x05U && push_buf[2] == 0x00U);
 	assert(push_buf[5] == 0x34U && push_buf[6] == 0x12U && push_buf[7] == 0xA0U);
 
-	/* 7. Power off clears state */
+	ctx.state = CYBT_STATE_CONNECTING;
+	uint8_t st_fail = 0x05U;
+	event(&ctx, CYBT_EVT_AUDIO_STATUS, &st_fail, 1);
+	assert(ctx.state == CYBT_STATE_IDLE);
+
+	// extended connection event appends a status byte
+	uint8_t conn9[] = {0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x55, 0x02, 0};
+	const uint8_t status[] = {1, 5, 0};
+	for (size_t i = 0; i < sizeof(status); ++i) {
+		ctx.state = CYBT_STATE_CONNECTING;
+		memcpy(ctx.peer_bda, inq, 6);
+		conn9[8] = status[i];
+		event(&ctx, CYBT_EVT_AUDIO_CONNECTED, conn9, sizeof(conn9));
+		assert(ctx.state == (status[i] ? CYBT_STATE_IDLE : CYBT_STATE_CONNECTED));
+	}
+	assert(ctx.audio_handle == 0x0255U);
 	cybt_core_power_off(&ctx);
 	assert(ctx.state == CYBT_STATE_OFF && ctx.scan_count == 0U && !ctx.streaming_req);
 
-	/* 8. Malformed / junk UART byte fuzzing (4,000 bytes) */
 	cybt_core_power_on(&ctx);
 	uint8_t junk[4000];
 	uint32_t rng = 0xDEADBEEFU;

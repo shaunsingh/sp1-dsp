@@ -1,44 +1,31 @@
 #!/usr/bin/env python3
-"""
-Non-destructive, strictly read-only USB probe for a stock Teenage Engineering SP-1.
-Performs ZERO flash writes, ZERO eMMC writes, and ZERO bootloader mutations.
-"""
+"""Read-only USB probe for a stock SP-1."""
 import glob
-import os
+from pathlib import Path
 import sys
 
-SP1_VID = 0x2367
-SP1_PID = 0x1701
-PROTO_MAX_VID = 0x3302
-PROTO_MAX_PID = 0x43CC
+USB_IDS = {(0x2367, 0x1701), (0x3302, 0x43CC)}
 
 
 def scan_sysfs_usb():
     hits = []
-    for dev in sorted(glob.glob("/sys/bus/usb/devices/*")):
-        vid_p = os.path.join(dev, "idVendor")
-        pid_p = os.path.join(dev, "idProduct")
-        if not (os.path.exists(vid_p) and os.path.exists(pid_p)):
-            continue
+    for name in sorted(glob.glob("/sys/bus/usb/devices/*")):
+        dev = Path(name)
         try:
-            vid = int(open(vid_p).read().strip(), 16)
-            pid = int(open(pid_p).read().strip(), 16)
+            vid = int((dev / "idVendor").read_text().strip(), 16)
+            pid = int((dev / "idProduct").read_text().strip(), 16)
         except Exception:
             continue
-        if (vid, pid) in ((SP1_VID, SP1_PID), (PROTO_MAX_VID, PROTO_MAX_PID)):
-            mfr = open(os.path.join(dev, "manufacturer")).read().strip() if os.path.exists(os.path.join(dev, "manufacturer")) else ""
-            prod = open(os.path.join(dev, "product")).read().strip() if os.path.exists(os.path.join(dev, "product")) else ""
-            ser = open(os.path.join(dev, "serial")).read().strip() if os.path.exists(os.path.join(dev, "serial")) else ""
-            hits.append((os.path.basename(dev), vid, pid, mfr, prod, ser))
+        if (vid, pid) in USB_IDS:
+            fields = (dev / key for key in ("manufacturer", "product", "serial"))
+            values = (p.read_text().strip() if p.exists() else "" for p in fields)
+            hits.append((dev.name, vid, pid, *values))
     return hits
 
 
 def scan_serial_ports():
     pats = ["/dev/ttyACM*", "/dev/cu.usbmodem*", "/dev/tty.usbmodem*"]
-    ports = []
-    for p in pats:
-        ports.extend(sorted(glob.glob(p)))
-    return ports
+    return [port for pat in pats for port in sorted(glob.glob(pat))]
 
 
 def main():

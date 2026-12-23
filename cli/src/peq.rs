@@ -4,17 +4,9 @@ use std::f64::consts::TAU;
 pub const COUNT: usize = 10;
 const RATE: f64 = 48000.0;
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
-pub enum Kind {
-    Lsq,
-    Pk,
-    Hsq,
-    Lp,
-    Hp,
-    #[default]
-    Bypass,
-}
+pub enum Kind { Lsq, Pk, Hsq, Lp, Hp, Bypass }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
@@ -28,9 +20,7 @@ pub struct Band {
 }
 
 impl Default for Band {
-    fn default() -> Self {
-        Self::new(Kind::Bypass, 1000, 0.0, 1.0)
-    }
+    fn default() -> Self { Self::new(Kind::Bypass, 1000, 0.0, 1.0) }
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
@@ -89,26 +79,23 @@ impl Profile {
         let filters: Vec<_> = self.bands.iter().filter(|b| b.kind != Kind::Bypass).map(|b| b.design()).collect();
         if filters.is_empty() { return 0.0; }
         let sweep = (0..=4096).map(|i| 20.0 * 1000_f64.powf(i as f64 / 4096.0));
-        sweep.chain(self.bands.iter().map(|b| b.freq_hz as f64)).map(|hz| {
+        sweep.chain([0.0, RATE / 2.0]).chain(self.bands.iter().map(|b| b.freq_hz as f64)).map(|hz| {
             let phase = (TAU * hz / RATE).sin_cos();
             filters.iter().map(|bq| bq.db(phase)).sum::<f64>()
         }).fold(f64::NEG_INFINITY, f64::max)
     }
 
-    pub fn compose(mut self, extra: Vec<Band>) -> Result<Self, String> {
+    pub fn compose(mut self, extra: Vec<Band>) -> Result<Self, &'static str> {
         self.bands.retain(|b| b.kind != Kind::Bypass);
         for band in extra {
             if self.bands.len() < COUNT {
                 self.bands.push(band);
                 continue;
             }
-            // at capacity fold shelves into the nearest matching shelf, never drop a band
-            let target = self.bands.iter_mut().filter(|b| b.kind == band.kind && match b.kind {
-                Kind::Lsq | Kind::Hsq => true,
-                Kind::Pk => b.freq_hz == band.freq_hz && (b.q - band.q).abs() < f64::EPSILON,
-                _ => false,
-            }).min_by_key(|b| b.freq_hz.abs_diff(band.freq_hz))
-              .ok_or("cannot compose more than 10 bands")?;
+            // at capacity fold only an exact parameter match, never warp a shelf
+            let target = self.bands.iter_mut().find(|b| {
+                b.kind == band.kind && b.freq_hz == band.freq_hz && (b.q - band.q).abs() < f64::EPSILON
+            }).ok_or("cannot compose more than 10 bands")?;
             target.gain_db += band.gain_db;
         }
         Ok(self)
@@ -123,48 +110,42 @@ pub fn tilt(db: f64) -> [Band; 2] {
     [Band::new(Kind::Lsq, 150, -db/2.0, 0.71), Band::new(Kind::Hsq, 3000, db/2.0, 0.71)]
 }
 
-pub fn presets() -> [(&'static str, Profile); 4] {
-    use Kind::{Hsq, Lsq, Pk};
-    let b = Band::new;
-    [
-        ("dyson-jm1", Profile { preamp_db: -2, bands: vec![
-            b(Lsq, 84, 6.10547, 0.863281),
-            b(Pk, 40, -9.55078, 0.558594),
-            b(Pk, 233, -1.00000, 3.042969),
-            b(Pk, 409, -2.94531, 1.351562),
-            b(Pk, 893, -0.91016, 2.343750),
-            b(Pk, 1531, -2.82812, 2.121094),
-            b(Pk, 3116, 1.70312, 4.500000),
-            b(Pk, 6037, -3.12891, 2.667969),
-            b(Pk, 7071, -8.02734, 4.000000),
-            b(Hsq, 9143, -3.56250, 1.000000),
-        ]}),
-        ("dyson-harman", Profile { preamp_db: -3, bands: vec![
-            b(Lsq, 86, 3.52344, 0.941406),
-            b(Pk, 41, -7.96484, 0.554688),
-            b(Pk, 238, -1.17188, 2.460938),
-            b(Pk, 416, -1.72266, 1.949219),
-            b(Pk, 1300, 3.08594, 1.269531),
-            b(Pk, 1509, -4.72266, 1.062500),
-            b(Pk, 3283, 2.61328, 4.500000),
-            b(Pk, 4722, 3.22656, 3.503906),
-            b(Pk, 6960, -4.39844, 4.000000),
-            b(Hsq, 13234, -10.00000, 0.500000),
-        ]}),
-        ("dyson-neutral", Profile { preamp_db: -4, bands: vec![
-            b(Lsq, 135, -2.54297, 1.000000),
-            b(Pk, 39, -6.89453, 0.613281),
-            b(Pk, 323, -1.72656, 0.500000),
-            b(Pk, 645, 0.81641, 3.066406),
-            b(Pk, 1130, 1.24609, 1.375000),
-            b(Pk, 1665, -2.26172, 1.300781),
-            b(Pk, 3284, 2.69141, 4.500000),
-            b(Pk, 4725, 3.41016, 3.289062),
-            b(Pk, 6957, -4.23438, 4.000000),
-            b(Hsq, 14000, -10.00000, 0.500000),
-        ]}),
-        ("flat", Profile { preamp_db: 0, bands: vec![Band::default(); COUNT] }),
-    ]
+include!(concat!(env!("OUT_DIR"), "/presets.rs"));
+
+#[cfg(test)]
+mod def {
+    include!("def.rs");
+
+    const GOOD: &str = "SP1_PRESET_BEGIN(\"a\", \"A one\", -4) // note\n\nSP1_PRESET_BAND(LOW_SHELF, 104, -7.5, 0.7) /* note */\nSP1_PRESET_BAND(PEAKING, 155, 1.0, 2.5)\nSP1_PRESET_END()\n";
+
+    #[test]
+    fn kinds_come_from_the_c_token() {
+        let p = parse_def(GOOD).unwrap();
+        assert_eq!(p, [DefPreset { key: "a".into(), preamp: -4,
+            bands: vec![("Lsq", 104, -7.5, 0.7), ("Pk", 155, 1.0, 2.5)] }]);
+        let shipped = parse_def(include_str!("../../dsp/data/presets.def")).unwrap();
+        assert_eq!(shipped.iter().map(|p| p.bands.len()).collect::<Vec<_>>(), [9, 6, 9, 6]);
+    }
+
+    #[test]
+    fn malformed_definitions_fail() {
+        for (from, to) in [
+            ("LOW_SHELF, 104", "LOW_SHELF, Pk, 104"), ("LOW_SHELF", "NOTCH"), ("LOW_SHELF, ", ""),
+            ("0.7)", "0.7"), ("0.7)", "0.7) junk"), ("104", "104.5"), ("104", "99999"), ("-7.5", "-7"),
+            ("-7.5", "nan"), ("-7.5", "1.0e3"), ("0.7", ""), ("-4)", "-400)"), ("-4)", "-010)"), ("-4)", "010)"), ("104", "0104"), ("-7.5", "-07.5"),
+            ("// note", "// note \\"), ("// note", "// note \\ "), ("/* note */", "/* note */ \\"), ("\"a\"", "a"),
+            ("SP1_PRESET_END()\n", ""), ("SP1_PRESET_END()", "SP1_PRESET_END(1)"), ("SP1_PRESET_BAND(P", "PRESET_BAND(P"),
+            ("SP1_PRESET_BEGIN(\"a\", \"A one\", -4) // note\n", ""),
+        ] {
+            let bad = GOOD.replacen(from, to, 1);
+            assert_ne!(bad, GOOD, "{from}");
+            assert!(parse_def(&bad).is_err(), "accepted {to:?} for {from:?}");
+        }
+        assert!(parse_def(&format!("{GOOD}{GOOD}")).is_err());
+        let band = "SP1_PRESET_BAND(PEAKING, 155, 1.0, 2.5)\n";
+        assert!(parse_def(&GOOD.replace(band, &band.repeat(10))).is_err());
+        assert!(parse_def(&GOOD.replace(band, "").replace("SP1_PRESET_BAND(LOW_SHELF, 104, -7.5, 0.7) /* note */\n", "")).is_err());
+    }
 }
 
 #[cfg(test)]
@@ -186,9 +167,11 @@ mod tests {
     #[test]
     fn dyson_headroom() {
         for (name, profile) in presets() {
-            assert_eq!(profile.bands.len(), COUNT);
+            assert!(profile.bands.len() <= COUNT);
             let peak = profile.peak();
-            assert!(peak + profile.preamp_db as f64 <= 0.0, "{name} peak {peak}");
+            let firmware_reserve = 4.0;
+            let local_preamp = (profile.preamp_db as f64 + firmware_reserve).min(0.0);
+            assert!(peak + local_preamp - firmware_reserve <= -0.5, "{name} peak {peak}");
             assert!(peak + auto_preamp(&profile, -0.5) as f64 <= -0.5);
         }
     }

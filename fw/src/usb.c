@@ -1,13 +1,11 @@
-// zephyr usb hid next-stack adapter for walkplay schemeno16 (report id 0x4b)
-// exposes vendor collection usagepage=0xff00, usage=0x01, 63-byte in/out reports
-// (64 bytes on the usb wire including report id 0x4b)
 #include "usb.h"
+#include "consumer.h"
 #include "audio.h"
 #include "dsp.h"
 
 #include <errno.h>
 #include <string.h>
-#include <nrf.h>
+#include <nrfx.h>
 #include <zephyr/device.h>
 #include <zephyr/drivers/usb/udc.h>
 #include <zephyr/kernel.h>
@@ -17,20 +15,20 @@
 #include <zephyr/usb/class/usbd_uac2.h>
 
 static const uint8_t wp_hid_report_desc[] = {
-	0x06, 0x00, 0xFF,       // usage page (vendor defined 0xff00)
-	0x09, 0x01,             // usage (0x01)
-	0xA1, 0x01,             // collection (application)
-	0x85, WP_HID_REPORT_ID, // report id (0x4b)
-	0x15, 0x00,             // logical minimum (0)
-	0x26, 0xFF, 0x00,       // logical maximum (255)
-	0x75, 0x08,             // report size (8)
-	0x95, WP_HID_PAYLOAD_LEN, // report count (63)
-	0x09, 0x01,             // usage (0x01)
-	0x81, 0x02,             // input (data, var, abs)
-	0x95, WP_HID_PAYLOAD_LEN, // report count (63)
-	0x09, 0x02,             // usage (0x02)
-	0x91, 0x02,             // output (data, var, abs)
-	0xC0,                   // end collection
+	0x06, 0x00, 0xFF,
+	0x09, 0x01,
+	0xA1, 0x01,
+	0x85, WP_HID_REPORT_ID,
+	0x15, 0x00,
+	0x26, 0xFF, 0x00,
+	0x75, 0x08,
+	0x95, WP_HID_PAYLOAD_LEN,
+	0x09, 0x01,
+	0x81, 0x02,
+	0x95, WP_HID_PAYLOAD_LEN,
+	0x09, 0x02,
+	0x91, 0x02,
+	0xC0,
 };
 
 static wp_proto_state_t g_proto;
@@ -143,7 +141,7 @@ static const struct hid_device_ops wp_hid_ops = {
 int sp1_walkplay_hid_init(const wp_proto_ops_t *ops, void *ctx)
 {
 	wp_proto_init(&g_proto, ops, ctx);
-	g_hid_dev = DEVICE_DT_GET_ONE(zephyr_hid_device);
+	g_hid_dev = DEVICE_DT_GET(DT_NODELABEL(hid_dev_0));
 	if (!device_is_ready(g_hid_dev)) {
 		return -ENODEV;
 	}
@@ -153,16 +151,159 @@ int sp1_walkplay_hid_init(const wp_proto_ops_t *ops, void *ctx)
 				   &wp_hid_ops);
 }
 
+static const uint8_t cc_report_desc[] = {
+	0x05, 0x0C,
+	0x09, 0x01,
+	0xA1, 0x01,
+	0x15, 0x00,
+	0x25, 0x01,
+	0x75, 0x01,
+	0x95, 0x07,
+	0x09, 0xCD,       // play/pause
+	0x09, 0xB5,       // next
+	0x09, 0xB6,       // prev
+	0x09, 0xB3,       // ffwd
+	0x09, 0xB4,       // rew
+	0x09, 0xE9,       // vol+
+	0x09, 0xEA,       // vol-
+	0x81, 0x02,
+	0x75, 0x01,
+	0x95, 0x01,
+	0x81, 0x03,
+	0xC0,
+};
+
+static const struct device *g_cc_dev;
+static struct k_spinlock g_cc_lock;
+static uint8_t g_cc_buf[1] __aligned(4);
+static bool g_cc_ready;
+static bool g_cc_busy;
+static sp1_consumer_t g_cc;
+static atomic_t g_uac_vol_seq;
+
+static int cc_kick(void)
+{
+	k_spinlock_key_t key = k_spin_lock(&g_cc_lock);
+
+	if (!g_cc_dev || !g_cc_ready || g_cc_busy) {
+		int ret = (!g_cc_dev || !g_cc_ready) ? -ENODEV : 0;
+
+		k_spin_unlock(&g_cc_lock, key);
+		return ret;
+	}
+	if (!g_cc.count) {
+		k_spin_unlock(&g_cc_lock, key);
+		return 0;
+	}
+	g_cc_busy = true;
+	g_cc_buf[0] = sp1_cc_pop(&g_cc);
+	k_spin_unlock(&g_cc_lock, key);
+
+	int err = hid_device_submit_report(g_cc_dev, 1U, g_cc_buf);
+
+	if (err != 0) {
+		key = k_spin_lock(&g_cc_lock);
+		g_cc_busy = false;
+		if (g_cc_ready && g_cc.count < sizeof(g_cc.queue)) {
+			for (uint8_t i = g_cc.count; i; --i) g_cc.queue[i] = g_cc.queue[i - 1U];
+			g_cc.queue[0] = g_cc_buf[0];
+			g_cc.count++;
+		}
+		k_spin_unlock(&g_cc_lock, key);
+	}
+	return err;
+}
+
+static void cc_iface_ready(const struct device *dev, const bool ready)
+{
+	ARG_UNUSED(dev);
+	k_spinlock_key_t key = k_spin_lock(&g_cc_lock);
+
+	g_cc_ready = ready;
+	g_cc_busy = false;
+	g_cc = (sp1_consumer_t){0};
+	if (ready) sp1_cc_push(&g_cc, 0U, false);
+	k_spin_unlock(&g_cc_lock, key);
+	if (ready) {
+		(void)cc_kick();
+	}
+}
+
+static void cc_in_report_done(const struct device *dev, const uint8_t *const report)
+{
+	ARG_UNUSED(dev);
+	ARG_UNUSED(report);
+	k_spinlock_key_t key = k_spin_lock(&g_cc_lock);
+
+	g_cc_busy = false;
+	k_spin_unlock(&g_cc_lock, key);
+	(void)cc_kick();
+}
+
+static const struct hid_device_ops cc_hid_ops = {
+	.iface_ready = cc_iface_ready,
+	.get_report = hid_get_report,
+	.input_report_done = cc_in_report_done,
+};
+
+static int sp1_cc_hid_init(void)
+{
+	g_cc_dev = DEVICE_DT_GET(DT_NODELABEL(hid_dev_1));
+	if (!device_is_ready(g_cc_dev)) {
+		return -ENODEV;
+	}
+	return hid_device_register(g_cc_dev, cc_report_desc, sizeof(cc_report_desc), &cc_hid_ops);
+}
+
+bool sp1_usb_cc_ready(void)
+{
+	k_spinlock_key_t key = k_spin_lock(&g_cc_lock);
+	bool ready = g_cc_ready;
+
+	k_spin_unlock(&g_cc_lock, key);
+	return ready;
+}
+
+int sp1_usb_cc_tap(uint8_t bits)
+{
+	k_spinlock_key_t key = k_spin_lock(&g_cc_lock);
+
+	if (!g_cc_ready) {
+		k_spin_unlock(&g_cc_lock, key);
+		return -ENODEV;
+	}
+	sp1_cc_push(&g_cc, bits, true);
+	sp1_cc_push(&g_cc, bits, false);
+	k_spin_unlock(&g_cc_lock, key);
+	return cc_kick();
+}
+
+int sp1_usb_cc_hold(uint8_t bits, bool down)
+{
+	k_spinlock_key_t key = k_spin_lock(&g_cc_lock);
+
+	if (!g_cc_ready) {
+		k_spin_unlock(&g_cc_lock, key);
+		return -ENODEV;
+	}
+	sp1_cc_push(&g_cc, bits, down);
+	k_spin_unlock(&g_cc_lock, key);
+	return cc_kick();
+}
+
+void sp1_usb_cc_retry(void)
+{
+	(void)cc_kick();
+}
+uint32_t sp1_usb_uac_vol_seq(void)
+{
+	return (uint32_t)atomic_get(&g_uac_vol_seq);
+}
+
 wp_proto_state_t *sp1_walkplay_hid_state(void)
 {
 	return &g_proto;
 }
-
-// composite usb device:
-// - uac2 48 khz 24-bit stereo adaptive iso out (isosplit=onedir) + feature unit
-// - walkplay schemeno16 webhid (report id 0x4b, usagepage 0xff00)
-// - usb cdc-acm hil/diagnostic cli
-// declares 100 ma max bus power (bmaxpower=50) for ios / camera adapter safety
 
 #if defined(CONFIG_SP1_USB_IDENTITY_PROTOCOL_MAX)
 #define SP1_USB_VID     0x3302U
@@ -176,11 +317,8 @@ wp_proto_state_t *sp1_walkplay_hid_state(void)
 #define SP1_USB_PRODUCT "SP-1 DAC"
 #endif
 
-// 50 * 2 ma = 100 ma (ios lightning camera adapter safe limit)
+// 100 ma bus cap for mobile hosts
 #define SP1_USB_MAX_POWER_2MA 50U
-// 49 frames/ms * 2 ch * 3 bytes/sample = 294 b (rounded up for alignment)
-#define SP1_UAC2_RX_BUF_SIZE  320U
-#define SP1_UAC2_RX_BUFS      4U
 
 USBD_DEVICE_DEFINE(sp1_usbd, DEVICE_DT_GET(DT_NODELABEL(zephyr_udc0)),
 		   SP1_USB_VID, SP1_USB_PID);
@@ -192,9 +330,13 @@ USBD_DESC_SERIAL_NUMBER_DEFINE(sp1_sn);
 USBD_DESC_CONFIG_DEFINE(sp1_cfg_desc, SP1_USB_PRODUCT);
 USBD_CONFIGURATION_DEFINE(sp1_config, 0, SP1_USB_MAX_POWER_2MA, &sp1_cfg_desc);
 
-K_MEM_SLAB_DEFINE_STATIC(uac2_rx_slab, SP1_UAC2_RX_BUF_SIZE, SP1_UAC2_RX_BUFS, 4);
+void udc_nrf_iso_out_set_cb(void (*cb)(const uint8_t *, uint32_t));
+static atomic_t g_rejected;
+static struct k_spinlock g_stream_lock;
+static bool g_alt_active;
+static bool g_suspended;
+uint32_t sp1_usb_rx_rejected(void) { return (uint32_t)atomic_get(&g_rejected); }
 
-static atomic_t g_streaming;
 static atomic_t g_rx_packets;
 static const sp1_usb_vol_ops_t *g_vol_ops;
 
@@ -204,30 +346,42 @@ static void uac2_sof_cb(const struct device *dev, void *user_data)
 	ARG_UNUSED(user_data);
 }
 
+static uint8_t g_in_terminal;
+
+// terminal updates run in the usbd thread and lifecycle messages in the work queue, so either can
+// interrupt the other: the bus state is read back under the lock, never taken from a queued message
+// a resume can overtake the queued suspend, so stopped still ends the stream once before it goes on
+static void stream_sync(const bool *alt, bool stopped)
+{
+	k_spinlock_key_t key = k_spin_lock(&g_stream_lock);
+
+	if (alt) g_alt_active = *alt;
+	g_suspended = usbd_is_suspended(&sp1_usbd);
+	const bool on = g_alt_active && !g_suspended;
+
+	if (stopped && on) sp1_audio_set_streaming(false);
+	sp1_audio_set_streaming(on);
+	k_spin_unlock(&g_stream_lock, key);
+}
+
 static void uac2_terminal_update_cb(const struct device *dev, uint8_t terminal,
 				    bool enabled, bool microframes, void *user_data)
 {
 	ARG_UNUSED(dev);
-	ARG_UNUSED(terminal);
-	ARG_UNUSED(microframes);
 	ARG_UNUSED(user_data);
-	atomic_set(&g_streaming, enabled ? 1 : 0);
-	sp1_audio_set_streaming(enabled);
+	if (terminal != g_in_terminal || microframes) return;
+
+	stream_sync(&enabled, false);
 }
 
 static void *uac2_get_recv_buf(const struct device *dev, uint8_t terminal,
 			       uint16_t size, void *user_data)
 {
-	void *buf = NULL;
-
 	ARG_UNUSED(dev);
 	ARG_UNUSED(terminal);
+	ARG_UNUSED(size);
 	ARG_UNUSED(user_data);
-	if (size > SP1_UAC2_RX_BUF_SIZE ||
-	    k_mem_slab_alloc(&uac2_rx_slab, &buf, K_NO_WAIT) != 0) {
-		return NULL;
-	}
-	return buf;
+	return NULL;
 }
 
 static void uac2_data_recv_cb(const struct device *dev, uint8_t terminal,
@@ -235,13 +389,16 @@ static void uac2_data_recv_cb(const struct device *dev, uint8_t terminal,
 {
 	ARG_UNUSED(dev);
 	ARG_UNUSED(terminal);
+	ARG_UNUSED(buf);
 	ARG_UNUSED(size);
 	ARG_UNUSED(user_data);
-	if (buf != NULL) {
-		sp1_audio_usb_rx(buf, size);
-		atomic_inc(&g_rx_packets);
-		k_mem_slab_free(&uac2_rx_slab, buf);
-	}
+}
+
+static void iso_out(const uint8_t *data, uint32_t size)
+{
+	sp1_rx_result_t result = sp1_audio_usb_rx(data, size);
+	if (result == SP1_RX_ACCEPTED) atomic_inc(&g_rx_packets);
+	else if (result == SP1_RX_REJECTED) atomic_inc(&g_rejected);
 }
 
 static int uac2_get_mute(const struct device *dev, uint8_t entity_id,
@@ -249,9 +406,8 @@ static int uac2_get_mute(const struct device *dev, uint8_t entity_id,
 {
 	ARG_UNUSED(dev);
 	ARG_UNUSED(entity_id);
-	ARG_UNUSED(channel);
 	ARG_UNUSED(user_data);
-	if (!g_vol_ops || !g_vol_ops->get_mute || !mute) {
+	if (channel != 0U || !g_vol_ops || !g_vol_ops->get_mute || !mute) {
 		return -ENOTSUP;
 	}
 	*mute = g_vol_ops->get_mute();
@@ -263,9 +419,8 @@ static int uac2_set_mute(const struct device *dev, uint8_t entity_id,
 {
 	ARG_UNUSED(dev);
 	ARG_UNUSED(entity_id);
-	ARG_UNUSED(channel);
 	ARG_UNUSED(user_data);
-	if (!g_vol_ops || !g_vol_ops->on_mute) {
+	if (channel != 0U || !g_vol_ops || !g_vol_ops->on_mute) {
 		return -ENOTSUP;
 	}
 	g_vol_ops->on_mute(mute);
@@ -277,9 +432,8 @@ static int uac2_get_volume(const struct device *dev, uint8_t entity_id,
 {
 	ARG_UNUSED(dev);
 	ARG_UNUSED(entity_id);
-	ARG_UNUSED(channel);
 	ARG_UNUSED(user_data);
-	if (!g_vol_ops || !g_vol_ops->get_volume_q8 || !vol_q8) {
+	if (channel != 0U || !g_vol_ops || !g_vol_ops->get_volume_q8 || !vol_q8) {
 		return -ENOTSUP;
 	}
 	*vol_q8 = g_vol_ops->get_volume_q8();
@@ -291,11 +445,18 @@ static int uac2_set_volume(const struct device *dev, uint8_t entity_id,
 {
 	ARG_UNUSED(dev);
 	ARG_UNUSED(entity_id);
-	ARG_UNUSED(channel);
 	ARG_UNUSED(user_data);
-	if (!g_vol_ops || !g_vol_ops->on_volume_q8) {
+	if (channel != 0U || !g_vol_ops || !g_vol_ops->on_volume_q8) {
 		return -ENOTSUP;
 	}
+	if (vol_q8 == INT16_MIN) {
+		vol_q8 = -62 * 256;
+		if (g_vol_ops->on_mute) g_vol_ops->on_mute(true);
+	}
+	if (vol_q8 < (int16_t)(-62 * 256) || vol_q8 > 0) {
+		return -ERANGE;
+	}
+	atomic_inc(&g_uac_vol_seq);
 	g_vol_ops->on_volume_q8(vol_q8);
 	return 0;
 }
@@ -307,11 +468,13 @@ static int uac2_get_volume_range(const struct device *dev, uint8_t entity_id,
 {
 	ARG_UNUSED(dev);
 	ARG_UNUSED(entity_id);
-	ARG_UNUSED(channel);
 	ARG_UNUSED(user_data);
-	*min_q8 = (int16_t)(-62 * 256); // -62.0 db
-	*max_q8 = 0;                    // 0.0 db
-	*res_q8 = 64;                   // 0.25 db
+	if (channel != 0U) {
+		return -ENOTSUP;
+	}
+	*min_q8 = (int16_t)(-62 * 256);
+	*max_q8 = 0;
+	*res_q8 = 64;
 	return 0;
 }
 
@@ -327,38 +490,99 @@ static const struct uac2_ops sp1_uac2_ops = {
 	.get_volume_range = uac2_get_volume_range,
 };
 
+static void sp1_usb_clear_active(bool drop_cc_ready)
+{
+	k_spinlock_key_t key = k_spin_lock(&g_cc_lock);
+
+	if (drop_cc_ready) {
+		g_cc_ready = false;
+	}
+	g_cc_busy = false;
+	g_cc = (sp1_consumer_t){0};
+	k_spin_unlock(&g_cc_lock, key);
+}
+
+static void sp1_usb_detach(void)
+{
+	const bool off = false;
+
+	sp1_usb_clear_active(true);
+	stream_sync(&off, false);
+	(void)usbd_disable(&sp1_usbd);
+}
+
 static void sp1_usb_msg_cb(struct usbd_context *const ctx,
 			   const struct usbd_msg *const msg)
 {
 	if (msg->type == USBD_MSG_VBUS_READY) {
 		(void)usbd_enable(ctx);
 	} else if (msg->type == USBD_MSG_VBUS_REMOVED) {
-		atomic_set(&g_streaming, 0);
-		sp1_audio_set_streaming(false);
-		(void)usbd_disable(ctx);
+		sp1_usb_detach();
+	} else if (msg->type == USBD_MSG_RESET ||
+		   (msg->type == USBD_MSG_CONFIGURATION && msg->status == 0)) {
+		// class disable already dropped the terminal and the hid interface, the host may have reopened both
+		stream_sync(NULL, false);
+	} else if (msg->type == USBD_MSG_SUSPEND) {
+		sp1_usb_clear_active(false);
+		stream_sync(NULL, true);
+	} else if (msg->type == USBD_MSG_RESUME) {
+		k_spinlock_key_t key = k_spin_lock(&g_cc_lock);
+		bool ready = g_cc_ready;
+
+		if (ready) {
+			g_cc = (sp1_consumer_t){0};
+			sp1_cc_push(&g_cc, 0U, false);
+		}
+		k_spin_unlock(&g_cc_lock, key);
+		stream_sync(NULL, false);
+		if (ready) {
+			(void)cc_kick();
+		}
 	}
 }
 
-int sp1_usb_init(const sp1_usb_vol_ops_t *vol_ops)
+void sp1_usb_stop(void)
 {
-	const struct device *uac2_dev = DEVICE_DT_GET(DT_NODELABEL(uac2_dac));
+	sp1_usb_detach();
+}
+
+int sp1_usb_init(unsigned mode, const sp1_usb_vol_ops_t *vol_ops)
+{
+	static const struct device *const devices[] = {
+		DEVICE_DT_GET(DT_NODELABEL(stereo)), DEVICE_DT_GET(DT_NODELABEL(side)),
+		DEVICE_DT_GET(DT_NODELABEL(height)), DEVICE_DT_GET(DT_NODELABEL(rear))
+	};
+	static const uint8_t terminals[] = {
+		UAC2_ENTITY_ID(DT_NODELABEL(in2)), UAC2_ENTITY_ID(DT_NODELABEL(in6)),
+		UAC2_ENTITY_ID(DT_NODELABEL(inh)), UAC2_ENTITY_ID(DT_NODELABEL(inr))
+	};
+	static const char *const names[] = { "uac2_0", "uac2_1", "uac2_2", "uac2_3" };
+	const char *skip[5] = {0};
+	unsigned n = 0;
+	if (mode >= ARRAY_SIZE(devices)) return -EINVAL;
+	const struct device *uac2_dev = devices[mode];
+	g_in_terminal = terminals[mode];
+#define EXCLUDE(i, _) if (uac2_dev != DEVICE_DT_GET(DT_INST(i, zephyr_uac2))) skip[n++] = names[i];
+	LISTIFY(4, EXCLUDE, ())
+#undef EXCLUDE
+	udc_nrf_iso_out_set_cb(iso_out);
 	int err;
 
 	g_vol_ops = vol_ops;
 	usbd_uac2_set_ops(uac2_dev, &sp1_uac2_ops, NULL);
-
-	err = usbd_add_descriptor(&sp1_usbd, &sp1_lang);
-	err |= usbd_add_descriptor(&sp1_usbd, &sp1_mfr);
-	err |= usbd_add_descriptor(&sp1_usbd, &sp1_product);
-	err |= usbd_add_descriptor(&sp1_usbd, &sp1_sn);
-	err |= usbd_add_configuration(&sp1_usbd, USBD_SPEED_FS, &sp1_config);
-	err |= usbd_register_all_classes(&sp1_usbd, USBD_SPEED_FS, 1, NULL);
-	err |= usbd_msg_register_cb(&sp1_usbd, sp1_usb_msg_cb);
-	err |= usbd_init(&sp1_usbd);
+	err = sp1_cc_hid_init();
+	if (!err) err = usbd_add_descriptor(&sp1_usbd, &sp1_lang);
+	if (!err) err = usbd_add_descriptor(&sp1_usbd, &sp1_mfr);
+	if (!err) err = usbd_add_descriptor(&sp1_usbd, &sp1_product);
+	if (!err) err = usbd_add_descriptor(&sp1_usbd, &sp1_sn);
+	if (!err) err = usbd_add_configuration(&sp1_usbd, USBD_SPEED_FS, &sp1_config);
+	if (!err) err = usbd_register_all_classes(&sp1_usbd, USBD_SPEED_FS, 1, skip);
+	if (!err) err = usbd_msg_register_cb(&sp1_usbd, sp1_usb_msg_cb);
+	if (!err) err = usbd_init(&sp1_usbd);
 	if (err) {
 		return err;
 	}
-	// udc_nrf only fires USBDETECTED on edge; enable immediately if vbus is already present at boot
+	// udc_nrf only fires vbus ready on edge
 	if (!usbd_can_detect_vbus(&sp1_usbd) ||
 	    (NRF_POWER->USBREGSTATUS & POWER_USBREGSTATUS_VBUSDETECT_Msk) != 0U) {
 		return usbd_enable(&sp1_usbd);
@@ -366,5 +590,5 @@ int sp1_usb_init(const sp1_usb_vol_ops_t *vol_ops)
 	return 0;
 }
 
-bool sp1_usb_is_streaming(void) { return atomic_get(&g_streaming) != 0; }
+bool sp1_usb_is_streaming(void) { return sp1_audio_streaming() != 0; }
 uint32_t sp1_usb_rx_packets(void) { return (uint32_t)atomic_get(&g_rx_packets); }

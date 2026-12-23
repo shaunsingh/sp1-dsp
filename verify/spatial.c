@@ -35,7 +35,7 @@ static int test_state_size_and_nulls(void)
 
     /* NULL guards must be no-ops without crashing */
     sp1_spatial_init(NULL);
-    sp1_spatial_set_mode(NULL, SP1_SPATIAL_SPATIAL);
+    sp1_spatial_set_mode(NULL, SP1_SPATIAL_DOLBY);
     sp1_spatial_set_params(NULL, 0.5f, 0.5f, -6.0f);
     sp1_spatial_process_stereo_block(NULL, NULL, NULL, 64U);
 
@@ -73,7 +73,7 @@ static int test_off_bit_exact_bypass(void)
 static int test_silence_dc_nyquist_nan_subnormal(void)
 {
     sp1_spatial_mode_t modes[] = {
-        SP1_SPATIAL_CROSSFEED, SP1_SPATIAL_STUDIO, SP1_SPATIAL_SPATIAL
+        SP1_SPATIAL_CROSSFEED, SP1_SPATIAL_APPLE, SP1_SPATIAL_DOLBY
     };
     for (size_t m = 0; m < 3U; m++) {
         sp1_spatial_state_t s;
@@ -137,7 +137,7 @@ static int test_silence_dc_nyquist_nan_subnormal(void)
 static int test_inplace_equals_outofplace(void)
 {
     sp1_spatial_mode_t modes[] = {
-        SP1_SPATIAL_OFF, SP1_SPATIAL_CROSSFEED, SP1_SPATIAL_STUDIO, SP1_SPATIAL_SPATIAL
+        SP1_SPATIAL_OFF, SP1_SPATIAL_CROSSFEED, SP1_SPATIAL_APPLE, SP1_SPATIAL_DOLBY
     };
     for (size_t m = 0; m < 4U; m++) {
         sp1_spatial_state_t s1, s2;
@@ -173,10 +173,10 @@ static int test_rapid_mode_switching_click_free(void)
     sp1_spatial_mode_t seq[] = {
         SP1_SPATIAL_OFF,
         SP1_SPATIAL_CROSSFEED,
-        SP1_SPATIAL_STUDIO,
-        SP1_SPATIAL_SPATIAL,
+        SP1_SPATIAL_APPLE,
+        SP1_SPATIAL_DOLBY,
         SP1_SPATIAL_OFF,
-        SP1_SPATIAL_SPATIAL,
+        SP1_SPATIAL_DOLBY,
         SP1_SPATIAL_CROSSFEED,
         SP1_SPATIAL_OFF
     };
@@ -221,7 +221,7 @@ static int test_impulse_bounded_and_decays(void)
 {
     sp1_spatial_state_t s;
     sp1_spatial_init(&s);
-    sp1_spatial_set_mode(&s, SP1_SPATIAL_SPATIAL);
+    sp1_spatial_set_mode(&s, SP1_SPATIAL_DOLBY);
     s.xfade_pos = SP1_SPATIAL_XFADE_FRAMES;
 
     float in[128] = {0}, out[128] = {0};
@@ -245,6 +245,39 @@ static int test_impulse_bounded_and_decays(void)
     return 0;
 }
 
+static int test_fader_high_2x_finite_and_louder_tail(void)
+{
+    sp1_spatial_state_t sm, sh;
+    sp1_spatial_init(&sm);
+    sp1_spatial_init(&sh);
+    sp1_spatial_set_mode(&sm, SP1_SPATIAL_DOLBY);
+    sp1_spatial_set_mode(&sh, SP1_SPATIAL_DOLBY);
+    sp1_spatial_set_strength(&sm, 1.0f);
+    sp1_spatial_set_strength(&sh, 2.0f);
+    sm.mix = 1.0f;
+    sh.mix = 2.0f;
+
+    static float in[4096 * 2], om[4096 * 2], oh[4096 * 2];
+    memset(in, 0, sizeof(in));
+    in[0] = 0.5f;
+    in[1] = -0.5f;
+    sp1_spatial_process_stereo_block(&sm, in, om, 4096);
+    sp1_spatial_process_stereo_block(&sh, in, oh, 4096);
+
+    double em = 0.0, eh = 0.0;
+    for (size_t i = 0; i < 4096 * 2; ++i) {
+        CHECK(isfinite(om[i]) && isfinite(oh[i]), "non-finite output at 1x/2x");
+        CHECK(fabsf(oh[i]) < 4.0f, "2x output exploded");
+        if (i >= 1000 * 2) {
+            em += (double)om[i] * (double)om[i];
+            eh += (double)oh[i] * (double)oh[i];
+        }
+    }
+    CHECK(eh > em * 1.5, "2x high spatial did not expand room tail energy");
+    g_passed++;
+    return 0;
+}
+
 int main(void)
 {
     printf("Running SP-1 Spatial Upmixer C11 Unit Tests...\n");
@@ -254,6 +287,7 @@ int main(void)
     if (test_inplace_equals_outofplace()) return 1;
     if (test_rapid_mode_switching_click_free()) return 1;
     if (test_impulse_bounded_and_decays()) return 1;
-    printf("ALL %d/6 C11 UNIT & ASAN/UBSAN TESTS PASSED\n", g_passed);
+    if (test_fader_high_2x_finite_and_louder_tail()) return 1;
+    printf("ALL %d/7 C11 UNIT & ASAN/UBSAN TESTS PASSED\n", g_passed);
     return 0;
 }

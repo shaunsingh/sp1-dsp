@@ -89,23 +89,14 @@ static void test_channel_isolation(void)
             rms_lr(out2, N_FRAMES, &rl, &rr);
             assert(rl > 0.01 && rr > 0.01);
 
-            /* Left channels must be louder in L; right channels louder in R; FC/LFE symmetric */
-            if (strcmp(names[ch], "FC") == 0 || strcmp(names[ch], "LFE") == 0) {
-                if (strcmp(names[ch], "LFE") == 0) {
-                    /* LFE bypasses FDN: exact L == R symmetry in MID */
-                    double diff_db = fabs(20.0 * log10((rl + 1e-12) / (rr + 1e-12)));
-                    assert(diff_db < 0.001);
-                } else {
-                    /* FC direct sound is symmetric; verify exact symmetry in OFF mode */
-                    sp1_atmos_init(&s);
-                    sp1_atmos_set_layout(&s, lay);
-                    sp1_atmos_set_mode(&s, SP1_ATMOS_OFF);
-                    sp1_atmos_process_f32_to_stereo(&s, in8, out2, N_FRAMES);
-                    double ol = 0.0, or_ = 0.0;
-                    rms_lr(out2, N_FRAMES, &ol, &or_);
-                    double diff_db = fabs(20.0 * log10((ol + 1e-12) / (or_ + 1e-12)));
-                    assert(diff_db < 0.001);
-                }
+            /* Left channels must be louder in L; right channels louder in R; LFE exact mono; FC direct exact mono + balanced diffuse tail */
+            if (strcmp(names[ch], "LFE") == 0) {
+                for (size_t i = 0; i < N_FRAMES; ++i)
+                    assert(out2[2U * i] == out2[2U * i + 1U]);
+            } else if (strcmp(names[ch], "FC") == 0) {
+                for (size_t i = 0; i < SP1_ATMOS_FDN_D0; ++i)
+                    assert(out2[2U * i] == out2[2U * i + 1U]);
+                assert(fabs(rl - rr) / (rl + rr) < 0.05);
             } else if (names[ch][strlen(names[ch]) - 1] == 'L') {
                 assert(rl > rr * 1.15);
             } else {
@@ -163,6 +154,41 @@ static void test_i16_vs_f32_equivalence(void)
     }
     assert(max_diff == 0.0f);
     printf("  [3] PASS: int16 vs float equivalence (max_diff = %.2e)\n", (double)max_diff);
+}
+
+// the shortest delay is 353 frames, a poisoned damping state is silent until then
+static void test_poisoned_reverb_heals(void)
+{
+    static const int16_t silence[64 * 8];
+    static int16_t tone[64 * 8];
+    static sp1_atmos_state_t s, clean;
+    float out[128], want[128];
+    for (unsigned i = 0; i < 64 * 8; ++i) tone[i] = (int16_t)(8000.0 * sin(0.05 * (i / 8)));
+    for (unsigned k = 0; k < 6; ++k) {
+        sp1_atmos_init(&s);
+        sp1_atmos_process_i16_to_stereo(&s, silence, out, 64);
+        clean = s;
+        if (k < 4) (&s.fdn.m0)[k] = k & 1U ? INFINITY : NAN;
+        else if (k == 4) s.front.left[0].s1 = NAN;
+        else s.fl_cfg.ab0 = NAN;
+        sp1_atmos_process_i16_to_stereo(&s, silence, out, 64);
+        for (unsigned i = 0; i < 128; ++i) assert(out[i] == 0.0f);
+        const float *w = (const float *)(const void *)&s.fdn.m0;
+        for (size_t i = 0; i < sizeof(s.fdn) / 4 - 4; ++i) assert(w[i] == 0.0f);
+        // renders exactly like a state that never saw the fault
+        for (unsigned b = 0; b < 40; ++b) {
+            sp1_atmos_process_i16_to_stereo(&s, tone, out, 64);
+            sp1_atmos_process_i16_to_stereo(&clean, tone, want, 64);
+            for (unsigned i = 0; i < 128; ++i) assert(fabsf(out[i] - want[i]) < 1e-6f);
+        }
+    }
+    sp1_atmos_init(&s);
+    sp1_atmos_set_mode(&s, SP1_ATMOS_OFF);
+    s.bq_lfe.s1 = NAN;
+    sp1_atmos_process_i16_to_stereo(&s, tone, out, 64);
+    sp1_atmos_process_i16_to_stereo(&s, tone, out, 64);
+    assert(fabsf(out[100]) > 0.01f && s.bq_lfe.s1 == s.bq_lfe.s1);
+    printf("  PASS: poisoned reverb and filter state healed on the first block\n");
 }
 
 static void test_nan_inf_subnormal_guards(void)
@@ -232,8 +258,115 @@ static void test_click_free_mode_switch(void)
             sample_idx += 64U;
         }
     }
-    printf("  [5] PASS: click-free mode switching (max |dy| = %.5f)\n", (double)max_step);
     assert(max_step < 0.20f);
+    printf("  [5] PASS: click-free mode switching (max |dy| = %.5f)\n", (double)max_step);
+}
+
+static void test_history_reset(void)
+{
+    static float in8[N_FRAMES * 8U], out2[N_FRAMES * 2U];
+    for (int change_layout = 0; change_layout <= 1; ++change_layout) {
+        sp1_atmos_state_t s;
+        sp1_atmos_init(&s);
+        in8[0] = in8[2] = in8[4] = in8[6] = 0.5f;
+        if (change_layout) in8[3] = 0.5f;
+        // exercise all four delay wraps, then leave fresh impulse in itd
+        memcpy(in8 + 1536U * 8U, in8, 8U * sizeof(float));
+        sp1_atmos_process_f32_to_stereo(&s, in8, out2, 1544U);
+        assert(fabsf(out2[2U * (2U * SP1_ATMOS_FDN_D0)]) > 0.001f);
+        assert(out2[0] > 0.5f);
+        memset(in8, 0, sizeof(in8));
+        if (change_layout) {
+            sp1_atmos_set_layout(&s, SP1_LAYOUT_5_1_2);
+        } else {
+            sp1_atmos_set_mode(&s, SP1_ATMOS_OFF);
+            sp1_atmos_process_f32_to_stereo(&s, in8, out2, N_FRAMES);
+            sp1_atmos_set_mode(&s, SP1_ATMOS_MID);
+        }
+        sp1_atmos_process_f32_to_stereo(&s, in8, out2, N_FRAMES);
+        for (size_t i = 2U * SP1_ATMOS_XFADE_FRAMES; i < 2U * N_FRAMES; ++i)
+            assert(out2[i] == 0.0f);
+    }
+    printf("  [6] PASS: no delayed replay after downmix or layout switch\n");
+}
+static void test_lfe_gain(void)
+{
+    static float in8[N_FRAMES * 8U], out2[N_FRAMES * 2U];
+    for (size_t i = 0; i < N_FRAMES; ++i) in8[8U * i + 3U] = 0.25f;
+    sp1_atmos_state_t s;
+    sp1_atmos_init(&s);
+    sp1_atmos_process_f32_to_stereo(&s, in8, out2, N_FRAMES);
+    const float initial = powf(10.0f, 3.5f / 20.0f);
+    assert(fabsf(out2[2U * N_FRAMES - 2U] - 0.25f * initial) < 0.001f);
+    sp1_atmos_set_lfe_gain_db(&s, 0.0f);
+    sp1_atmos_process_f32_to_stereo(&s, in8, out2, 17U);
+    sp1_atmos_set_lfe_gain_db(&s, 0.0f);
+    sp1_atmos_process_f32_to_stereo(&s, in8, out2 + 34U, SP1_ATMOS_XFADE_FRAMES - 17U);
+    for (size_t i = 0; i < SP1_ATMOS_XFADE_FRAMES; ++i) {
+        const float t = (float)(i + 1U) / (float)SP1_ATMOS_XFADE_FRAMES;
+        assert(fabsf(out2[2U * i] - 0.25f * (initial + t * (1.0f - initial))) < 0.001f);
+    }
+    sp1_atmos_set_lfe_gain_db(&s, -6.0f);
+    sp1_atmos_process_f32_to_stereo(&s, in8, out2, 23U);
+    const float current = s.lfe_current;
+    sp1_atmos_set_lfe_gain_db(&s, 3.0f);
+    sp1_atmos_set_mode(&s, SP1_ATMOS_OFF);
+    sp1_atmos_process_f32_to_stereo(&s, in8, out2, 1U);
+    assert(s.lfe_current > current && s.lfe_current < current + 0.02f);
+    sp1_atmos_set_layout(&s, SP1_LAYOUT_5_1);
+    sp1_atmos_process_f32_to_stereo(&s, in8, out2, SP1_ATMOS_XFADE_FRAMES - 1U);
+    assert(s.lfe_current == s.lfe_gain_lin && !s.lfe_remaining);
+    printf("  [7] PASS: LFE default and gain ramp through retarget, downmix and layout change\n");
+}
+
+static void test_dual_target_and_pair_dist(void)
+{
+    static float in8[N_FRAMES * 8U], out_d[N_FRAMES * 2U], out_a[N_FRAMES * 2U];
+    memset(in8, 0, sizeof(in8));
+    for (size_t i = 0; i < N_FRAMES; ++i) {
+        in8[8U * i + 4U] = (float)(0.25 * sin(2.0 * 3.14159265358979 * 1000.0 * (double)i / 48000.0));
+    }
+    sp1_atmos_state_t sd, sa;
+    sp1_atmos_init(&sd);
+    sp1_atmos_init(&sa);
+    sp1_atmos_set_target(&sd, SP1_ATMOS_TARGET_DOLBY);
+    sp1_atmos_set_target(&sa, SP1_ATMOS_TARGET_APPLE);
+    sp1_atmos_process_f32_to_stereo(&sd, in8, out_d, N_FRAMES);
+    sp1_atmos_process_f32_to_stereo(&sa, in8, out_a, N_FRAMES);
+    assert(check_finite_buf(out_d, N_FRAMES * 2U) && check_finite_buf(out_a, N_FRAMES * 2U));
+    assert(memcmp(out_d, out_a, sizeof(out_d)) != 0);
+
+    // room_send off vs far changes tail energy cleanly
+    sp1_atmos_init(&sd);
+    sp1_atmos_init(&sa);
+    sp1_atmos_set_pair_dist(&sd, SP1_ATMOS_PAIR_AUX, SP1_ATMOS_OFF);
+    sp1_atmos_set_pair_dist(&sa, SP1_ATMOS_PAIR_AUX, SP1_ATMOS_FAR);
+    memset(in8, 0, sizeof(in8));
+    in8[4] = 0.5f;
+    sp1_atmos_process_f32_to_stereo(&sd, in8, out_d, N_FRAMES);
+    sp1_atmos_process_f32_to_stereo(&sa, in8, out_a, N_FRAMES);
+    double ed = 0.0, ea = 0.0;
+    for (size_t i = 800; i < 2U * N_FRAMES; ++i) {
+        ed += (double)out_d[i] * (double)out_d[i];
+        ea += (double)out_a[i] * (double)out_a[i];
+    }
+    assert(ea > ed * 4.0);
+    // room_scale clamps to [0.16667, 2.40] and scales room tail energy cleanly
+    sp1_atmos_init(&sd);
+    sp1_atmos_init(&sa);
+    sp1_atmos_set_room_scale(&sd, 0.0f);
+    sp1_atmos_set_room_scale(&sa, 9.0f);
+    assert(fabsf(sd.room_scale - 0.16667f) < 1e-4f && fabsf(sa.room_scale - 2.40f) < 1e-4f);
+    sp1_atmos_process_f32_to_stereo(&sd, in8, out_d, N_FRAMES);
+    sp1_atmos_process_f32_to_stereo(&sa, in8, out_a, N_FRAMES);
+    assert(check_finite_buf(out_d, N_FRAMES * 2U) && check_finite_buf(out_a, N_FRAMES * 2U));
+    ed = 0.0; ea = 0.0;
+    for (size_t i = 800; i < 2U * N_FRAMES; ++i) {
+        ed += (double)out_d[i] * (double)out_d[i];
+        ea += (double)out_a[i] * (double)out_a[i];
+    }
+    assert(ea > ed * 4.0);
+    printf("  [8] PASS: dual dolby/apple target, pair weights, and room_scale [0.167..2.40]\n");
 }
 
 int main(void)
@@ -243,7 +376,11 @@ int main(void)
     test_channel_isolation();
     test_i16_vs_f32_equivalence();
     test_nan_inf_subnormal_guards();
+    test_poisoned_reverb_heals();
     test_click_free_mode_switch();
-    printf("=== ALL 5 / 5 C UNIT TESTS PASS ===\n");
+    test_history_reset();
+    test_lfe_gain();
+    test_dual_target_and_pair_dist();
+    printf("=== ALL 8 / 8 C UNIT TESTS PASS ===\n");
     return 0;
 }

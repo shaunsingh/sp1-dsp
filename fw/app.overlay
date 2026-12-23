@@ -6,54 +6,64 @@
 		label = "WALKPLAY_HID";
 		protocol-code = "none";
 		in-report-size = <64>;
-		in-polling-period-us = <1000>;
+		in-polling-period-us = <8000>;
 		out-report-size = <64>;
-		out-polling-period-us = <1000>;
+		out-polling-period-us = <8000>;
 	};
 
-	uac2_dac: usb_audio2 {
-		compatible = "zephyr,uac2";
-		status = "okay";
-		full-speed;
-		audio-function = <AUDIO_FUNCTION_HEADSET>;
-
-		uac_clock: clock {
-			compatible = "zephyr,uac2-clock-source";
-			clock-type = "internal-fixed";
-			frequency-control = "read-only";
-			sampling-frequencies = <48000>;
-		};
-
-		usb_in: usb_in {
-			compatible = "zephyr,uac2-input-terminal";
-			clock-source = <&uac_clock>;
-			terminal-type = <USB_TERMINAL_STREAMING>;
-			front-left;
-			front-right;
-		};
-
-		fu_out: fu_out {
-			compatible = "zephyr,uac2-feature-unit";
-			data-source = <&usb_in>;
-			mute-control = "host-programmable";
-			volume-control = "host-programmable";
-		};
-
-		hp_out: hp_out {
-			compatible = "zephyr,uac2-output-terminal";
-			data-source = <&fu_out>;
-			clock-source = <&uac_clock>;
-			terminal-type = <OUTPUT_TERMINAL_HEADPHONES>;
-		};
-
-		as_play: as_play {
-			compatible = "zephyr,uac2-audio-streaming";
-			linked-terminal = <&usb_in>;
-			subslot-size = <3>;
-			bit-resolution = <24>;
-			adaptive;
-		};
+	hid_dev_1: hid_dev_1 {
+		compatible = "zephyr,hid-device";
+		label = "SP1_CONSUMER";
+		protocol-code = "none";
+		in-report-size = <1>;
+		in-polling-period-us = <1000>;
 	};
+
+#define BED front-center; low-frequency-effects; side-left; side-right;
+#define UAC(dac, clk, input, unit, output, play, channels, width, bits) \
+	dac: dac { \
+		compatible = "zephyr,uac2"; \
+		status = "okay"; \
+		full-speed; \
+		audio-function = <AUDIO_FUNCTION_HEADSET>; \
+		clk: clock { \
+			compatible = "zephyr,uac2-clock-source"; \
+			clock-type = "internal-fixed"; \
+			frequency-control = "read-only"; \
+			sampling-frequencies = <48000>; \
+		}; \
+		input: input { \
+			compatible = "zephyr,uac2-input-terminal"; \
+			clock-source = <&clk>; \
+			terminal-type = <USB_TERMINAL_STREAMING>; \
+			front-left; \
+			front-right; channels \
+		}; \
+		unit: unit { \
+			compatible = "zephyr,uac2-feature-unit"; \
+			data-source = <&input>; \
+			mute-control = "host-programmable"; \
+			volume-control = "host-programmable"; \
+		}; \
+		output: output { \
+			compatible = "zephyr,uac2-output-terminal"; \
+			data-source = <&unit>; \
+			clock-source = <&clk>; \
+			terminal-type = <OUTPUT_TERMINAL_HEADPHONES>; \
+		}; \
+		play: play { \
+			compatible = "zephyr,uac2-audio-streaming"; \
+			linked-terminal = <&input>; \
+			subslot-size = <width>; \
+			bit-resolution = <bits>; \
+			adaptive; \
+		}; \
+	};
+
+	UAC(stereo, clk2, in2, fu2, hp2, play2, , 3, 24)
+	UAC(side, clk6, in6, fu6, hp6, play6, BED, 3, 24)
+	UAC(height, clkh, inh, fuh, hph, playh, BED top-front-left; top-front-right;, 2, 16)
+	UAC(rear, clkr, inr, fur, hpr, playr, BED back-left; back-right;, 2, 16)
 };
 
 &zephyr_udc0 {

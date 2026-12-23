@@ -1,19 +1,31 @@
 #include "ui.h"
 #include "btn.h"
+#include "consumer.h"
 #include "safety.h"
+#include "usb.h"
+#include "cybt.h"
 
 #include <errno.h>
+#include <math.h>
 #include <zephyr/device.h>
 #include <zephyr/drivers/gpio.h>
 #include <zephyr/drivers/pwm.h>
 #include <zephyr/init.h>
 #include <zephyr/kernel.h>
 #include <hal/nrf_gpio.h>
-#include <nrf.h>
-#include <soc/nrfx_coredep.h>
+#include <nrfx.h>
+#include <lib/nrfx_coredep.h>
 #include <soc_nrf_common.h>
 
 #define USER DT_PATH(zephyr_user)
+
+#define SP1_LED_BAR_PCT        75U
+#define SP1_LED_BATT_PCT       15U
+#define SP1_TOGGLE_ACK_MS      90U
+#define SP1_FADER_BAR_MS       900U
+#define SP1_VOL_BAR_MS         1500U
+#define SP1_BATT_RAW_MIN       1950
+#define SP1_BATT_RAW_MAX       2480
 
 static const struct gpio_dt_spec fn_btn    = GPIO_DT_SPEC_GET(USER, fn_gpios);
 static const struct gpio_dt_spec btn_com   = GPIO_DT_SPEC_GET(USER, btn_com_gpios);
@@ -100,7 +112,6 @@ int sp1_board_io_init(void)
 		nrf_gpio_cfg_default(emmc_bus_pins[i]);
 	}
 
-	// bq24232: keep charging enabled (/ce active low), leave p1.00 input for audit
 	err |= gpio_pin_configure_dt(&chg_en, GPIO_OUTPUT_ACTIVE);
 	err |= gpio_pin_configure_dt(&chg_stat, GPIO_INPUT);
 	err |= gpio_pin_configure_dt(&pgood, GPIO_INPUT);
@@ -153,16 +164,32 @@ void sp1_board_prepare_system_off(void)
 	}
 
 	gpio_pin_set_dt(&osc_en, 0);
-	gpio_pin_set_dt(&btn_com, 0);
+	gpio_pin_set_dt(&btn_com, 1);
 	gpio_pin_set_dt(&cs42_rst, 1);
 	gpio_pin_set_dt(&tas_rst, 1);
 	gpio_pin_set_dt(&emmc_vccq, 0);
 	gpio_pin_set_dt(&bt_rst, 1);
 
-	// arm p0.27 (function, active-low) wake sense cleanly
 	nrf_gpio_cfg_sense_input(NRF_GPIO_PIN_MAP(0, 27),
 				 NRF_GPIO_PIN_PULLUP,
 				 NRF_GPIO_PIN_SENSE_LOW);
+
+	// lpcomp on ain0 (p0.02) wakes from systemoff on t4 (vdd/3 > vdd/4)
+	NRF_LPCOMP->ENABLE = 0U;
+	NRF_LPCOMP->PSEL = LPCOMP_PSEL_PSEL_AnalogInput0;
+	NRF_LPCOMP->REFSEL = LPCOMP_REFSEL_REFSEL_Ref2_8Vdd;
+	NRF_LPCOMP->ANADETECT = LPCOMP_ANADETECT_ANADETECT_Up;
+	NRF_LPCOMP->EXTREFSEL = 0U;
+	NRF_LPCOMP->HYST = LPCOMP_HYST_HYST_Enabled;
+	NRF_LPCOMP->EVENTS_READY = 0U;
+	NRF_LPCOMP->EVENTS_UP = 0U;
+	NRF_LPCOMP->EVENTS_DOWN = 0U;
+	NRF_LPCOMP->EVENTS_CROSS = 0U;
+	NRF_LPCOMP->ENABLE = 1U;
+	NRF_LPCOMP->TASKS_START = 1U;
+	for (uint32_t i = 0U; i < 10000U && !NRF_LPCOMP->EVENTS_READY; i++) {
+	}
+	NRF_LPCOMP->EVENTS_UP = 0U;
 }
 
 bool sp1_board_fn_pressed(void) { return gpio_pin_get_dt(&fn_btn) > 0; }
@@ -191,16 +218,6 @@ void sp1_leds_clear(void)
 	}
 }
 
-// single-resistor-ladder-safe sp-1 physical ux:
-// t1 tap          -> instant peq a/b bypass toggle
-// t2 tap          -> cycle preset slot (0..3)
-// t3 tap          -> output select cycle (auto -> hp -> spk)
-// t4 tap          -> fader lock/unlock toggle (default: locked)
-// vol+ / vol-     -> +/-0.25 db (synced bidirectionally with uac2 fu)
-// play tap        -> soft-ramp mute/unmute
-// function+t4 3s  -> software dfu entry
-// function 3s     -> clean system_off power-down
-
 // direct polled saadc channel inputs matching sp1.dts (ain0/1/3/6/2/7/4)
 static const uint32_t saadc_pselp[7] = {
 	SAADC_CH_PSELP_PSELP_AnalogInput0, // ladder1: play + t1..t4
@@ -214,9 +231,38 @@ static const uint32_t saadc_pselp[7] = {
 
 static const sp1_ui_ops_t *g_ops;
 static int16_t g_raw_adc[7] __aligned(4);
-static bool g_faders_unlocked; // default locked so autoeq curves are pocket-safe
 static sp1_btn_state_t g_btn;
+static sp1_fader_t g_faders[4];
+static bool g_fader_caught[4];
+static float g_fader_anchor[4];
+static uint8_t g_adc_fail;
+
+static sp1_top_mode_t g_top_mode;
+static uint32_t g_top_start_ms;
+static uint8_t g_top_bar_count;
+static bool g_ack_active;
+static uint32_t g_ack_until_ms;
+static uint8_t g_ack_idx;
+static uint8_t g_ack_duty;
+
+static bool g_fader_bar_active;
+static uint8_t g_fader_bar_idx;
+static uint32_t g_fader_bar_until_ms;
+static uint32_t g_fader_bar_stamp_ms;
+static float g_fader_bar_val;
+static bool g_vol_bar_active;
 static uint32_t g_vol_bar_until_ms;
+static uint32_t g_vol_bar_stamp_ms;
+
+static bool g_vol_hid_active;
+static bool g_vol_local_fb;
+static uint32_t g_vol_uac_seq;
+static uint32_t g_vol_press_ms;
+static uint32_t g_vol_start, g_vol_next;
+static float g_vol_dir;
+static float g_vol_tap_dir;
+static uint32_t g_vol_tap_seq;
+static uint32_t g_vol_tap_due_ms;
 
 static bool saadc_wait_event(volatile uint32_t *evt, uint32_t timeout_us)
 {
@@ -235,28 +281,39 @@ static void saadc_hw_init(void)
 	NRF_SAADC->INTENCLR = 0xFFFFFFFFU;
 	NRF_SAADC->ENABLE = 0U;
 	NRF_SAADC->RESOLUTION = SAADC_RESOLUTION_VAL_12bit;
-	NRF_SAADC->OVERSAMPLE = SAADC_OVERSAMPLE_OVERSAMPLE_Bypass;
+	NRF_SAADC->OVERSAMPLE = SAADC_OVERSAMPLE_OVERSAMPLE_Over4x;
 	NRF_SAADC->SAMPLERATE = SAADC_SAMPLERATE_MODE_Task;
 
-	const uint32_t ch_cfg =
+	const uint32_t ratio_cfg =
+		(SAADC_CH_CONFIG_RESP_Bypass << SAADC_CH_CONFIG_RESP_Pos) |
+		(SAADC_CH_CONFIG_RESN_Bypass << SAADC_CH_CONFIG_RESN_Pos) |
+		(SAADC_CH_CONFIG_GAIN_Gain1_4 << SAADC_CH_CONFIG_GAIN_Pos) |
+		(SAADC_CH_CONFIG_REFSEL_VDD1_4 << SAADC_CH_CONFIG_REFSEL_Pos) |
+		(SAADC_CH_CONFIG_TACQ_20us << SAADC_CH_CONFIG_TACQ_Pos) |
+		(SAADC_CH_CONFIG_MODE_SE << SAADC_CH_CONFIG_MODE_Pos) |
+		(SAADC_CH_CONFIG_BURST_Enabled << SAADC_CH_CONFIG_BURST_Pos);
+	const uint32_t batt_cfg =
 		(SAADC_CH_CONFIG_RESP_Bypass << SAADC_CH_CONFIG_RESP_Pos) |
 		(SAADC_CH_CONFIG_RESN_Bypass << SAADC_CH_CONFIG_RESN_Pos) |
 		(SAADC_CH_CONFIG_GAIN_Gain1_6 << SAADC_CH_CONFIG_GAIN_Pos) |
 		(SAADC_CH_CONFIG_REFSEL_Internal << SAADC_CH_CONFIG_REFSEL_Pos) |
 		(SAADC_CH_CONFIG_TACQ_20us << SAADC_CH_CONFIG_TACQ_Pos) |
 		(SAADC_CH_CONFIG_MODE_SE << SAADC_CH_CONFIG_MODE_Pos) |
-		(SAADC_CH_CONFIG_BURST_Disabled << SAADC_CH_CONFIG_BURST_Pos);
+		(SAADC_CH_CONFIG_BURST_Enabled << SAADC_CH_CONFIG_BURST_Pos);
 
-	for (size_t i = 0; i < 7U; i++) {
+	for (size_t i = 0; i < 6U; i++) {
 		NRF_SAADC->CH[i].PSELP = saadc_pselp[i];
 		NRF_SAADC->CH[i].PSELN = SAADC_CH_PSELN_PSELN_NC;
-		NRF_SAADC->CH[i].CONFIG = ch_cfg;
+		NRF_SAADC->CH[i].CONFIG = ratio_cfg;
 	}
+	NRF_SAADC->CH[6].PSELP = saadc_pselp[6];
+	NRF_SAADC->CH[6].PSELN = SAADC_CH_PSELN_PSELN_NC;
+	NRF_SAADC->CH[6].CONFIG = batt_cfg;
 	NRF_SAADC->CH[7].PSELP = SAADC_CH_PSELP_PSELP_NC;
 	NRF_SAADC->CH[7].PSELN = SAADC_CH_PSELN_PSELN_NC;
 }
 
-static void read_all_adc(void)
+static bool read_all_adc(void)
 {
 	// polled scan avoids nrfx_saadc irq hang under 1 khz usb sof
 	NRF_SAADC->ENABLE = 1U;
@@ -266,17 +323,44 @@ static void read_all_adc(void)
 	NRF_SAADC->RESULT.PTR = (uint32_t)(uintptr_t)g_raw_adc;
 	NRF_SAADC->RESULT.MAXCNT = 7U;
 
+	bool complete = false;
 	NRF_SAADC->TASKS_START = 1U;
 	if (saadc_wait_event(&NRF_SAADC->EVENTS_STARTED, 1000U)) {
 		NRF_SAADC->TASKS_SAMPLE = 1U;
-		(void)saadc_wait_event(&NRF_SAADC->EVENTS_END, 2000U);
+		complete = saadc_wait_event(&NRF_SAADC->EVENTS_END, 2000U) && NRF_SAADC->RESULT.AMOUNT == 7U;
 	}
 	NRF_SAADC->TASKS_STOP = 1U;
-	(void)saadc_wait_event(&NRF_SAADC->EVENTS_STOPPED, 1000U);
+	bool stopped = saadc_wait_event(&NRF_SAADC->EVENTS_STOPPED, 1000U);
 	NRF_SAADC->EVENTS_STARTED = 0U;
 	NRF_SAADC->EVENTS_END = 0U;
 	NRF_SAADC->EVENTS_STOPPED = 0U;
 	NRF_SAADC->ENABLE = 0U;
+	return complete && stopped;
+}
+
+bool sp1_board_l1_high(void)
+{
+	return read_all_adc() && g_raw_adc[0] >= SP1_L1_NONE_MAX;
+}
+
+// bottom-up bar on side leds (idx 7 bottom .. 4 top)
+static void set_side_bar(float norm, uint8_t max_duty)
+{
+	if (norm < 0.0f) norm = 0.0f;
+	else if (norm > 1.0f) norm = 1.0f;
+	float scaled = norm * 4.0f;
+
+	for (uint8_t step = 0U; step < 4U; step++) {
+		float seg = scaled - (float)step;
+		uint8_t duty = 0U;
+
+		if (seg >= 1.0f) {
+			duty = max_duty;
+		} else if (seg > 0.0f) {
+			duty = (uint8_t)(seg * (float)max_duty);
+		}
+		sp1_led_set((uint8_t)(7U - step), duty);
+	}
 }
 
 static void update_leds(uint32_t now_ms)
@@ -286,116 +370,364 @@ static void update_leds(uint32_t now_ms)
 	}
 	bool bypass = g_ops->get_bypass ? g_ops->get_bypass() : false;
 	uint8_t slot = g_ops->get_slot ? g_ops->get_slot() : 0U;
-	bool muted = g_ops->get_muted ? g_ops->get_muted() : false;
+	uint8_t spatial_level = g_ops->get_spatial_level ? g_ops->get_spatial_level() : 0U;
+	bool loud_on = g_ops->get_loudness_on ? g_ops->get_loudness_on() : false;
+	bool faders_on = g_ops->get_faders_enabled ? g_ops->get_faders_enabled() : true;
 
-	// front leds: t1=peq active, t2=slot indicator pulse, t4=faders unlocked
-	sp1_led_set(0, bypass ? 8U : 60U);
-	sp1_led_set(1, (slot == 1U) ? 60U : 0U);
-	sp1_led_set(2, (slot == 2U) ? 60U : 0U);
-	sp1_led_set(3, g_faders_unlocked ? 60U : 0U);
+	uint32_t elapsed = now_ms - g_top_start_ms;
+	g_top_mode = sp1_overlay_mode(g_top_mode, elapsed);
+	if (g_ack_active && (int32_t)(g_ack_until_ms - now_ms) <= 0) {
+		g_ack_active = false;
+	}
 
-	// side/play leds: volume bar briefly on adjust, breathe on mute
-	if (now_ms < g_vol_bar_until_ms && g_ops->get_vol_db) {
-		float v = g_ops->get_vol_db();
-		int lit = (int)((v + 62.0f) / 15.5f);
+	uint8_t top[4];
 
-		for (uint8_t i = 0; i < 4U; i++) {
-			sp1_led_set((uint8_t)(4U + i), (i <= lit) ? 65U : 0U);
+	sp1_led_compute_top(top, g_top_mode, spatial_level, loud_on, bypass, faders_on,
+			    slot, g_top_bar_count, elapsed);
+	if (g_top_mode == SP1_TOP_STEADY && g_ack_active && g_ack_idx < 4U) {
+		top[g_ack_idx] = g_ack_duty;
+	}
+	for (uint8_t i = 0U; i < 4U; i++) {
+		sp1_led_set(i, top[i]);
+	}
+
+	static sp1_bt_led_t bt_led;
+	uint8_t side[4];
+	bool show_bt = g_ops->bt_state && sp1_led_bt(&bt_led, g_ops->bt_state(), now_ms, side);
+	if (g_btn.off_hold_ms >= 1000U) {
+		uint32_t stage = (g_btn.off_hold_ms - 1000U) / 1000U;
+
+		if (stage < 3U) {
+			for (uint8_t i = 0U; i < 4U; i++) {
+				sp1_led_set((uint8_t)(4U + i), (i >= stage) ? SP1_LED_BAR_PCT : 0U);
+			}
+		} else {
+			uint8_t pulse = (uint8_t)((now_ms / 8U) % 70U);
+			if (pulse > 35U) pulse = (uint8_t)(70U - pulse);
+			sp1_led_set(4U, 0U);
+			sp1_led_set(5U, 0U);
+			sp1_led_set(6U, 0U);
+			sp1_led_set(7U, (uint8_t)(20U + pulse * 2U));
 		}
-	} else if (muted) {
-		uint8_t breath = (uint8_t)((now_ms / 16U) % 50U);
+		return;
+	}
 
-		if (breath > 25U) {
-			breath = (uint8_t)(50U - breath);
+	if (g_fader_bar_active && (!faders_on || (int32_t)(g_fader_bar_until_ms - now_ms) <= 0)) {
+		g_fader_bar_active = false;
+	}
+	if (g_vol_bar_active && (int32_t)(g_vol_bar_until_ms - now_ms) <= 0) {
+		g_vol_bar_active = false;
+	}
+	uint8_t bar = sp1_side_bar_pick(g_vol_bar_active && g_ops->get_vol_db, g_vol_bar_stamp_ms,
+					g_fader_bar_active, g_fader_bar_stamp_ms);
+	if (bar == 1U) {
+		set_side_bar((g_ops->get_vol_db() + 62.0f) / 62.0f, SP1_LED_BAR_PCT);
+		return;
+	}
+	if (bar == 2U) {
+		set_side_bar(g_fader_bar_val, SP1_LED_BAR_PCT);
+		return;
+	}
+	if (show_bt) {
+		static uint32_t last_frame;
+		if (now_ms - last_frame < 20U) return;
+		last_frame = now_ms;
+		for (uint8_t i = 0; i < 4; ++i) sp1_led_set((uint8_t)(4U + i), side[i]);
+		return;
+	}
+	if (!sp1_usb_is_streaming()) {
+		// dark while playing, battery bar when idle
+		int raw = g_raw_adc[6];
+		int lit = 1;
+
+		if (raw > SP1_BATT_RAW_MIN) {
+			lit = 1 + ((raw - SP1_BATT_RAW_MIN) * 3) / (SP1_BATT_RAW_MAX - SP1_BATT_RAW_MIN);
+			if (lit > 4) lit = 4;
 		}
-		sp1_led_set(4, 0U);
-		sp1_led_set(5, breath);
-		sp1_led_set(6, breath);
-		sp1_led_set(7, 0U);
-	} else {
-		for (uint8_t i = 0; i < 4U; i++) {
-			sp1_led_set((uint8_t)(4U + i), (i == slot) ? 25U : 0U);
+		uint8_t top_duty = SP1_LED_BATT_PCT;
+
+		if (sp1_board_charging()) {
+			uint8_t p = (uint8_t)((now_ms / 40U) % 24U);
+			if (p > 12U) p = (uint8_t)(24U - p);
+			top_duty = (uint8_t)(6U + p);
 		}
+		for (uint8_t step = 0U; step < 4U; step++) {
+			uint8_t duty = 0U;
+
+			if ((int)step < lit) {
+				duty = ((int)step == lit - 1) ? top_duty : SP1_LED_BATT_PCT;
+			}
+			sp1_led_set((uint8_t)(7U - step), duty);
+		}
+		return;
+	}
+	for (uint8_t i = 4U; i < 8U; i++) {
+		sp1_led_set(i, 0U);
 	}
 }
 
-static void dfu_blink_and_enter(void)
+static void arm_toggle_ack(uint8_t idx, bool now_on, uint32_t now_ms)
 {
-	for (uint8_t k = 0; k < 2U; k++) {
-		for (uint8_t i = 0; i < 8U; i++) {
-			sp1_led_set(i, 80U);
-		}
-		k_msleep(80);
-		sp1_leds_clear();
-		k_msleep(80);
+	if (!g_ops || idx >= 4U) return;
+	g_top_mode = SP1_TOP_STEADY;
+	g_ack_active = true;
+	g_ack_idx = idx;
+	g_ack_duty = now_on ? SP1_LED_ACTIVE_PCT : 0U;
+	g_ack_until_ms = now_ms + SP1_TOGGLE_ACK_MS;
+}
+
+static void scrub(uint8_t bit)
+{
+	static sp1_scrub_t state;
+	bool bt = g_ops && g_ops->bt_output && g_ops->bt_output() && !sp1_usb_cc_ready();
+
+	sp1_scrub_set(&state, bit, bt, sp1_usb_cc_hold, sp1_cybt_scrub);
+}
+
+static void handle_volume_press(float dir, uint8_t cc_bit, uint32_t now_ms)
+{
+	g_vol_tap_dir = 0.0f;
+	g_vol_dir = dir;
+	g_vol_press_ms = now_ms;
+	g_vol_start = now_ms;
+	g_vol_next = 0U;
+	g_vol_uac_seq = sp1_usb_uac_vol_seq();
+	g_vol_local_fb = false;
+	sp1_ui_notify_volume(now_ms);
+	g_vol_hid_active = sp1_usb_cc_ready();
+	if (g_vol_hid_active) {
+		(void)sp1_usb_cc_hold(cc_bit, true);
+	} else {
+		g_vol_local_fb = true;
+		if (g_ops && g_ops->on_vol_step) g_ops->on_vol_step(dir);
 	}
-	sp1_safety_enter_dfu();
+}
+
+static void handle_volume_release(void)
+{
+	if (g_vol_hid_active) {
+		(void)sp1_usb_cc_hold(0x60U, false);
+		if (!g_vol_local_fb && sp1_usb_uac_vol_seq() == g_vol_uac_seq) {
+			g_vol_tap_dir = g_vol_dir;
+			g_vol_tap_seq = g_vol_uac_seq;
+			g_vol_tap_due_ms = g_vol_press_ms + 120U;
+		}
+	}
+	g_vol_hid_active = false;
+	g_vol_local_fb = false;
+	g_vol_dir = 0.0f;
+}
+
+static void tick_volume(uint32_t now_ms)
+{
+	if (g_vol_tap_dir != 0.0f) {
+		if (sp1_usb_uac_vol_seq() != g_vol_tap_seq) {
+			g_vol_tap_dir = 0.0f;
+		} else if ((int32_t)(now_ms - g_vol_tap_due_ms) >= 0) {
+			float dir = g_vol_tap_dir;
+
+			g_vol_tap_dir = 0.0f;
+			sp1_ui_notify_volume(now_ms);
+			if (g_ops && g_ops->on_vol_step) g_ops->on_vol_step(dir);
+		}
+	}
+	if (g_vol_dir == 0.0f) return;
+	if (g_vol_hid_active && !sp1_usb_cc_ready()) {
+		g_vol_hid_active = false;
+		g_vol_local_fb = true;
+	}
+	if (g_vol_hid_active) {
+		if (sp1_usb_uac_vol_seq() != g_vol_uac_seq) {
+			g_vol_local_fb = false;
+			return;
+		}
+		if (!g_vol_local_fb && (now_ms - g_vol_press_ms) >= 120U) {
+			g_vol_local_fb = true;
+			g_vol_start = now_ms;
+			g_vol_next = 0U;
+			sp1_ui_notify_volume(now_ms);
+			if (g_ops && g_ops->on_vol_step) g_ops->on_vol_step(g_vol_dir);
+			return;
+		}
+		if (!g_vol_local_fb) return;
+	}
+	if (!sp1_repeat_due(now_ms, g_vol_start, &g_vol_next)) return;
+	sp1_ui_notify_volume(now_ms);
+	if (g_ops && g_ops->on_vol_step) g_ops->on_vol_step(g_vol_dir);
 }
 
 int sp1_ui_init(const sp1_ui_ops_t *ops)
 {
 	g_ops = ops;
-	g_faders_unlocked = false;
+	g_top_mode = SP1_TOP_STEADY;
+	g_ack_active = false;
+	g_fader_bar_active = false;
+	g_vol_bar_active = false;
+	g_vol_bar_stamp_ms = 0U;
+	g_fader_bar_stamp_ms = 0U;
+	g_vol_hid_active = false;
+	g_vol_local_fb = false;
+	g_vol_dir = 0.0f;
+	g_vol_tap_dir = 0.0f;
+	sp1_btn_init(&g_btn);
 	saadc_hw_init();
 	return 0;
 }
 
+void sp1_ui_notify_volume(uint32_t now_ms)
+{
+	g_vol_bar_active = true;
+	g_vol_bar_stamp_ms = now_ms;
+	g_vol_bar_until_ms = now_ms + SP1_VOL_BAR_MS;
+}
+
+void sp1_ui_show_top_bar(uint8_t count, uint32_t now_ms)
+{
+	g_top_mode = SP1_TOP_BAR;
+	g_top_start_ms = now_ms;
+	g_top_bar_count = (count > 4U) ? 4U : count;
+}
+
+void sp1_ui_show_top_select(uint8_t idx, uint32_t now_ms)
+{
+	g_top_mode = SP1_TOP_SELECT;
+	g_top_start_ms = now_ms;
+	g_top_bar_count = (idx > 4U) ? 0U : idx;
+}
+
+void sp1_ui_flash_top_all(uint32_t now_ms)
+{
+	g_top_mode = SP1_TOP_FLASH;
+	g_top_start_ms = now_ms;
+}
+
 void sp1_ui_poll(uint32_t now_ms)
 {
-	read_all_adc();
-	uint32_t ev = sp1_btn_step(&g_btn, g_raw_adc[0], g_raw_adc[1],
-				   sp1_board_fn_pressed(), now_ms);
+	uint32_t ev = 0U;
+	if (read_all_adc()) {
+		g_adc_fail = 0U;
+		ev = sp1_btn_step(&g_btn, g_raw_adc[0], g_raw_adc[1], sp1_board_fn_pressed(), now_ms);
+	} else {
+		if (++g_adc_fail >= 10U) {
+			g_adc_fail = 0U;
+			ev = SP1_BTN_VOL_REL | SP1_BTN_SCRUB_END;
+			sp1_btn_init(&g_btn);
+		} else {
+			sp1_usb_cc_retry();
+			tick_volume(now_ms);
+			update_leds(k_uptime_get_32());
+			return;
+		}
+	}
+	if (ev & SP1_BTN_SCRUB_END) scrub(0U);
+	if (ev & SP1_BTN_REW) scrub(SP1_CC_REW);
+	if (ev & SP1_BTN_FF) scrub(SP1_CC_FF);
+	if (ev & SP1_BTN_PAIR) {
+		if (g_ops && g_ops->on_pair) g_ops->on_pair();
+		else (void)sp1_cybt_pair_first();
+	}
+	sp1_usb_cc_retry();
 
-	if ((ev & SP1_BTN_DFU) != 0U) dfu_blink_and_enter();
-	if ((ev & SP1_BTN_SYSTEM_OFF) != 0U) sp1_safety_system_off();
-	if ((ev & SP1_BTN_BT_PAIR) != 0U && g_ops && g_ops->on_bt_pair) g_ops->on_bt_pair();
-	if ((ev & SP1_BTN_TOGGLE_LOCK) != 0U) g_faders_unlocked = !g_faders_unlocked;
+	if ((ev & SP1_BTN_DFU) != 0U) {
+		if (g_ops && g_ops->on_dfu) g_ops->on_dfu();
+		else sp1_safety_enter_dfu();
+	}
+	if ((ev & SP1_BTN_SYSTEM_OFF) != 0U) {
+		if (g_ops && g_ops->on_system_off) g_ops->on_system_off();
+		else sp1_safety_system_off();
+	}
 
 	if (g_ops) {
-		if ((ev & SP1_BTN_CYCLE_SPATIAL) != 0U && g_ops->on_cycle_spatial) {
-			g_ops->on_cycle_spatial();
-			for (uint8_t i = 0; i < 4U; i++) sp1_led_set(i, 70U);
-			k_msleep(60);
-			sp1_leds_clear();
+		if ((ev & SP1_BTN_MEDIA_PLAY) != 0U && g_ops->on_media_play) g_ops->on_media_play();
+		if ((ev & SP1_BTN_MEDIA_NEXT) != 0U && g_ops->on_media_next) g_ops->on_media_next();
+		if ((ev & SP1_BTN_MEDIA_PREV) != 0U && g_ops->on_media_prev) g_ops->on_media_prev();
+
+		if ((ev & SP1_BTN_VOL_REL) != 0U) handle_volume_release();
+		if ((ev & SP1_BTN_VOL_UP) != 0U) handle_volume_press(1.0f, 0x20U, now_ms);
+		if ((ev & SP1_BTN_VOL_DN) != 0U) handle_volume_press(-1.0f, 0x40U, now_ms);
+		tick_volume(now_ms);
+
+		if ((ev & SP1_BTN_TOGGLE_SPATIAL) != 0U && g_ops->on_toggle_spatial) {
+			g_top_mode = SP1_TOP_STEADY;
+			g_ack_active = false;
+			g_ops->on_toggle_spatial();
 		}
-		if ((ev & SP1_BTN_CYCLE_LOUD) != 0U && g_ops->on_cycle_loudness) {
-			g_ops->on_cycle_loudness();
-			sp1_led_set(1, 70U);
-			sp1_led_set(2, 70U);
-			k_msleep(60);
-			sp1_leds_clear();
+		if ((ev & SP1_BTN_TOGGLE_LOUD) != 0U && g_ops->on_toggle_loudness) {
+			g_top_mode = SP1_TOP_STEADY;
+			g_ack_active = false;
+			g_ops->on_toggle_loudness();
 		}
-		if ((ev & SP1_BTN_TOGGLE_BYPASS) != 0U && g_ops->on_toggle_bypass) g_ops->on_toggle_bypass();
-		if ((ev & SP1_BTN_CYCLE_SLOT) != 0U && g_ops->on_cycle_slot) g_ops->on_cycle_slot();
-		if ((ev & SP1_BTN_CYCLE_OUTPUT) != 0U && g_ops->on_cycle_output) g_ops->on_cycle_output();
-		if ((ev & SP1_BTN_TOGGLE_MUTE) != 0U && g_ops->on_toggle_mute) g_ops->on_toggle_mute();
-		if (g_ops->on_vol_step) {
-			if ((ev & SP1_BTN_VOL_UP) != 0U) {
-				g_ops->on_vol_step(0.25f);
-				g_vol_bar_until_ms = now_ms + 1200U;
-			} else if ((ev & SP1_BTN_VOL_DN) != 0U) {
-				g_ops->on_vol_step(-0.25f);
-				g_vol_bar_until_ms = now_ms + 1200U;
+		if ((ev & SP1_BTN_CYCLE_PROFILE) != 0U && g_ops->on_cycle_profile) {
+			g_ops->on_cycle_profile();
+			g_top_mode = SP1_TOP_PRESET;
+			g_top_start_ms = now_ms;
+			g_ack_active = false;
+		}
+		if ((ev & SP1_BTN_USB_MODE) != 0U && g_ops->on_cycle_usb_mode) {
+			g_ops->on_cycle_usb_mode();
+		}
+		if ((ev & SP1_BTN_DYSON_ANC) != 0U && g_ops->on_dyson_anc) {
+			g_ops->on_dyson_anc();
+		}
+		if ((ev & SP1_BTN_DYSON_EQ) != 0U && g_ops->on_dyson_eq) {
+			g_ops->on_dyson_eq();
+		}
+		if ((ev & SP1_BTN_DYSON_FAN) != 0U && g_ops->on_dyson_fan) {
+			g_ops->on_dyson_fan();
+		}
+		if ((ev & SP1_BTN_TOGGLE_FADERS) != 0U && g_ops->on_toggle_faders) {
+			g_ops->on_toggle_faders();
+			bool now_on = g_ops->get_faders_enabled && g_ops->get_faders_enabled();
+
+			if (now_on) {
+				// require slider movement (pickup) before applying parked values
+				for (uint8_t i = 0U; i < 4U; i++) {
+					g_fader_caught[i] = false;
+					g_fader_anchor[i] = g_faders[i].val;
+				}
 			}
+			g_top_mode = SP1_TOP_STEADY;
+			g_ack_active = false;
 		}
 	}
 
-	// faders 1-4: completely ignored while t4 lock is engaged
-	if (g_faders_unlocked && g_ops && g_ops->on_fader_trim) {
-		for (uint8_t i = 0; i < 4U; i++) {
-			float norm = ((float)g_raw_adc[2U + i] - 1800.0f) / 1800.0f;
+	bool faders_on = g_ops && g_ops->get_faders_enabled && g_ops->get_faders_enabled();
 
-			if (norm > 1.0f) {
-				norm = 1.0f;
-			}
-			if (norm < -1.0f) {
-				norm = -1.0f;
-			}
-			g_ops->on_fader_trim(i, norm * 6.0f);
+	if (!g_btn.armed) {
+		update_leds(k_uptime_get_32());
+		return;
+	}
+	for (uint8_t i = 0U; i < 4U; i++) {
+		float v = 0.0f;
+		bool initial = !g_faders[i].inited;
+		bool moved = sp1_fader_step(&g_faders[i], g_raw_adc[2U + i], &v);
+
+		if (initial) {
+			g_fader_caught[i] = false;
+			g_fader_anchor[i] = g_faders[i].val;
+			continue;
+		}
+		if (!moved) continue;
+		if (!faders_on) {
+			arm_toggle_ack(3U, false, now_ms);
+			continue;
+		}
+		if (!g_fader_caught[i]) {
+			if (fabsf(v - g_fader_anchor[i]) < 0.04f) continue;
+			g_fader_caught[i] = true;
+		}
+		if (g_ops && g_ops->on_fader_change) {
+			g_ops->on_fader_change(i, v);
+			g_fader_bar_idx = i;
+			g_fader_bar_val = v;
+			g_fader_bar_active = true;
+			g_fader_bar_stamp_ms = now_ms;
+			g_fader_bar_until_ms = now_ms + SP1_FADER_BAR_MS;
 		}
 	}
 
-	update_leds(now_ms);
+	// callbacks can start an overlay after this poll's timestamp
+	update_leds(k_uptime_get_32());
 }
 
 void sp1_ui_get_raw_adc(int16_t out[7])

@@ -5,12 +5,17 @@ edition = "2024"
 description = "host cli and programmable fennel config for sp-1 dac"
 
 [dependencies]
-clap = { version = "4", features = ["derive"] }
-hidapi = { version = "2", default-features = false, features = ["macos-shared-device"] }
-mlua = { version = "0.12", features = ["luajit", "vendored", "serde"] }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-serialport = { version = "4", default-features = false }
+clap = { version = "4.6.10", features = ["derive"] }
+mlua = { version = "0.12.3", features = ["luajit", "vendored", "serde"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+serialport = { version = "4.10.1", default-features = false }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+hidapi = { version = "2.6.7", default-features = false, features = ["macos-shared-device"] }
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+hidapi = { version = "2.6.7", default-features = false, features = ["linux-static-hidraw"] }
 
 [profile.release]
 opt-level = 3

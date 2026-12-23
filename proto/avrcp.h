@@ -2,14 +2,9 @@
 #ifndef CYBT_AVRCP_H
 #define CYBT_AVRCP_H
 
-#include <stdbool.h>
-#include <stddef.h>
-#include <stdint.h>
+#include "wiced.h"
 
-// wiced hci control packet framing (5-byte header)
-#define CYBT_WICED_PKT_TYPE 0x19u
-#define CYBT_HDR_LEN        5u
-#define CYBT_MAX_PAYLOAD    256u
+#define CYBT_WICED_PKT_TYPE CYBT_PKT_WICED_HCI
 #define CYBT_MAX_FRAME_LEN  (CYBT_HDR_LEN + CYBT_MAX_PAYLOAD)
 
 // verified group codes (infineon/btsdk-include/hci_control_api.h)
@@ -47,7 +42,11 @@
 #define CYBT_CMD_AVRC_CT_GET_PLAY_STATUS    0x1114u
 #define CYBT_CMD_AVRC_CT_POWER              0x1115u
 #define CYBT_CMD_AVRC_CT_MUTE               0x1116u
-
+static inline uint16_t cybt_scrub_opcode(bool forward, bool begin)
+{
+    if (forward) return begin ? CYBT_CMD_AVRC_CT_BEGIN_FF : CYBT_CMD_AVRC_CT_END_FF;
+    return begin ? CYBT_CMD_AVRC_CT_BEGIN_REW : CYBT_CMD_AVRC_CT_END_REW;
+}
 // avrcp controller events (group 0x11)
 #define CYBT_EVT_AVRC_CT_CONNECTED          0x1101u
 #define CYBT_EVT_AVRC_CT_DISCONNECTED       0x1102u
@@ -137,11 +136,20 @@ struct cybt_avrc_evt {
     uint16_t opcode;
     uint16_t handle;
     uint8_t bd_addr[6];
-    uint8_t volume;     // avrcp 0..127 for tg_volume_level
+    uint8_t volume;     // cybt 0..100% for tg_volume_level
     uint8_t status;     // command status or play status byte
 };
 
 int cybt_avrc_decode_event(uint16_t opcode, const uint8_t *payload, size_t len,
                            struct cybt_avrc_evt *out);
 
+// one controller session per audio peer; handle zero is valid
+struct cybt_ct_session {
+    bool connected, playing, seeking, forward;
+    uint16_t handle;
+};
+
+// peer_le uses wiced wire order; returns true only for new session
+bool cybt_ct_apply(struct cybt_ct_session *ct, const uint8_t peer_le[6],
+                   const struct cybt_avrc_evt *evt);
 #endif // cybt_avrcp_h

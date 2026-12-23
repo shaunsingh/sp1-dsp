@@ -1,5 +1,5 @@
-#ifndef SP1_WALKPLAY_HID_H
-#define SP1_WALKPLAY_HID_H
+#ifndef SP1_USB_H
+#define SP1_USB_H
 
 #include "walkplay.h"
 
@@ -17,8 +17,15 @@ typedef struct {
 	bool (*get_mute)(void);
 } sp1_usb_vol_ops_t;
 
-int sp1_usb_init(const sp1_usb_vol_ops_t *vol_ops);
+void sp1_usb_stop(void);
+int sp1_usb_init(unsigned mode, const sp1_usb_vol_ops_t *vol_ops);
 bool sp1_usb_is_streaming(void);
 uint32_t sp1_usb_rx_packets(void);
+uint32_t sp1_usb_rx_rejected(void);
+bool sp1_usb_cc_ready(void);
+int sp1_usb_cc_tap(uint8_t bits);
+int sp1_usb_cc_hold(uint8_t bits, bool down);
+void sp1_usb_cc_retry(void);
+uint32_t sp1_usb_uac_vol_seq(void);
 
-#endif // sp1_usb_audio_h
+#endif

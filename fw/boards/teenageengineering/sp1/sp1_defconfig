@@ -1,6 +1,5 @@
 CONFIG_ARM_MPU=y
 CONFIG_GPIO=y
 
-# both crystal pins drive leds
+# both crystal pins drive leds (k32src = "synth" in sp1.dts)
 CONFIG_CLOCK_CONTROL=y
-CONFIG_CLOCK_CONTROL_NRF_K32SRC_SYNTH=y

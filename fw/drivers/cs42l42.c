@@ -1,6 +1,3 @@
-// thin, datasheet-audited cs42l42 hal driver (cirrus logic ds1083f8, i2c 0x48)
-// real hp playback volume uses mixer_cha_vol (0x2301) / mixer_chb_vol (0x2303)
-// in 1.0 db steps (0x00=0 db .. 0x3e=-62 db, 0x3f=mute)
 #include "cs42l42.h"
 #include "ui.h"
 #include "safety.h"
@@ -13,10 +10,11 @@ static const struct device *const i2c = DEVICE_DT_GET(DT_NODELABEL(i2c0));
 static K_MUTEX_DEFINE(cs42_lock);
 
 static bool g_online;
+static uint8_t g_page = 0xFFU;
 static uint8_t g_osc_stat;
 static uint8_t g_init_step;
 static uint8_t g_det_status;
-static uint8_t g_hp_ctl_cache = 0x0DU; // ana_mute_b/a=1, full_scale=0
+static uint8_t g_hp_ctl_cache = 0x0DU;
 static uint8_t g_plug_stable_cnt;
 static bool g_plug_debounced;
 
@@ -27,14 +25,24 @@ struct cs42_reg {
 
 static int cs42_write(uint16_t reg, uint8_t val)
 {
-	uint8_t page[2] = { 0x00U, (uint8_t)(reg >> 8) };
+	uint8_t page = (uint8_t)(reg >> 8);
 	uint8_t data[2] = { (uint8_t)(reg & 0xFFU), val };
-	int err;
+	int err = 0;
 
 	k_mutex_lock(&cs42_lock, K_FOREVER);
-	err = i2c_write(i2c, page, sizeof(page), CS42L42_I2C_ADDR);
+	if (g_page != page) {
+		uint8_t p[2] = { 0x00U, page };
+
+		err = i2c_write(i2c, p, sizeof(p), CS42L42_I2C_ADDR);
+		if (!err) {
+			g_page = page;
+		}
+	}
 	if (!err) {
 		err = i2c_write(i2c, data, sizeof(data), CS42L42_I2C_ADDR);
+	}
+	if (err) {
+		g_page = 0xFFU;
 	}
 	k_mutex_unlock(&cs42_lock);
 	return err;
@@ -42,14 +50,24 @@ static int cs42_write(uint16_t reg, uint8_t val)
 
 static int cs42_read(uint16_t reg, uint8_t *val)
 {
-	uint8_t page[2] = { 0x00U, (uint8_t)(reg >> 8) };
+	uint8_t page = (uint8_t)(reg >> 8);
 	uint8_t r = (uint8_t)(reg & 0xFFU);
-	int err;
+	int err = 0;
 
 	k_mutex_lock(&cs42_lock, K_FOREVER);
-	err = i2c_write(i2c, page, sizeof(page), CS42L42_I2C_ADDR);
+	if (g_page != page) {
+		uint8_t p[2] = { 0x00U, page };
+
+		err = i2c_write(i2c, p, sizeof(p), CS42L42_I2C_ADDR);
+		if (!err) {
+			g_page = page;
+		}
+	}
 	if (!err) {
 		err = i2c_write_read(i2c, CS42L42_I2C_ADDR, &r, 1, val, 1);
+	}
+	if (err) {
+		g_page = 0xFFU;
 	}
 	k_mutex_unlock(&cs42_lock);
 	return err;
@@ -67,58 +85,65 @@ static int cs42_write_seq(const struct cs42_reg *seq, size_t n)
 	return 0;
 }
 
-// ds1083f8 §5.1 pll & internal mclk setup from 3.072 mhz sclk
 static const struct cs42_reg cs42_clock_seq[] = {
-	{ 0x1101, 0xFF }, // pwr_ctl1: all pdn
-	{ 0x1501, 0x00 }, // pll_start = 0 before reconfig
-	{ 0x1102, 0x83 }, // pwr_ctl2: src/asp on, filt+ unclamped
-	{ 0x1508, 0x10 }, // pll_ctl3
-	{ 0x1504, 0x80 }, // pll_div_frac
-	{ 0x1505, 0x3E }, // pll_div_int
-	{ 0x150A, 0x7D }, // pll_cal_ratio
-	{ 0x1009, 0x00 }, // mclk_ctl
-	{ 0x1201, 0x01 }, // mclk_src_sel: pll
-	{ 0x120A, 0x01 }, // asrc_in_clk
-	{ 0x120B, 0x01 }, // asrc_out_clk
-	{ 0x1501, 0x01 }, // pll_start
-	{ 0x1107, 0x01 }, // osc_switch
+	{ 0x1101, 0xFF },
+	{ 0x1501, 0x00 },
+	{ 0x1102, 0x83 },
+	{ 0x1508, 0x10 },
+	{ 0x1504, 0x80 },
+	{ 0x1505, 0x3E },
+	{ 0x150A, 0x7D },
+	{ 0x1009, 0x00 },
+	{ 0x1201, 0x01 },
+	{ 0x120A, 0x01 },
+	{ 0x120B, 0x01 },
+	{ 0x1501, 0x01 },
+	{ 0x1107, 0x01 },
 };
 
 static const struct cs42_reg cs42_port_seq[] = {
-	{ 0x1007, 0x13 }, // src_ctl (eq_bypass=1)
-	{ 0x100A, 0xA4 }, // sftramp_rate: asr=1010 (33 fs), dsr=0100 (8 fs)
-	{ 0x100B, 0x70 }, // slow_start_en: soft ramp enabled
-	{ 0x1203, 0x1F }, // fsync pulse width
-	{ 0x1205, 0x3F }, // fsync period: 64 sclk
-	{ 0x1207, 0x34 }, // asp_clk_cfg1: lrclk master
-	{ 0x1208, 0x1A }, // asp_frame_cfg
-	{ 0x2A02, 0x02 }, // asp rx ch1: 24-bit
-	{ 0x2A05, 0x42 }, // asp rx ch2: phase, 24-bit
-	{ 0x2601, 0x4C }, // src_sdin_fs
-	{ 0x2609, 0x4C }, // src_sdout_fs
-	{ 0x2A01, 0x0C }, // asp rx enable
-	{ 0x240E, 0x01 }, // eq_mute_ctl
-	{ CS42L42_REG_CLASSH_CTL,    0x07 }, // adptpwr=111 (adaptive class h)
-	{ CS42L42_REG_MIXER_CHA_VOL, 0x14 }, // start at safe -20 db
-	{ CS42L42_REG_MIXER_CHB_VOL, 0x14 }, // start at safe -20 db
-	{ 0x1101, 0x96 }, // pwr_ctl1: power up dac/hp
+	{ 0x1007, 0x13 },
+	{ 0x100A, 0xA4 },
+	{ 0x100B, 0x70 },
+	{ 0x1203, 0x1F },
+	{ 0x1205, 0x3F },
+	{ 0x1207, 0x34 },
+	{ 0x1208, 0x0A }, // asp_stp=0 avoids 20.8us l/r skew
+	{ 0x2A02, 0x02 },
+	{ 0x2A05, 0x42 },
+	{ 0x2601, 0x4C },
+	{ 0x2609, 0x4C },
+	{ 0x2A01, 0x0C },
+	{ 0x240E, 0x01 },
+	{ CS42L42_REG_CLASSH_CTL,    0x07 },
+	{ CS42L42_REG_MIXER_CHA_VOL, 0x14 },
+	{ CS42L42_REG_MIXER_CHB_VOL, 0x14 },
+	{ 0x2302, 0x3F },
+	{ 0x1F01, 0x00 },
+	{ 0x1101, 0x96 },
 };
 
 static const struct cs42_reg cs42_hp_seq[] = {
-	{ 0x1121, 0x41 }, // hs_switch_ctl
-	{ 0x1B74, 0x03 }, // misc detect ctl
-	{ 0x1129, 0x01 }, // hs clamp disable
-	{ CS42L42_REG_HP_CTL, 0x0D }, // muted, 0 db fs
-	{ 0x1F06, 0x86 }, // dac_ctl2: dc blocking hpf on
-	{ 0x1B75, 0x9F }, // latch_to_vp=1 before tip_sense_ctl
-	{ 0x1B73, 0xC2 }, // tip sense ctl 2
+	{ 0x1121, 0x41 },
+	{ 0x1B74, 0x03 },
+	{ 0x1129, 0x01 },
+	{ CS42L42_REG_HP_CTL, 0x0D },
+	{ 0x1F06, 0x02 }, // keep hpout ground clamp and dc hpf enabled
+	{ 0x1B75, 0x9F }, // latch_to_vp before tip_sense_ctl
+	{ 0x1B73, 0xC2 },
 };
 
-static int cs42_init_once(uint32_t reset_ms, uint32_t settle_ms)
+static int cs42_init_once(uint32_t reset_ms, uint32_t settle_ms, int64_t deadline_ms)
 {
 	int err;
 	uint8_t osc = 0U;
 
+	if (k_uptime_get() >= deadline_ms) {
+		return -ETIMEDOUT;
+	}
+	k_mutex_lock(&cs42_lock, K_FOREVER);
+	g_page = 0xFFU;
+	k_mutex_unlock(&cs42_lock);
 	g_init_step = 0U;
 	g_osc_stat = 0U;
 	sp1_board_osc_enable(false);
@@ -135,13 +160,16 @@ static int cs42_init_once(uint32_t reset_ms, uint32_t settle_ms)
 		return err;
 	}
 
-	// ds1083f8 §4.7.1.1: no i2c during the 150us osc_switch window
+	// no i2c for 150us during osc switch
 	k_msleep(1);
-	// poll 0x1109 (osc_switch_status) instead of masked irq reg 0x130e
+	// poll 0x1109, irq reg 0x130e is masked
 	g_init_step = 2U;
 	bool switched = false;
 
 	for (int i = 0; i < 20; i++) {
+		if (k_uptime_get() >= deadline_ms) {
+			return -ETIMEDOUT;
+		}
 		if (cs42_read(0x1109, &osc) == 0) {
 			g_osc_stat = osc;
 			if ((osc & 0x07U) == 0x02U) {
@@ -149,6 +177,7 @@ static int cs42_init_once(uint32_t reset_ms, uint32_t settle_ms)
 				break;
 			}
 		}
+		sp1_safety_wdt_feed_all();
 		k_msleep(1);
 	}
 	if (!switched) {
@@ -156,6 +185,7 @@ static int cs42_init_once(uint32_t reset_ms, uint32_t settle_ms)
 	}
 
 	g_init_step = 3U;
+	sp1_safety_wdt_feed_all();
 	err = cs42_write_seq(cs42_port_seq, ARRAY_SIZE(cs42_port_seq));
 	if (err) {
 		return err;
@@ -174,14 +204,20 @@ static int cs42_init_once(uint32_t reset_ms, uint32_t settle_ms)
 
 int sp1_cs42l42_init(void)
 {
+	g_online = false;
+	g_plug_stable_cnt = 0;
+	g_plug_debounced = false;
 	if (!device_is_ready(i2c)) {
 		return -ENODEV;
 	}
 
-	int err = cs42_init_once(1U, 3U);
+	// cap total i2c timeout under wdt
+	const int64_t deadline_ms = k_uptime_get() + 2500;
+	int err = cs42_init_once(1U, 3U, deadline_ms);
 
-	if (err) {
-		err = cs42_init_once(5U, 10U);
+	if (err && k_uptime_get() < deadline_ms) {
+		sp1_safety_wdt_feed_all();
+		err = cs42_init_once(5U, 10U, deadline_ms);
 	}
 	g_online = (err == 0);
 	g_hp_ctl_cache = 0x0DU;
@@ -212,12 +248,14 @@ int sp1_cs42l42_set_hp_mute(bool mute)
 	if (!g_online) {
 		return -ENODEV;
 	}
-	if (mute) {
-		g_hp_ctl_cache |= 0x0CU; // ana_mute_b | ana_mute_a
-	} else {
-		g_hp_ctl_cache &= ~0x0CU;
+	uint8_t next = mute ? (uint8_t)(g_hp_ctl_cache | 0x0CU)
+			    : (uint8_t)(g_hp_ctl_cache & ~0x0CU);
+	int err = cs42_write(CS42L42_REG_HP_CTL, next);
+
+	if (err == 0) {
+		g_hp_ctl_cache = next;
 	}
-	return cs42_write(CS42L42_REG_HP_CTL, g_hp_ctl_cache);
+	return err;
 }
 
 int sp1_cs42l42_set_full_scale_minus6(bool minus6_db)
@@ -230,25 +268,27 @@ int sp1_cs42l42_set_full_scale_minus6(bool minus6_db)
 	if (cur == minus6_db) {
 		return 0;
 	}
-	// zero-pop ds1083f8 requirement: mute before toggling full_scale_vol (bit 1)
+	// mute across full_scale toggle to avoid pop
 	const bool was_muted = (g_hp_ctl_cache & 0x0CU) == 0x0CU;
 
 	if (!was_muted) {
-		(void)sp1_cs42l42_set_hp_mute(true);
-		k_msleep(2);
-	}
-	if (minus6_db) {
-		g_hp_ctl_cache |= 0x02U;
-	} else {
-		g_hp_ctl_cache &= ~0x02U;
-	}
-	int err = cs42_write(CS42L42_REG_HP_CTL, g_hp_ctl_cache);
+		int merr = sp1_cs42l42_set_hp_mute(true);
 
-	if (!was_muted) {
+		if (merr != 0) {
+			return merr;
+		}
 		k_msleep(2);
-		(void)sp1_cs42l42_set_hp_mute(false);
 	}
-	return err;
+	uint8_t next = minus6_db ? (uint8_t)(g_hp_ctl_cache | 0x02U)
+				 : (uint8_t)(g_hp_ctl_cache & ~0x02U);
+	int err = cs42_write(CS42L42_REG_HP_CTL, next);
+
+	if (err != 0) {
+		return err;
+	}
+	g_hp_ctl_cache = next;
+	k_msleep(2);
+	return 0;
 }
 
 int sp1_cs42l42_set_class_h(bool adaptive_class_h)
@@ -256,7 +296,6 @@ int sp1_cs42l42_set_class_h(bool adaptive_class_h)
 	if (!g_online) {
 		return -ENODEV;
 	}
-	// ds1083f8 classh_ctl (0x2101) bits 2:0: 111=adaptive tracking, 001=fixed +/-2.5v
 	return cs42_write(CS42L42_REG_CLASSH_CTL, adaptive_class_h ? 0x07U : 0x01U);
 }
 
@@ -267,24 +306,20 @@ int sp1_cs42l42_soft_ramp_mute(void)
 	}
 	int err = sp1_cs42l42_set_mixer_vol(0x3FU, 0x3FU);
 
-	k_msleep(10);
-	err |= sp1_cs42l42_set_hp_mute(true);
-	return err;
+	// 0x100a=0xa4 gives 750 db/s digital ramp, so -62 db needs ~83 ms
+	k_msleep(85);
+	int merr = sp1_cs42l42_set_hp_mute(true);
+
+	return err ? err : merr;
 }
 
-bool sp1_cs42l42_poll_plug_inserted(bool *inserted_edge)
+int sp1_cs42l42_poll_plug_inserted(bool *inserted)
 {
-	if (inserted_edge) {
-		*inserted_edge = false;
-	}
-	if (!g_online) {
-		return g_plug_debounced;
-	}
-	uint8_t raw = 0;
-
-	if (cs42_read(CS42L42_REG_DET_STATUS1, &raw) != 0) {
-		return g_plug_debounced;
-	}
+	if (!inserted) return -EINVAL;
+	if (!g_online) return -ENODEV;
+	uint8_t raw;
+	int err = cs42_read(CS42L42_REG_DET_STATUS1, &raw);
+	if (err) return err;
 	g_det_status = raw;
 	bool present = (raw & 0x80U) != 0U;
 
@@ -293,13 +328,16 @@ bool sp1_cs42l42_poll_plug_inserted(bool *inserted_edge)
 		if (g_plug_stable_cnt >= 3U) {
 			g_plug_stable_cnt = 0U;
 			g_plug_debounced = present;
-			if (present && inserted_edge) {
-				*inserted_edge = true;
-			}
 		}
 	} else {
 		g_plug_stable_cnt = 0U;
 	}
+	*inserted = g_plug_debounced;
+	return 0;
+}
+
+bool sp1_cs42l42_plug_inserted(void)
+{
 	return g_plug_debounced;
 }
 

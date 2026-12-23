@@ -36,7 +36,7 @@ void sp1_cs42l42_split_volume(float target_db, bool mute, bool low_z_headphone,
     if (hw_step > CS42L42_MIXER_MAX_ATTEN_DB) hw_step = CS42L42_MIXER_MAX_ATTEN_DB;
 
     const double fine_db = rem_db + (double)hw_step;
-    float trim_lin = (float)pow(10.0, fine_db / 20.0);
+    float trim_lin = powf(10.0f, (float)fine_db / 20.0f);
     if (trim_lin > 1.0f) trim_lin = 1.0f;
     else if (trim_lin < 0.0f) trim_lin = 0.0f;
 
@@ -53,7 +53,7 @@ static bool sp1_quantize_q23(double val, int32_t *out)
         return false;
     }
     const double scaled = val * TAS2505_Q23_SCALE;
-    // exact +1.0 maps to 0x7fffff per slau472d table 4-6
+    // exact +1.0 maps to 0x7fffff
     if (scaled >= (double)TAS2505_Q23_MAX && scaled <= TAS2505_Q23_SCALE + 0.5) {
         *out = TAS2505_Q23_MAX;
         return true;

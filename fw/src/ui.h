@@ -3,6 +3,7 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include "wiced.h"
 
 int sp1_board_io_init(void);
 void sp1_board_osc_enable(bool on);
@@ -14,33 +15,49 @@ void sp1_board_codecs_kill(void);
 void sp1_board_prepare_system_off(void);
 
 bool sp1_board_fn_pressed(void);
+bool sp1_board_l1_high(void);
 bool sp1_board_charging(void);
 bool sp1_board_pgood(void);
 bool sp1_board_usb_vbus(void);
 int sp1_board_chg_iset_raw(void);
 
-// 8 pwm leds: 0..3 front/track (t1..t4), 4..7 side/play (p1..p4)
+// 0..3 top (t1..t4), 4..7 side (p1 top .. p4 bottom)
 void sp1_led_set(uint8_t idx, uint8_t duty_pct);
 void sp1_leds_clear(void);
 
 typedef struct {
-	void (*on_toggle_bypass)(void);
-	void (*on_cycle_slot)(void);
-	void (*on_cycle_output)(void);
-	void (*on_toggle_mute)(void);
-	void (*on_bt_pair)(void);
-	void (*on_cycle_spatial)(void);
-	void (*on_cycle_loudness)(void);
+	bool (*bt_output)(void);
+	cybt_state_t (*bt_state)(void);
+	void (*on_media_play)(void);
+	void (*on_media_next)(void);
+	void (*on_media_prev)(void);
 	void (*on_vol_step)(float delta_db);
-	void (*on_fader_trim)(uint8_t fader_idx, float db);
+	void (*on_toggle_spatial)(void);
+	void (*on_toggle_loudness)(void);
+	void (*on_cycle_profile)(void);
+	void (*on_toggle_faders)(void);
+	void (*on_dyson_anc)(void);
+	void (*on_dyson_eq)(void);
+	void (*on_dyson_fan)(void);
+	void (*on_cycle_usb_mode)(void);
+	void (*on_pair)(void);
+	void (*on_fader_change)(uint8_t fader_idx, float val);
+	void (*on_dfu)(void);
+	void (*on_system_off)(void);
 	bool (*get_bypass)(void);
 	uint8_t (*get_slot)(void);
-	bool (*get_muted)(void);
+	uint8_t (*get_spatial_level)(void);
+	bool (*get_loudness_on)(void);
+	bool (*get_faders_enabled)(void);
 	float (*get_vol_db)(void);
 } sp1_ui_ops_t;
 
 int sp1_ui_init(const sp1_ui_ops_t *ops);
 void sp1_ui_poll(uint32_t now_ms);
+void sp1_ui_notify_volume(uint32_t now_ms);
+void sp1_ui_show_top_bar(uint8_t count, uint32_t now_ms);
+void sp1_ui_show_top_select(uint8_t idx, uint32_t now_ms);
+void sp1_ui_flash_top_all(uint32_t now_ms);
 void sp1_ui_get_raw_adc(int16_t out[7]);
 
 #endif

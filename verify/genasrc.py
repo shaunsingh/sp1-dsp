@@ -1,10 +1,6 @@
 #!/usr/bin/env python3
-"""Generate data/asrc.h or compare tap counts without writing the bank.
+"""Generate dsp/data/polyphase.h with Q30/Q31 coefficients or compare tap counts.
 
-At 48 kHz and 128 phases, --compare measured worst THD+N and max
-absolute gain error from 20 Hz to 20 kHz (5 Hz spacing):
-    24 taps: -99.3568 dB, 0.130610 dB
-    28 taps: -99.6194 dB, 0.034344 dB
 """
 import argparse
 from pathlib import Path
@@ -30,31 +26,46 @@ def design_table(taps: int = TAPS, phases: int = PHASES, beta: float = BETA, fc:
         h = fc * np.sinc(fc * dt) * win
         h /= np.sum(h)
         table[p] = h
+    # project phase-dependent passband error away without changing mean voicing
+    w = np.linspace(0, 20000 * np.pi / 24000, 401)
+    a = np.exp(1j * np.outer(w, k - (half - 1)))
+    shift = np.exp(1j * np.outer(w, np.arange(phases + 1) / phases))
+    mean = (a @ table.T / shift).real.mean(axis=1)
+    weight = np.where(w < np.pi * .65, 20., 1.)
+    weight[0] = 10000
+    def stack(x):
+        x = x * weight[:, None]
+        return np.vstack((x.real, x.imag))
+    ridge = 135.
+    table = np.linalg.lstsq(np.vstack((stack(a), ridge * np.eye(taps))),
+                            np.vstack((stack(mean[:, None] * shift), ridge * table.T)),
+                            rcond=None)[0].T
     return table.astype(np.float32)
 
 
 def emit_header(table: np.ndarray, out_path: Path) -> None:
-    deltas = (table[1:] - table[:-1]).astype(np.float32)
+    phases = table.shape[0] - 1
+    taps = table.shape[1]
+    q0 = np.rint(table[:-1].astype(np.float64) * 1073741824.0).astype(np.int64)
+    dq = np.rint((table[1:].astype(np.float64) - table[:-1].astype(np.float64)) * 2147483648.0).astype(np.int64)
+    assert np.all((q0 >= -2147483648) & (q0 <= 2147483647))
+    assert np.all((dq >= -2147483648) & (dq <= 2147483647))
+
     lines = [
         "#ifndef SP1_DATA_ASRC_H",
         "#define SP1_DATA_ASRC_H",
         "",
-        "// dc-normalized kaiser sinc per phase",
-        f"#define SP1_ASRC_TAPS   {table.shape[1]}U",
-        f"#define SP1_ASRC_PHASES {table.shape[0] - 1}U",
+        "#include <stdint.h>",
         "",
-        "static const float sp1_asrc_coeffs[SP1_ASRC_PHASES + 1U][SP1_ASRC_TAPS] = {",
+        "// dc-normalized kaiser polyphase bank: {h_q30, dh_q31} pairs for smmlar",
+        f"#define SP1_ASRC_TAPS   {taps}U",
+        f"#define SP1_ASRC_PHASES {phases}U",
+        "",
+        "static const int32_t sp1_asrc_q30[SP1_ASRC_PHASES][SP1_ASRC_TAPS][2] = {",
     ]
-    for p in range(table.shape[0]):
-        vals = ", ".join(f"{float(v):+.9e}f" for v in table[p])
-        lines.append(f"    {{{vals}}},")
-    lines.append("};")
-    lines.append("")
-    lines.append("// forward diffs coeffs[p+1]-coeffs[p] for vldmia interp")
-    lines.append("static const float sp1_asrc_deltas[SP1_ASRC_PHASES][SP1_ASRC_TAPS] = {")
-    for p in range(deltas.shape[0]):
-        vals = ", ".join(f"{float(v):+.9e}f" for v in deltas[p])
-        lines.append(f"    {{{vals}}},")
+    for p in range(phases):
+        pairs = ", ".join(f"{{{int(q0[p, k])}, {int(dq[p, k])}}}" for k in range(taps))
+        lines.append(f"    {{{pairs}}},")
     lines.append("};")
     lines.append("")
     lines.append("#endif")
@@ -99,7 +110,7 @@ def main() -> None:
         for taps in (24, 28):
             compare(taps)
         return
-    out = Path(__file__).resolve().parent.parent / "data" / "asrc.h"
+    out = Path(__file__).resolve().parent.parent / "dsp" / "data" / "polyphase.h"
     table = design_table()
     emit_header(table, out)
     dc_err = np.max(np.abs(np.sum(table.astype(np.float64), axis=1) - 1.0))

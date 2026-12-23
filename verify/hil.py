@@ -1,23 +1,16 @@
 #!/usr/bin/env python3
-"""
-Automated first-hardware HIL bring-up suite for SP-1 Zephyr USB-C DAC.
-Uses stdlib + optional pyserial (CDC CLI) and optional hidapi (Report ID 0x4B).
-"""
+"""SP-1 HIL bring-up with pyserial and optional hidapi."""
 import argparse
 import glob
-import sys
 import time
 
 
 def find_cdc_port():
-    for pat in ("/dev/ttyACM*", "/dev/cu.usbmodem*", "/dev/tty.usbmodem*"):
-        ports = sorted(glob.glob(pat))
-        if ports:
-            return ports[0]
-    return None
+    patterns = ("/dev/ttyACM*", "/dev/cu.usbmodem*", "/dev/tty.usbmodem*")
+    return next((port for pat in patterns for port in sorted(glob.glob(pat))), None)
 
 
-def send_cmd(ser, cmd, wait_s=0.3):
+def send_cmd(ser, cmd, wait_s):
     ser.reset_input_buffer()
     ser.write((cmd + "\r\n").encode("ascii"))
     ser.flush()
@@ -31,25 +24,22 @@ def run_hid_check():
     except ImportError:
         print("[SKIP] hidapi not installed; skipping Report ID 0x4B HID check.")
         return True
-    devs = hid.enumerate(0x3302, 0x43CC)
-    if not devs:
+    device = (0x3302, 0x43CC)
+    if not hid.enumerate(*device):
         print("[WARN] No 0x3302:0x43CC HID interface found.")
         return False
     h = hid.device()
-    h.open(0x3302, 0x43CC)
+    h.open(*device)
     h.set_nonblocking(0)
     try:
-        pkt = [0x4B, 0x80, 0x0C, 0x00] + [0] * 60
-        h.write(pkt)
+        h.write([0x4B, 0x80, 0x0C] + [0] * 61)
         resp = h.read(64, timeout_ms=1000)
         ver = bytes(resp[4:7]).decode("ascii", errors="replace") if len(resp) >= 7 else ""
         print(f"[HID] Report 0x4B VERSION reply: {ver!r}")
-        for s in range(4):
-            h.write([0x4B, 0x01, 0x01, 0x01, s + 1, 0] + [0] * 58)
-            time.sleep(0.05)
-        h.write([0x4B, 0x01, 0x01, 0x00, 0, 0] + [0] * 58)  # bypass ON
-        time.sleep(0.05)
-        h.write([0x4B, 0x01, 0x01, 0x01, 101, 0] + [0] * 58)  # enable slot 101
+        for slot in (1, 2, 3, 4, 0, 101):
+            h.write([0x4B, 1, 1, int(slot != 0), slot] + [0] * 59)
+            if slot != 101:
+                time.sleep(0.05)
         print("[HID] Verified 4-slot switch + bypass toggle.")
         return True
     finally:
@@ -58,7 +48,7 @@ def run_hid_check():
 
 def main():
     ap = argparse.ArgumentParser(description="SP-1 first-hardware HIL bring-up suite")
-    ap.add_argument("--port", default=None, help="CDC-ACM serial port (auto-detect if omitted)")
+    ap.add_argument("--port", help="CDC-ACM serial port (auto-detect if omitted)")
     ap.add_argument("--soak", type=int, default=0, help="UAC2 soak duration in seconds (polls status 1 Hz)")
     ap.add_argument("--pincheck", action="store_true", help="Run interactive LED/ADC pincheck")
     ap.add_argument("--hid", action="store_true", help="Run optional hidapi Report ID 0x4B check")
@@ -77,22 +67,10 @@ def main():
 
     print(f"Connecting to {port} @ 115200...")
     with serial.Serial(port, 115200, timeout=0.5) as ser:
-        print("=== status ===")
-        print(send_cmd(ser, "status"))
-        print("=== selftest ===")
-        print(send_cmd(ser, "selftest"))
-        print("=== peq ===")
-        print(send_cmd(ser, "peq", wait_s=0.4))
-        print("=== bt status ===")
-        print(send_cmd(ser, "bt status"))
-        print("=== bt avrcp caps ===")
-        print(send_cmd(ser, "bt avrcp caps"))
-        print("=== spatial status ===")
-        print(send_cmd(ser, "spatial status"))
-        print("=== loudness status ===")
-        print(send_cmd(ser, "loudness status"))
-        print("=== atmos status ===")
-        print(send_cmd(ser, "atmos status"))
+        for cmd in ("status", "selftest", "peq", "bt status", "bt avrcp caps",
+                    "spatial status", "loudness status", "atmos status"):
+            print(f"=== {cmd} ===")
+            print(send_cmd(ser, cmd, 0.4 if cmd == "peq" else 0.3))
 
         if args.pincheck:
             print("=== pincheck (watch LEDs 0..7 walk) ===")

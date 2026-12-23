@@ -8,9 +8,6 @@
 #define SP1_SAMPLE_RATE_HZ     48000U
 #define SP1_BLOCK_FRAMES       64U
 #define SP1_PEQ_MAX_BANDS      10U
-#define SP1_ASRC_MAX_CHANNELS  8U
-#define SP1_EMMC_SECTOR_BYTES  8192U
-#define SP1_EMMC_SECTOR_FRAMES 340U
 
 typedef enum {
     SP1_PEQ_BYPASS = 0,
@@ -41,6 +38,15 @@ typedef struct {
     float b0, b1, b2, a1_neg, a2_neg;
 } sp1_biquad_f32_t;
 
+// control-thread design result; install by value under audio lock
+typedef struct {
+    sp1_biquad_f32_t bq[SP1_PEQ_MAX_BANDS];
+    uint8_t mask[SP1_PEQ_MAX_BANDS];
+    float preamp_lin;
+    float peak_db;  // untrimmed cascade, computed off the audio thread
+    bool global_bypass;
+} sp1_peq_prepared_t;
+
 // cs42l42 hybrid split: 0x2301/0x2303 coarse 1db (0x3f=mute) + fine digital trim
 typedef struct {
     uint8_t mixer_vol_reg;
@@ -49,7 +55,7 @@ typedef struct {
     float digital_trim_lin;
 } sp1_cs42l42_vol_split_t;
 
-// tas2505 prb_p3 q1.23 per slau472d eq2: (n0 + 2*n1*z^-1 + n2*z^-2)/(2^23 - 2*d1*z^-1 - d2*z^-2)
+// tas2505 prb_p3 q1.23: (n0 + 2*n1*z^-1 + n2*z^-2)/(2^23 - 2*d1*z^-1 - d2*z^-2)
 typedef struct {
     int32_t n0, n1, n2, d1, d2;
 } sp1_tas2505_bq_q23_t;
@@ -67,6 +73,9 @@ void sp1_tas2505_encode_reg_bytes(const sp1_tas2505_bq_q23_t *q23,
 void sp1_tas2505_stock_speaker_eq(sp1_tas2505_bq_q23_t out_bqs[5]);
 
 void sp1_dsp_init(sp1_dsp_pipeline_t *p);
+void sp1_dsp_prepare_peq_profile(const sp1_peq_profile_t *prof, sp1_peq_prepared_t *out);
+void sp1_dsp_prepare_preamp(sp1_peq_prepared_t *out, float preamp_db);
+void sp1_dsp_apply_peq_profile(sp1_dsp_pipeline_t *p, const sp1_peq_prepared_t *prepared);
 void sp1_dsp_set_peq_profile(sp1_dsp_pipeline_t *p, const sp1_peq_profile_t *prof);
 void sp1_dsp_set_bypass(sp1_dsp_pipeline_t *p, bool bypass);
 void sp1_dsp_set_digital_trim(sp1_dsp_pipeline_t *p, float linear_gain);
@@ -77,16 +86,5 @@ void sp1_dsp_process_stereo_block(sp1_dsp_pipeline_t *p,
 
 void sp1_asrc_reset(sp1_dsp_pipeline_t *p);
 void sp1_asrc_set_ratio(sp1_dsp_pipeline_t *p, double ratio_in_over_out);
-size_t sp1_asrc_process_stereo(sp1_dsp_pipeline_t *p,
-                               const float *in_lr, size_t in_frames,
-                               float *out_lr, size_t max_out_frames,
-                               size_t *in_consumed);
-
-bool sp1_emmc_decode_sector(const uint8_t sector[SP1_EMMC_SECTOR_BYTES],
-                            int32_t out_pcm_8ch[SP1_EMMC_SECTOR_FRAMES * 8U],
-                            uint8_t out_trailers[4][8]);
-bool sp1_emmc_encode_sector(const int32_t in_pcm_8ch[SP1_EMMC_SECTOR_FRAMES * 8U],
-                            const uint8_t in_trailers[4][8],
-                            uint8_t out_sector[SP1_EMMC_SECTOR_BYTES]);
 
 #endif

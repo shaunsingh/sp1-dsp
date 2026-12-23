@@ -1,5 +1,5 @@
 {
-  description = "spfw: unified firmware, dsp, and host cli for sp-1";
+  description = "spfw";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
 
@@ -9,14 +9,26 @@
       forAll = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
     in {
       packages = forAll (pkgs: let
+        src = pkgs.lib.fileset.toSource {
+          root = ./.;
+          fileset = pkgs.lib.fileset.unions [
+            ./cli/Cargo.toml
+            ./cli/Cargo.lock
+            ./cli/build.rs
+            ./cli/src
+            ./cli/lua
+            ./dsp/data/presets.def
+            ./sp.fnl
+          ];
+        };
         spcli = pkgs.rustPlatform.buildRustPackage {
           pname = "spcli";
           version = "0.1.0";
-          src = ./cli;
+          inherit src;
+          cargoRoot = "cli";
           cargoLock.lockFile = ./cli/Cargo.lock;
           nativeBuildInputs = [ pkgs.pkg-config ];
           buildInputs = pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.udev ];
-          doCheck = false;
         };
       in {
         default = spcli;
@@ -34,7 +46,7 @@
       });
 
       devShells = forAll (pkgs: {
-        default = pkgs.mkShell {
+        default = (pkgs.mkShell.override { stdenv = pkgs.clangStdenv; }) {
           packages = with pkgs; [
             rustc
             cargo
@@ -42,7 +54,7 @@
             rustfmt
             rust-analyzer
             pkg-config
-            gcc
+            llvmPackages.clang-tools
             cmake
             ninja
             dtc

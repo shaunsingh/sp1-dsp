@@ -60,8 +60,7 @@ impl Flash {
 
 pub fn decode_flash_eq(data: &[u8]) -> Result<Flash> {
     match data {
-        [1,1,1,0] => Ok(Flash::Persist),
-        [1,1,1,0,rest @ ..] if data.len() == 63 && rest.iter().all(|&v| v == 0) => Ok(Flash::Persist),
+        [1,1,1,0,rest @ ..] if matches!(data.len(), 4 | 63) && rest.iter().all(|&v| v == 0) => Ok(Flash::Persist),
         [1,1,flag,slot,0,rest @ ..] if matches!(data.len(), 5 | 63) && rest.iter().all(|&v| v == 0) => match (flag,slot) {
             (0,0) => Ok(Flash::Disable),
             (1,1..=255) => Ok(Flash::Enable(*slot)),
@@ -71,39 +70,34 @@ pub fn decode_flash_eq(data: &[u8]) -> Result<Flash> {
     }
 }
 
+// reply prefix up to the value byte, shared by readback and write
 #[derive(Clone, Copy)]
-pub enum Register { Mic, Preamp, Filter, Balance(u8), Gain, Work }
+struct Register(&'static [u8]);
+
+const MIC: Register = Register(&[READ, 2, 2, 0]);
+const PREAMP: Register = Register(&[READ, 3, 2, 0]);
+const FILTER: Register = Register(&[READ, 0x11, 1]);
+const LEFT: Register = Register(&[READ, 0x16, 2, 0, 0]);
+const RIGHT: Register = Register(&[READ, 0x16, 2, 1, 0]);
+const GAIN: Register = Register(&[READ, 0x19, 1]);
+const WORK: Register = Register(&[READ, 0x1d, 1]);
 
 impl Register {
-    fn command(self) -> u8 {
-        match self {
-            Self::Mic => 2, Self::Preamp => 3, Self::Filter => 0x11, Self::Balance(_) => 0x16,
-            Self::Gain => 0x19, Self::Work => 0x1d,
-        }
+    fn read(self) -> Wire {
+        let channel = self.0.get(3).copied().unwrap_or(0);
+        report(&[READ, self.0[1], 0, channel])
     }
 
-    fn read(self) -> Wire {
-        let mut wire = report(&[READ, self.command(), 0]);
-        if let Self::Balance(ch) = self { wire[4] = ch; }
+    fn write(self, value: u8) -> Wire {
+        let mut wire = report(self.0);
+        wire[1] = WRITE;
+        wire[1 + self.0.len()] = value;
         wire
     }
 
-    pub fn write(self, value: u8) -> Wire {
-        let cmd = self.command();
-        match self {
-            Self::Mic | Self::Preamp => report(&[WRITE,cmd,2,0,value]),
-            Self::Balance(ch) => report(&[WRITE,cmd,2,ch,0,value]),
-            Self::Filter | Self::Gain | Self::Work => report(&[WRITE,cmd,1,value]),
-        }
-    }
-
     fn decode(self, data: &[u8]) -> Result<u8> {
-        match (self, data) {
-            (Self::Mic | Self::Preamp, [READ,cmd,2,0,v,..]) if *cmd == self.command() => Ok(*v),
-            (Self::Balance(ch), [READ,0x16,2,c,0,v,..]) if *c == ch => Ok(*v),
-            (Self::Filter | Self::Gain | Self::Work, [READ,cmd,1,v,..]) if *cmd == self.command() => Ok(*v),
-            _ => Err(format!("bad register reply for {:#04x}", self.command()).into()),
-        }
+        data.strip_prefix(self.0).and_then(<[u8]>::first).copied()
+            .ok_or_else(|| format!("bad register reply for {:#04x}", self.0[1]).into())
     }
 }
 
@@ -129,12 +123,9 @@ impl Packet {
     fn encode(&self) -> [u8; 37] {
         let mut data = [0; 37];
         data[..5].copy_from_slice(&[WRITE, PEQ, 0x18, 0, self.index]);
-        for (chunk, value) in data[7..27].as_chunks_mut::<4>().0.iter_mut().zip(self.q30) {
-            *chunk = value.to_le_bytes();
-        }
+        data[7..27].copy_from_slice(self.q30.map(i32::to_le_bytes).as_flattened());
         if self.band.kind != Kind::Bypass {
-            // 102/256 falls just below the hw limit of 0.4
-            let q = (self.band.q * 256.0).round().max(103.0) as u16;
+            let q = (self.band.q * 256.0).round() as u16;
             let gain = (self.band.gain_db * 256.0).round() as i16;
             data[27..29].copy_from_slice(&self.band.freq_hz.to_le_bytes());
             data[29..31].copy_from_slice(&q.to_le_bytes());
@@ -156,10 +147,8 @@ impl Packet {
             || data[4] as usize >= COUNT || data[5..7] != [0,0] || data[34] != 0 || data[36] != 0 {
             return Err("bad PEQ packet".into());
         }
-        let mut q30 = [0; 5];
-        for (value, chunk) in q30.iter_mut().zip(data[7..27].as_chunks::<4>().0) {
-            *value = i32::from_le_bytes(*chunk);
-        }
+        let words = data[7..27].as_chunks::<4>().0;
+        let q30 = std::array::from_fn(|i| i32::from_le_bytes(words[i]));
         let freq = u16::from_le_bytes([data[27],data[28]]);
         let q = u16::from_le_bytes([data[29],data[30]]);
         let gain = i16::from_le_bytes([data[31],data[32]]);
@@ -176,15 +165,11 @@ impl Packet {
     }
 }
 
-fn profile_writes(slot: u8, p: &Profile) -> Vec<Wire> {
-    let mut tx = Vec::new();
-    for i in 0..COUNT {
+fn profile_writes(slot: u8, p: &Profile) -> impl Iterator<Item = Wire> {
+    (0..COUNT).map(move |i| {
         let band = p.bands.get(i).copied().unwrap_or_default();
-        tx.push(report(&Packet::new(i as u8, slot, band).encode()));
-    }
-    tx.push(Register::Preamp.write(p.preamp_db as u8));
-    tx.push(report(&TEMP));
-    tx
+        report(&Packet::new(i as u8, slot, band).encode())
+    }).chain([PREAMP.write(p.preamp_db as u8), report(&TEMP)])
 }
 
 pub fn writes(cfg: &Config) -> Vec<Wire> {
@@ -197,8 +182,8 @@ pub fn writes(cfg: &Config) -> Vec<Wire> {
             tx.push(Flash::Persist.wire());
         }
     }
-    tx.push(Register::Gain.write(u8::from(cfg.gain == GainMode::High)));
-    tx.push(Register::Work.write(u8::from(cfg.class_h == ClassHMode::Fixed)));
+    tx.push(GAIN.write(u8::from(cfg.gain == GainMode::High)));
+    tx.push(WORK.write(u8::from(cfg.class_h == ClassHMode::Fixed)));
     tx.push(Flash::Enable(slot_id(cfg.slot)).wire());
     if cfg.bypass { tx.push(Flash::Disable.wire()); }
     tx
@@ -229,14 +214,17 @@ pub struct Device(HidDevice);
 impl Device {
     pub fn find() -> Result<Option<Self>> {
         let api = HidApi::new()?;
-        let mut matches = api.device_list().filter(|d| d.vendor_id() == 0x3302 && d.product_id() == 0x43cc && d.usage_page() >= 0xff00);
+        let mut matches = api.device_list().filter(|d| {
+            matches!((d.vendor_id(), d.product_id()), (0x3302, 0x43cc) | (0x1209, 0x5350))
+                && d.usage_page() >= 0xff00
+        });
         let Some(info) = matches.next() else { return Ok(None); };
         if matches.next().is_some() { return Err("multiple WalkPlay HID interfaces found".into()); }
         Ok(Some(Self(info.open_device(&api)?)))
     }
 
     pub fn open() -> Result<Self> {
-        Self::find()?.ok_or_else(|| "no WalkPlay HID interface (3302:43cc)".into())
+        Self::find()?.ok_or_else(|| "no WalkPlay HID interface (3302:43cc or 1209:5350)".into())
     }
 
     pub fn send(&self, wire: &Wire) -> Result<()> {
@@ -276,7 +264,7 @@ impl Device {
             }
             bands.push(packet.band);
         }
-        Ok(Profile { bands, preamp_db: self.get(Register::Preamp)? as i8 })
+        Ok(Profile { bands, preamp_db: self.get(PREAMP)? as i8 })
     }
 
     pub fn pull(&self, requested: Option<u8>) -> Result<Snapshot> {
@@ -290,9 +278,9 @@ impl Device {
         if original != slot { self.select(original)?; }
         Ok(Snapshot {
             slot, profile: result?, version: version(&self.query(&report(&[READ,VERSION,0]))?)?,
-            dac_filter: self.get(Register::Filter)?,
-            balance: [self.get(Register::Balance(0))?, self.get(Register::Balance(1))?],
-            gain: self.get(Register::Gain)?, class_h: self.get(Register::Work)?, mic_gain: self.get(Register::Mic)? as i8,
+            dac_filter: self.get(FILTER)?,
+            balance: [self.get(LEFT)?, self.get(RIGHT)?],
+            gain: self.get(GAIN)?, class_h: self.get(WORK)?, mic_gain: self.get(MIC)? as i8,
         })
     }
 
@@ -337,12 +325,13 @@ mod tests {
     #[test]
     fn registers() {
         for (reg,req,reply) in [
-            (Register::Mic, &[128,2,0][..], &[128,2,2,0,0][..]),
-            (Register::Preamp, &[128,3,0], &[128,3,2,0,253]),
-            (Register::Filter, &[128,17,0], &[128,17,1,4]),
-            (Register::Balance(1), &[128,22,0,1], &[128,22,2,1,0,7]),
-            (Register::Gain, &[128,25,0], &[128,25,1,1]),
-            (Register::Work, &[128,29,0], &[128,29,1,0]),
+            (MIC, &[128,2,0][..], &[128,2,2,0,0][..]),
+            (PREAMP, &[128,3,0], &[128,3,2,0,253]),
+            (FILTER, &[128,17,0], &[128,17,1,4]),
+            (LEFT, &[128,22,0,0], &[128,22,2,0,0,7]),
+            (RIGHT, &[128,22,0,1], &[128,22,2,1,0,7]),
+            (GAIN, &[128,25,0], &[128,25,1,1]),
+            (WORK, &[128,29,0], &[128,29,1,0]),
         ] {
             exact(reg.read(), req);
             let value = reg.decode(reply).unwrap();

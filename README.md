@@ -1,43 +1,55 @@
 # spfw
 
-custom zephyr firmware, allocation-free c11 dsp, and rust/fennel host cli for the teenage engineering sp-1 (`nrf52840` + `cs42l42` + `tas2505` + `cybt-353027-02`)
+Zephyr CFW w/ DSP effects for TE Stem Player
+
+Currently offers:
+- Acts as a USB HQ dac/amp dongle w/ BT out
+- Loudness compensation
+- Reference* Stereo upmixing & on-device multichannel atmos rendering
+- PEQ w/ profiles & support for directly pulling from https://graph.hangout.audio 
 
 ## layout
 
 ```text
-data/     kaiser asrc, dyson zone peq, apple hrtfhq, iso 226 luts
-dsp/      pure c11 dsp + dsp/inline/ hot kernels
-proto/    walkplay schemeno16, cybt wiced hci, avrcp, dyson attr
-fw/       zephyr v4.3.1 app, board, usb patches, drivers, src/
-cli/      rust + luajit/fennel host cli (spcli)
-verify/   style audit, asan/ubsan c tests, scipy/hypothesis oracles
+dsp/      pure c11 dsp + dsp/data/ luts + dsp/m4f/ asm
+proto/    walkplay schemeno16, wiced hci, avrcp, zone enums
+fw/       zephyr app, board, usb patches, drivers, etc.
+cli/      rust + luajit/fennel host (sp)cli
+verify/   arbitrary not very good verification 
 reports/  m4f disassembly and datasheet audit notes
-plots/    oxocarbon png outputs
-dist/     zephyr.bin, zephyr.elf, zephyr.hex
-sp.fnl    example programmable fennel config
+plots/    plots 
+dist/     zephyr distribution(s)
+sp.fnl    build config
 ```
 
 ## dev & verify
 
-use `nix develop` or install rust, gcc, and python3 (`numpy`, `scipy`, `hypothesis`)
+use `nix develop` or install rust, clang, and python3 (`numpy`, `scipy`, `hypothesis`)
 
 ```sh
-# audit, host c asan/ubsan tests, py_compile (and unicorn boot if installed)
+# audit, host c asan/ubsan tests, py_compile
 bash verify/run.sh
+
+# same, plus unicorn boot and arm kernel checks on the firmware you just built
+bash verify/run.sh build/zephyr/zephyr.elf
 
 # host cli
 cargo test --manifest-path cli/Cargo.toml
 cargo clippy --manifest-path cli/Cargo.toml --all-targets -- -D warnings
 cargo run --manifest-path cli/Cargo.toml -- probe
 
-# zephyr firmware (apply fw/patches/*.patch to zephyr v4.3.1 first)
-west build -p always -b sp1/nrf52840 fw
+# zephyr firmware, apply the patches to a clean zephyr v4.5.1 first
+for p in fw/patches/*.patch; do git -C "$ZEPHYR_BASE" apply "$PWD/$p"; done
+west build -p always -b sp1/nrf52840 fw  # writes build/zephyr/zephyr.bin
 ```
 
 ## install
 
-enter the stock bootloader (`t1+t4`) and flash `dist/zephyr.bin` via `https://solderless.engineering/` — `< 0x20000` stays untouched
+`dist/` holds the last staged release package and can lag behind the source, check it against `dist/SHA256SUMS.txt`;
+for the current source flash your own `build/zephyr/zephyr.bin`
+
+enter the stock bootloader (`t1+t4`) and flash the chosen `zephyr.bin` via `https://solderless.engineering/`
 
 ## disclaimer
 
-flash at your own risk; while the stock bootloader remains untouched and recovery is `t1+t4`, no warranty is given
+flash at your own risk; provided at no warranty

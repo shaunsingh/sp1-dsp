@@ -2,63 +2,82 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+# usage: run.sh [zephyr.elf], or set BOOT_ELF
+ELF="${1:-${BOOT_ELF:-}}"
+if [[ -n $ELF && ! -f $ELF ]]; then
+  echo "no such elf: $ELF" >&2
+  exit 1
+fi
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
-CFLAGS=(-std=c11 -O2 -Wall -Wextra -Werror -Wpedantic -Wconversion -Wno-sign-conversion -fsanitize=address,undefined -fno-omit-frame-pointer)
-INCS=(-I"$ROOT/dsp" -I"$ROOT/proto" -I"$ROOT/data")
+CFLAGS=(-std=c11 -O2 -Wall -Wextra -Werror -Wpedantic -Wconversion -Wno-sign-conversion -ffp-contract=off -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer)
+INCS=(-I"$ROOT/dsp" -I"$ROOT/proto")
+
+build() {
+  local name=$1
+  shift
+  "${CC:-clang}" "${CFLAGS[@]}" "${INCS[@]}" "$@" -lm -o "$TMP/$name"
+}
+
+unit() {
+  build "$@"
+  "$TMP/$1"
+}
 
 echo "== style audit =="
 python3 "$ROOT/verify/audit.py"
 
-echo "== peq/asrc/codec/emmc c unit (asan/ubsan) =="
-gcc "${CFLAGS[@]}" "${INCS[@]}" \
-  "$ROOT/dsp/peq.c" "$ROOT/dsp/asrc.c" "$ROOT/dsp/codec.c" "$ROOT/dsp/emmc.c" \
-  "$ROOT/verify/peq.c" -lm -o "$TMP/peq"
-"$TMP/peq"
+echo "== peq/asrc/codec c unit (asan/ubsan) =="
+unit peq "$ROOT"/dsp/{peq,loudness,asrc,codec}.c "$ROOT/verify/peq.c"
 
 echo "== atmos c unit (asan/ubsan) =="
-gcc "${CFLAGS[@]}" "${INCS[@]}" \
-  "$ROOT/dsp/atmos.c" "$ROOT/verify/atmos.c" -lm -o "$TMP/atmos"
-"$TMP/atmos"
+unit atmos "$ROOT"/{dsp,verify}/atmos.c
+for name in bed stream; do
+  unit "$name" "$ROOT"/dsp/{atmos,bed}.c "$ROOT/verify/$name.c"
+done
 
-echo "== loudness c unit (asan/ubsan) =="
-gcc "${CFLAGS[@]}" "${INCS[@]}" \
-  "$ROOT/dsp/loudness.c" "$ROOT/verify/loudness.c" -lm -o "$TMP/loudness"
-"$TMP/loudness"
-
-echo "== spatial c unit (asan/ubsan) =="
-gcc "${CFLAGS[@]}" "${INCS[@]}" \
-  "$ROOT/dsp/spatial.c" "$ROOT/verify/spatial.c" -lm -o "$TMP/spatial"
-"$TMP/spatial"
+for name in loudness spatial; do
+  echo "== $name c unit (asan/ubsan) =="
+  unit "$name" "$ROOT"/{dsp,verify}/"$name.c"
+done
 
 echo "== cybt hci c unit (asan/ubsan) =="
-gcc "${CFLAGS[@]}" "${INCS[@]}" \
-  "$ROOT/proto/cybt.c" "$ROOT/verify/cybt.c" -lm -o "$TMP/cybt"
-"$TMP/cybt"
-
+unit cybt "$ROOT/proto/wiced.c" "$ROOT/verify/cybt.c"
 echo "== avrcp c unit (asan/ubsan) =="
-gcc "${CFLAGS[@]}" "${INCS[@]}" \
-  "$ROOT/proto/avrcp.c" "$ROOT/proto/dyson.c" "$ROOT/proto/cybt.c" "$ROOT/verify/avrcp.c" -lm -o "$TMP/avrcp"
-"$TMP/avrcp"
-
+unit avrcp "$ROOT"/proto/{avrcp,wiced}.c "$ROOT/verify/avrcp.c"
 echo "== ui ladder & button c unit (asan/ubsan) =="
-gcc "${CFLAGS[@]}" "${INCS[@]}" "$ROOT/verify/ui.c" -o "$TMP/ui"
-"$TMP/ui"
+unit ui "$ROOT/verify/ui.c"
 
+echo "== tone and spatial controls (asan/ubsan) =="
+unit controls "$ROOT/verify/controls.c" "$ROOT"/dsp/{peq,loudness,spatial}.c
+walkplay=("$ROOT/proto/walkplay.c" "$ROOT/dsp/peq.c" "$ROOT/dsp/loudness.c")
+unit slots "${walkplay[@]}" "$ROOT/verify/slots.c"
+echo "== closed-loop full chain (asan/ubsan) =="
+unit chain "$ROOT/verify/chain.c" "$ROOT"/dsp/{peq,asrc,atmos,bed,loudness,spatial}.c
+echo "== preset loudness and shape match =="
+python3 "$ROOT/verify/match.py"
+echo "== bed route isolation =="
+python3 "$ROOT/verify/render.py"
 echo "== walkplay js diff harness (asan/ubsan) =="
-gcc "${CFLAGS[@]}" "${INCS[@]}" \
-  "$ROOT/proto/walkplay.c" "$ROOT/dsp/peq.c" "$ROOT/verify/harness.c" -lm -o "$TMP/harness"
-if [[ -f "$ROOT/verify/walkplay.mjs" ]]; then
-  node "$ROOT/verify/walkplay.mjs" "$TMP/harness" 2>/dev/null || echo "walkplay.mjs requires repo path arg (checked separately)"
+build harness "${walkplay[@]}" "$ROOT/verify/harness.c"
+if [[ -n ${DEVICEPEQ:-} ]]; then
+  node "$ROOT/verify/walkplay.mjs" "$TMP/harness" "$DEVICEPEQ"
+  node "$ROOT/verify/presets.mjs" "$TMP/harness" "$DEVICEPEQ"
+else
+  echo 'SKIP devicePEQ JS differential (set DEVICEPEQ to walkplayHidHandler.js)'
 fi
 
 echo "== py_compile =="
-python3 -m py_compile "$ROOT/verify/boot.py" "$ROOT/verify/probe.py" "$ROOT/verify/hil.py" "$ROOT/verify/audit.py"
+python3 -m py_compile "$ROOT"/verify/{boot,probe,hil,audit,fit,kernels}.py
 
-if [[ -f "$ROOT/dist/zephyr.elf" ]]; then
-  echo "== unicorn m4f boot & 8-ch wdt =="
-  python3 "$ROOT/verify/boot.py" "$ROOT/dist/zephyr.elf"
+if [[ -n $ELF ]]; then
+  echo "== unicorn m4f boot & 8-ch wdt ($ELF) =="
+  python3 "$ROOT/verify/boot.py" "$ELF"
+  echo "== unicorn m4f kernels vs c ($ELF) =="
+  python3 "$ROOT/verify/kernels.py" "$ELF"
+else
+  echo 'SKIP firmware boot and kernel checks (pass the zephyr.elf to test or set BOOT_ELF)'
 fi
 
 echo "ALL CHECKS PASSED"

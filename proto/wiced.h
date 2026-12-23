@@ -9,10 +9,26 @@
 #define CYBT_PKT_WICED_HCI         0x19U
 #define CYBT_HDR_LEN               5u
 #define CYBT_MAX_PAYLOAD           256u
-#define CYBT_MAX_BOND_LEN          100U
+#define CYBT_MAX_WIRE_LEN          1024u
+#define CYBT_MAX_BOND_LEN          160U
 #define CYBT_MAX_NAME_LEN          32U
 #define CYBT_MAX_SCAN_RESULTS      8U
 
+static inline uint16_t cybt_rd16(const uint8_t *p)
+{
+	return (uint16_t)(p[0] | ((uint16_t)p[1] << 8));
+}
+
+static inline void cybt_wr16(uint8_t *p, uint16_t v)
+{
+	p[0] = (uint8_t)v;
+	p[1] = (uint8_t)(v >> 8);
+}
+
+static inline void cybt_reverse_bda(uint8_t dst[6], const uint8_t src[6])
+{
+	for (size_t i = 0; i < 6; i++) dst[i] = src[5 - i];
+}
 // wiced hci-control opcodes (little-endian 16-bit)
 #define CYBT_CMD_PUSH_BOND         0x0005U
 #define CYBT_CMD_INQUIRY           0x0007U
@@ -26,6 +42,7 @@
 #define CYBT_EVT_INQUIRY_COMPLETE  0x0007U
 #define CYBT_EVT_PAIRING_COMPLETE  0x0008U
 #define CYBT_EVT_NVRAM_DATA        0x0004U
+#define CYBT_EVT_AUDIO_STATUS      0x0501U
 #define CYBT_EVT_AUDIO_CONNECTED   0x0502U
 #define CYBT_EVT_AUDIO_NO_SERVICE  0x0503U
 #define CYBT_EVT_AUDIO_FAILED      0x0504U
@@ -47,10 +64,21 @@ typedef enum {
 	CYBT_STATE_STREAMING,   // a2dp i2s 48 khz stereo streaming active
 } cybt_state_t;
 
+static inline bool cybt_audio_up(cybt_state_t state)
+{
+	return state == CYBT_STATE_CONNECTED || state == CYBT_STATE_STREAMING;
+}
+
+static inline bool cybt_searching(cybt_state_t state)
+{
+	return state == CYBT_STATE_SCANNING || state == CYBT_STATE_CONNECTING;
+}
+
 typedef struct {
 	uint8_t bda[6]; // wiced le order
 	uint32_t cod;
 	int8_t rssi;
+	bool is_audio_sink;
 	char name[CYBT_MAX_NAME_LEN];
 } cybt_device_t;
 
@@ -85,7 +113,7 @@ typedef struct {
 typedef struct {
 	cybt_state_t state;
 	bool streaming_req;
-	bool absolute_volume;
+	bool disconnected;
 	uint16_t audio_handle;
 	bool bond_dirty;
 	cybt_bond_t bond;
@@ -115,30 +143,7 @@ void cybt_parser_feed(cybt_parser_t *p, const uint8_t *data, size_t len,
 
 void cybt_core_handle_frame(cybt_ctx_t *ctx, const cybt_frame_t *frame);
 bool cybt_core_parse_inquiry_result(const cybt_frame_t *frame, cybt_device_t *out);
+bool cybt_device_is_audio_sink(const cybt_device_t *dev);
 const char *cybt_state_name(cybt_state_t st);
 
-// zephyr hardware driver
-int sp1_cybt_init(void);
-void sp1_cybt_set_enabled(bool enable);
-void sp1_cybt_poll(void);
-int sp1_cybt_scan(void);
-int sp1_cybt_pair_first(void);
-int sp1_cybt_connect(const uint8_t bda[6]);
-int sp1_cybt_disconnect(void);
-int sp1_cybt_start_stream(void);
-int sp1_cybt_stop_stream(void);
-void sp1_cybt_load_bond(const cybt_bond_t *bond);
-bool sp1_cybt_take_dirty_bond(cybt_bond_t *out);
-const cybt_ctx_t *sp1_cybt_ctx(void);
-
-// capability-gated classic avrcp helpers (gated on runtime 0xff02 version)
-int sp1_cybt_avrcp_play(void);
-int sp1_cybt_avrcp_pause(void);
-int sp1_cybt_avrcp_next(void);
-int sp1_cybt_avrcp_prev(void);
-int sp1_cybt_avrcp_set_vol_pct(uint8_t pct);
-bool sp1_cybt_avrcp_has_ct(void);
-bool sp1_cybt_avrcp_has_tg(void);
-bool sp1_cybt_avrcp_caps_valid(void);
-
-#endif // sp1_cybt_hci_h
+#endif

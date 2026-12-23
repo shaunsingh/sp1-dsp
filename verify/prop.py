@@ -47,8 +47,7 @@ class Sp1PipelineMachine(RuleBasedStateMachine):
         self.pipe = ctypes.create_string_buffer(PIPE_SIZE)
         LIB.sp1_dsp_init(self.pipe)
         self.phase = 0.0
-        self.prev_sample = None
-        self.blocks_processed = 0
+        self.prev_sample = 0
 
     @rule(prof_data=peq_profile_strategy())
     def set_profile(self, prof_data):
@@ -90,7 +89,6 @@ class Sp1PipelineMachine(RuleBasedStateMachine):
         assert int(np.min(out_i24)) >= -8388608
         assert int(np.max(out_i24)) <= 8388607
         self.prev_sample = int(out_i24[-2])
-        self.blocks_processed += 1
 
     @rule()
     def process_adversarial_block(self):
@@ -107,12 +105,11 @@ class Sp1PipelineMachine(RuleBasedStateMachine):
         )
         assert int(np.min(out_i24)) >= -8388608
         assert int(np.max(out_i24)) <= 8388607
-        self.blocks_processed += 1
 
     @invariant()
     def pipeline_stays_valid(self):
-        # Just ensure non-negative progression and no crash/UB
-        assert self.blocks_processed >= 0
+        assert np.isfinite(self.phase) and 0 <= self.phase < 2 * np.pi
+        assert -8388608 <= self.prev_sample <= 8388607
 
 
 @given(
@@ -132,9 +129,10 @@ def test_asrc_ratio_sweep_property(ppm: float, in_chunk: int, max_out: int) -> N
     in_lr = np.column_stack([s, s]).ravel()
     out_lr = np.zeros(max_out * 2, dtype=np.float32)
     consumed = ctypes.c_size_t(0)
-    produced = LIB.sp1_asrc_process_stereo(
+    history = np.pad(np.rint(in_lr.astype(float) * 2**31).clip(-2**31, 2**31-1).astype(np.int32), (56, 0))
+    produced = LIB.sp1_asrc_process_q31(
         pipe,
-        in_lr.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+        history.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
         in_chunk,
         out_lr.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
         max_out,
@@ -174,27 +172,6 @@ def test_cs42l42_split_volume_property(target_db: float, mute: bool, low_z: bool
         assert abs(tot_db - clamped) <= 0.01
 
 
-@given(
-    seed=st.integers(min_value=0, max_value=2**31 - 1),
-)
-@settings(max_examples=50, deadline=None)
-def test_emmc_sector_property(seed: int) -> None:
-    rng = np.random.default_rng(seed)
-    pcm_in = rng.integers(-8388608, 8388608, size=o.EMMC_FRAMES * 8, dtype=np.int32)
-    trl_in = rng.integers(0, 256, size=(4, 8), dtype=np.uint8)
-    pcm_t = ctypes.c_int32 * (o.EMMC_FRAMES * 8)
-    trl_t = (ctypes.c_uint8 * 8) * 4
-    sec_t = ctypes.c_uint8 * o.EMMC_BYTES
-    c_pcm_in = pcm_t(*pcm_in.tolist())
-    c_trl_in = trl_t(*[(ctypes.c_uint8 * 8)(*row.tolist()) for row in trl_in])
-    c_sec = sec_t()
-    assert LIB.sp1_emmc_encode_sector(c_pcm_in, c_trl_in, c_sec)
-    c_pcm_out = pcm_t()
-    c_trl_out = trl_t()
-    assert LIB.sp1_emmc_decode_sector(c_sec, c_pcm_out, c_trl_out)
-    assert np.array_equal(pcm_in, np.ctypeslib.as_array(c_pcm_out))
-
-
 def main() -> None:
     print("Running Hypothesis stateful pipeline machine...")
     run_state_machine_as_test(
@@ -209,9 +186,6 @@ def main() -> None:
 
     test_cs42l42_split_volume_property()
     print("  [PASS] test_cs42l42_split_volume_property (200 examples)")
-
-    test_emmc_sector_property()
-    print("  [PASS] test_emmc_sector_property (50 examples)")
 
     print("ALL HYPOTHESIS PROPERTY TESTS PASSED")
 

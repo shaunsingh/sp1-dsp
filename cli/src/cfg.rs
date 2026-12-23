@@ -7,12 +7,13 @@ const FENNEL: &str = include_str!("../lua/fennel.lua");
 
 macro_rules! modes {
     ($name:ident, $first:ident => $default:literal, $($variant:ident => $word:literal),+) => {
-        #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+        #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq, clap::ValueEnum)]
         pub enum $name {
             #[default]
             #[serde(rename = $default)]
+            #[value(name = $default)]
             $first,
-            $(#[serde(rename = $word)] $variant),+
+            $(#[serde(rename = $word)] #[value(name = $word)] $variant),+
         }
         impl std::fmt::Display for $name {
             fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -25,16 +26,29 @@ macro_rules! modes {
 modes!(OutputMode, Auto => "auto", Hp => "hp", Spk => "spk", Bt => "bt");
 modes!(GainMode, Low => "low", High => "high");
 modes!(ClassHMode, Auto => "auto", Fixed => "fixed");
-modes!(SpatialMode, Off => "off", Crossfeed => "crossfeed", Studio => "studio", Spatial => "spatial");
+modes!(SpatialMode, Off => "off", Crossfeed => "crossfeed", Apple => "apple", Dolby => "dolby");
 modes!(LoudnessMode, Off => "off", Apple => "apple", Full => "full");
 modes!(AtmosMode, Off => "off", Near => "near", Mid => "mid", Far => "far");
+modes!(AtmosTarget, Dolby => "dolby", Apple => "apple");
+modes!(UsbMode, Stereo => "2.0", Five => "5.1", Height => "5.1.2", Seven => "7.1");
 modes!(Layout, Height => "5.1.2", Five => "5.1", Seven => "7.1");
+
+impl std::str::FromStr for UsbMode {
+    type Err = String;
+
+    fn from_str(reply: &str) -> Result<Self, String> {
+        let word = reply.trim().strip_prefix("USB MODE ");
+        [Self::Stereo, Self::Five, Self::Height, Self::Seven].into_iter()
+            .find(|m| word == Some(m.to_string().as_str()))
+            .ok_or_else(|| format!("unexpected usb mode reply {reply:?}"))
+    }
+}
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
-pub struct LoudnessCfg {
-    pub mode: LoudnessMode,
-    pub ref_spl: u8,
+struct LoudnessCfg {
+    mode: LoudnessMode,
+    ref_spl: u8,
 }
 
 impl Default for LoudnessCfg {
@@ -43,9 +57,10 @@ impl Default for LoudnessCfg {
 
 #[derive(Default, Debug, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
-pub struct AtmosCfg {
-    pub mode: AtmosMode,
-    pub layout: Layout,
+struct AtmosCfg {
+    mode: AtmosMode,
+    target: AtmosTarget,
+    layout: Layout,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -64,13 +79,13 @@ impl Default for HilCfg {
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct Config {
     pub slot: u8,
-    pub output: OutputMode,
+    output: OutputMode,
     pub gain: GainMode,
     pub class_h: ClassHMode,
     pub bypass: bool,
-    pub spatial: SpatialMode,
-    pub loudness: LoudnessCfg,
-    pub atmos: AtmosCfg,
+    spatial: SpatialMode,
+    loudness: LoudnessCfg,
+    atmos: AtmosCfg,
     pub hil: HilCfg,
     pub slots: BTreeMap<String, Profile>,
 }
@@ -78,7 +93,8 @@ pub struct Config {
 fn check_band(b: Band) -> Result<(), &'static str> {
     if !(20..=16000).contains(&b.freq_hz) { return Err("freq-hz must be 20..16000"); }
     if !(-10.0..=10.0).contains(&b.gain_db) { return Err("gain-db must be -10..10"); }
-    if !(0.4..=8.0).contains(&b.q) { return Err("q must be 0.4..8"); }
+    // 0.4 rounds to 102 on the wire
+    if !(102.0 / 256.0..=8.0).contains(&b.q) { return Err("q must be 102/256..8"); }
     Ok(())
 }
 
@@ -94,7 +110,7 @@ fn check_profile(p: &Profile) -> Result<(), String> {
 impl Config {
     fn validate(&self) -> crate::Result<()> {
         if self.slot > 3 { return Err("slot must be 0..3".into()); }
-        if !(40..=120).contains(&self.loudness.ref_spl) { return Err("ref-spl must be 40..120".into()); }
+        if !(65..=95).contains(&self.loudness.ref_spl) { return Err("ref-spl must be 65..95".into()); }
         for (slot, profile) in &self.slots {
             if !matches!(slot.as_str(), "0" | "1" | "2" | "3") {
                 return Err(format!("invalid slot key {slot:?}, expected 0..3").into());
@@ -104,10 +120,19 @@ impl Config {
         Ok(())
     }
 
-    pub fn commands(&self) -> [String; 6] {
-        [format!("out {}", self.output), format!("spatial {}", self.spatial),
-         format!("loudness ref {}", self.loudness.ref_spl), format!("loudness {}", self.loudness.mode),
-         format!("atmos layout {}", self.atmos.layout.to_string().replace('.', "")), format!("atmos {}", self.atmos.mode)]
+    pub fn commands(&self, usb: UsbMode) -> Vec<String> {
+        let mut out = vec![
+            format!("out {}", self.output),
+            format!("loudness ref {}", self.loudness.ref_spl),
+            format!("loudness {}", self.loudness.mode),
+        ];
+        if usb == UsbMode::Stereo {
+            out.push(format!("spatial {}", self.spatial));
+            out.push(format!("atmos layout {}", self.atmos.layout.to_string().replace('.', "")));
+        }
+        out.push(format!("atmos target {}", self.atmos.target));
+        out.push(format!("atmos {}", self.atmos.mode));
+        out
     }
 }
 
@@ -143,14 +168,14 @@ fn setup(lua: &Lua) -> mlua::Result<Table> {
     sp1.set("compose", lua.create_function(|lua, (base, extra): (Value, Value)| {
         let bands: Vec<Band> = lua.from_value(extra)?;
         for &band in &bands { check_band(band).map_err(mlua::Error::runtime)?; }
-        let p = profile(lua,base)?.compose(bands).map_err(mlua::Error::runtime)?;
+        let p = profile(lua, base)?.compose(bands).map_err(mlua::Error::runtime)?;
         check_profile(&p).map_err(mlua::Error::runtime)?;
         lua.to_value(&p)
     })?)?;
     sp1.set("headroom", lua.create_function(|lua, base: Value| Ok(profile(lua, base)?.peak()))?)?;
     sp1.set("auto-preamp", lua.create_function(|lua, (base, ceiling): (Value, f64)| {
         if !ceiling.is_finite() { return Err(mlua::Error::runtime("non-finite ceiling")); }
-        let mut p = profile(lua,base)?;
+        let mut p = profile(lua, base)?;
         p.preamp_db = peq::auto_preamp(&p, ceiling);
         lua.to_value(&p)
     })?)?;
@@ -158,16 +183,16 @@ fn setup(lua: &Lua) -> mlua::Result<Table> {
     Ok(fennel)
 }
 
-fn decode(lua: &Lua, value: Value) -> crate::Result<Config> {
-    let config: Config = lua.from_value(value)?;
+fn evaluate(method: &str, source: &str) -> crate::Result<Config> {
+    let lua = Lua::new();
+    let run: Function = setup(&lua)?.get(method)?;
+    let config: Config = lua.from_value(run.call(source)?)?;
     config.validate()?;
     Ok(config)
 }
 
 pub fn load(path: &Path) -> crate::Result<Config> {
-    let lua = Lua::new();
-    let dofile: Function = setup(&lua)?.get("dofile")?;
-    decode(&lua, dofile.call(path.to_str().ok_or("invalid utf-8 config path")?)?)
+    evaluate("dofile", path.to_str().ok_or("invalid utf-8 config path")?)
 }
 
 pub fn to_fennel(profile: &Profile) -> String {
@@ -184,11 +209,7 @@ pub fn to_fennel(profile: &Profile) -> String {
 mod tests {
     use super::*;
 
-    fn eval(src: &str) -> crate::Result<Config> {
-        let lua = Lua::new();
-        let eval: Function = setup(&lua)?.get("eval")?;
-        decode(&lua, eval.call(src)?)
-    }
+    fn eval(src: &str) -> crate::Result<Config> { evaluate("eval", src) }
 
     #[test]
     fn example() {
@@ -196,9 +217,24 @@ mod tests {
         assert_eq!(config.slots.len(), 4);
         let warm = &config.slots["0"];
         assert_eq!(warm.bands.len(), 10);
-        assert!((warm.bands[0].gain_db - 7.60547).abs() < 1e-6);
+        assert_eq!(warm.bands[9], Band::new(Kind::Lsq, 105, 1.5, 0.71));
         assert!(warm.peak() + warm.preamp_db as f64 <= -0.5);
-        assert_eq!(config.commands()[4], "atmos layout 512");
+        assert_eq!(config.commands(UsbMode::Stereo)[4], "atmos layout 512");
+    }
+
+    #[test]
+    fn usb_modes() {
+        let config = load(Path::new("../sp.fnl")).unwrap();
+        for (reply, mode, count) in [("USB MODE 2.0\r\n", UsbMode::Stereo, 7), ("USB MODE 5.1", UsbMode::Five, 5),
+            ("USB MODE 5.1.2", UsbMode::Height, 5), ("USB MODE 7.1", UsbMode::Seven, 5)] {
+            assert_eq!(reply.parse(), Ok(mode));
+            let sent = config.commands(mode);
+            assert_eq!(sent.len(), count);
+            assert_eq!(sent.iter().any(|c| c.starts_with("spatial ") || c.starts_with("atmos layout ")), mode == UsbMode::Stereo);
+        }
+        for bad in ["", "2.0", "USB MODE", "USB MODE ", "USB MODE 9.1", "USB MODE 5.1.2.0", "USB MODE 2.0 x", "ERR"] {
+            assert!(bad.parse::<UsbMode>().is_err(), "accepted {bad:?}");
+        }
     }
 
     #[test]

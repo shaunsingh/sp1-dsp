@@ -6,12 +6,15 @@ against independent float64 SciPy reference math (p_true).
 """
 from __future__ import annotations
 
+import tempfile
 import argparse
 import ctypes
 import json
 import math
 import subprocess
+import re
 import sys
+import os
 from pathlib import Path
 from typing import Dict, Any
 
@@ -22,8 +25,6 @@ ROOT = Path(__file__).resolve().parent.parent
 FS = 48000.0
 BLOCK = 64
 MAX_BANDS = 10
-EMMC_BYTES = 8192
-EMMC_FRAMES = 340
 
 # Filter type enum matching include/sp1_dsp_contract.h
 SP1_PEQ_BYPASS = 0
@@ -82,14 +83,14 @@ class Tas2505BqQ23(ctypes.Structure):
 
 
 def build_and_load_lib() -> tuple[ctypes.CDLL, int]:
-    build_dir = ROOT / "build"
+    build_dir = Path(tempfile.gettempdir())
     build_dir.mkdir(exist_ok=True)
     so_path = build_dir / "libsp1_dsp.so"
     cmd = [
-        "gcc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wpedantic", "-Wconversion",
+        os.environ.get("CC", "clang"), "-std=c11", "-ffp-contract=off", "-Wall", "-Wextra", "-Werror", "-Wpedantic", "-Wconversion",
         "-O2", "-shared", "-fPIC",
         "-Idsp",
-        "dsp/peq.c", "dsp/codec.c", "dsp/asrc.c", "dsp/emmc.c",
+        "dsp/peq.c", "dsp/loudness.c", "dsp/codec.c", "dsp/asrc.c",
         "-lm", "-o", str(so_path),
     ]
     subprocess.run(cmd, cwd=ROOT, check=True)
@@ -98,7 +99,7 @@ def build_and_load_lib() -> tuple[ctypes.CDLL, int]:
     size_bin = build_dir / "sizeof_pipe"
     subprocess.run(
         [
-            "gcc", "-std=c11", "-O2", "-Idsp",
+            os.environ.get("CC", "clang"), "-std=c11", "-O2", "-ffp-contract=off", "-Idsp",
             "-x", "c", "-", "-o", str(size_bin),
         ],
         cwd=ROOT,
@@ -149,29 +150,15 @@ def build_and_load_lib() -> tuple[ctypes.CDLL, int]:
     lib.sp1_asrc_set_ratio.argtypes = [ctypes.c_void_p, ctypes.c_double]
     lib.sp1_asrc_set_ratio.restype = None
 
-    lib.sp1_asrc_process_stereo.argtypes = [
+    lib.sp1_asrc_process_q31.argtypes = [
         ctypes.c_void_p,
-        ctypes.POINTER(ctypes.c_float),
+        ctypes.POINTER(ctypes.c_int32),
         ctypes.c_size_t,
         ctypes.POINTER(ctypes.c_float),
         ctypes.c_size_t,
         ctypes.POINTER(ctypes.c_size_t),
     ]
-    lib.sp1_asrc_process_stereo.restype = ctypes.c_size_t
-
-    lib.sp1_emmc_decode_sector.argtypes = [
-        ctypes.c_uint8 * EMMC_BYTES,
-        ctypes.c_int32 * (EMMC_FRAMES * 8),
-        (ctypes.c_uint8 * 8) * 4,
-    ]
-    lib.sp1_emmc_decode_sector.restype = ctypes.c_bool
-
-    lib.sp1_emmc_encode_sector.argtypes = [
-        ctypes.c_int32 * (EMMC_FRAMES * 8),
-        (ctypes.c_uint8 * 8) * 4,
-        ctypes.c_uint8 * EMMC_BYTES,
-    ]
-    lib.sp1_emmc_encode_sector.restype = ctypes.c_bool
+    lib.sp1_asrc_process_q31.restype = ctypes.c_size_t
 
     return lib, pipe_size
 
@@ -406,7 +393,7 @@ def verify_tas2505_q23(lib: ctypes.CDLL) -> Dict[str, Any]:
             decoded.append(u)
         assert decoded == [q23.n0, q23.n1, q23.n2, q23.d1, q23.d2]
 
-        # Transfer function from SLAU472D Eq. 2
+        # prb_p3 eq transfer function
         scale = 8388608.0
         b_q = np.array([q23.n0 / scale, 2.0 * q23.n1 / scale, q23.n2 / scale])
         a_q = np.array([1.0, -2.0 * q23.d1 / scale, -q23.d2 / scale])
@@ -497,9 +484,10 @@ def run_asrc(lib: ctypes.CDLL, pipe_size: int, in_lr: np.ndarray, ratio: float, 
     out_lr = np.zeros(max_out * 2, dtype=np.float32)
     consumed = ctypes.c_size_t(0)
     in_frames = len(in_lr) // 2
-    produced = lib.sp1_asrc_process_stereo(
+    history = np.pad(np.rint(in_lr.astype(float) * 2**31).clip(-2**31, 2**31-1).astype(np.int32), (56, 0))
+    produced = lib.sp1_asrc_process_q31(
         pipe,
-        in_lr.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+        history.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
         in_frames,
         out_lr.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
         max_out,
@@ -542,19 +530,14 @@ def verify_asrc(lib: ctypes.CDLL, pipe_size: int) -> Dict[str, Any]:
         worst_thdn_db = max(worst_thdn_db, mthdn)
 
     # Passband ripple check (20 Hz .. 20 kHz) and alias rejection (28 kHz .. 47 kHz) from actual header table
-    coeff_lines = []
-    for line in (ROOT / "dsp" / "../data/asrc.h").read_text().splitlines():
-        if "sp1_asrc_deltas" in line:
-            break
-        if line.startswith("    {"):
-            coeff_lines.append(line.strip().strip("{},"))
-    coeffs = np.loadtxt(
-        coeff_lines,
-        delimiter=",",
-        converters=lambda s: float(s.replace("f", "")),
-    )
+    rows = []
+    for line in (ROOT / "dsp/data/polyphase.h").read_text().splitlines():
+        if line.startswith("    {{"):
+            pairs = re.findall(r"\{(-?\d+),\s*-?\d+\}", line)
+            rows.append([int(h) / float(1 << 30) for h in pairs])
+    coeffs = np.array(rows, dtype=np.float64)
     # Reassemble prototype in exact chronological sample order (mu decreases as t increases)
-    h_inter = coeffs[:-1][::-1].T.ravel().astype(np.float64)
+    h_inter = coeffs[::-1].T.ravel().astype(np.float64)
     pb_freqs = np.array([20.0, 100.0, 1000.0, 10000.0, 18000.0, 20000.0])
     sb_freqs = np.array([28000.0, 32000.0, 38000.0, 44000.0, 47000.0])
     n_idx = np.arange(len(h_inter), dtype=np.float64)
@@ -588,30 +571,6 @@ def verify_asrc(lib: ctypes.CDLL, pipe_size: int) -> Dict[str, Any]:
     }
 
 
-def verify_emmc(lib: ctypes.CDLL) -> Dict[str, Any]:
-    rng = np.random.default_rng(4242)
-    pcm_arr_t = ctypes.c_int32 * (EMMC_FRAMES * 8)
-    trl_arr_t = (ctypes.c_uint8 * 8) * 4
-    sec_arr_t = ctypes.c_uint8 * EMMC_BYTES
-
-    for _ in range(50):
-        pcm_in = rng.integers(-8388608, 8388608, size=EMMC_FRAMES * 8, dtype=np.int32)
-        trl_in = rng.integers(0, 256, size=(4, 8), dtype=np.uint8)
-        c_pcm_in = pcm_arr_t(*pcm_in.tolist())
-        c_trl_in = trl_arr_t(*[(ctypes.c_uint8 * 8)(*row.tolist()) for row in trl_in])
-        c_sec = sec_arr_t()
-        assert lib.sp1_emmc_encode_sector(c_pcm_in, c_trl_in, c_sec)
-
-        c_pcm_out = pcm_arr_t()
-        c_trl_out = trl_arr_t()
-        assert lib.sp1_emmc_decode_sector(c_sec, c_pcm_out, c_trl_out)
-        assert np.array_equal(pcm_in, np.ctypeslib.as_array(c_pcm_out))
-        for sb in range(4):
-            assert np.array_equal(trl_in[sb], np.ctypeslib.as_array(c_trl_out[sb]))
-
-    return {"sectors_tested": 50, "bit_exact": True}
-
-
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--json-out", type=Path, default=None)
@@ -624,7 +583,6 @@ def main() -> None:
         "cs42l42_volume": verify_cs42l42_volume(lib),
         "tas2505_q23": verify_tas2505_q23(lib),
         "asrc": verify_asrc(lib, pipe_size),
-        "emmc_codec": verify_emmc(lib),
     }
 
     print(json.dumps(report, indent=2))

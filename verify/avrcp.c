@@ -1,7 +1,7 @@
 #include "avrcp.h"
-#include "dyson.h"
 
 #include <assert.h>
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -10,9 +10,9 @@ static void test_caps_gating(void)
     struct cybt_caps caps;
     uint8_t out[CYBT_MAX_FRAME_LEN];
 
-    /* Stock-like VERSION payload: 9 header bytes + groups [0x00 DEVICE, 0x05 AUDIO] */
-    const uint8_t stock_ver[] = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 0x00, 0x05 };
-    assert(cybt_caps_parse_version(&caps, stock_ver, sizeof(stock_ver)));
+    // stock firmware lists only the first two groups after the nine-byte header
+    const uint8_t version[] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 0x00, 0x05, 0x07, 0x11};
+    assert(cybt_caps_parse_version(&caps, version, 11));
     assert(cybt_caps_has_group(&caps, CYBT_GROUP_DEVICE));
     assert(cybt_caps_has_group(&caps, CYBT_GROUP_AUDIO));
     assert(!cybt_caps_has_group(&caps, CYBT_GROUP_LE));
@@ -25,13 +25,10 @@ static void test_caps_gating(void)
     assert(cybt_avrc_ct_set_volume_pct(&caps, 1, 50, out, sizeof(out))
            == CYBT_ERR_UNSUPPORTED);
 
-    /* Short VERSION payload rejected */
-    assert(!cybt_caps_parse_version(&caps, stock_ver, 8));
+    assert(!cybt_caps_parse_version(&caps, version, 8));
     assert(!caps.valid);
 
-    /* Extended payload advertising AVRCP CT (0x11) and TG (0x07) */
-    const uint8_t ext_ver[] = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 0x00, 0x05, 0x07, 0x11 };
-    assert(cybt_caps_parse_version(&caps, ext_ver, sizeof(ext_ver)));
+    assert(cybt_caps_parse_version(&caps, version, sizeof(version)));
     assert(cybt_caps_has_group(&caps, CYBT_GROUP_AVRC_CONTROLLER));
     assert(cybt_caps_has_group(&caps, CYBT_GROUP_AVRC_TARGET));
 }
@@ -39,33 +36,30 @@ static void test_caps_gating(void)
 static void test_avrc_encoders(void)
 {
     struct cybt_caps caps;
-    const uint8_t ext_ver[] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x05, 0x07, 0x11 };
+    const uint8_t ext_ver[] = {[9] = 0x05, 0x07, 0x11};
     assert(cybt_caps_parse_version(&caps, ext_ver, sizeof(ext_ver)));
 
     uint8_t buf[32];
     const uint8_t addr[6] = { 0x11, 0x22, 0x33, 0x44, 0x55, 0x66 };
-    int n = cybt_avrc_ct_connect(&caps, addr, buf, sizeof(buf));
-    assert(n == 11);
-    const uint8_t expect_conn[] = {
-        0x19, 0x01, 0x11, 0x06, 0x00,
-        0x66, 0x55, 0x44, 0x33, 0x22, 0x11
-    };
+    const uint8_t expect_conn[] = {0x19, 1, 0x11, 6, 0, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11};
+    assert(cybt_avrc_ct_connect(&caps, addr, buf, sizeof(buf)) == 11);
     assert(memcmp(buf, expect_conn, sizeof(expect_conn)) == 0);
 
-    n = cybt_avrc_ct_handle_cmd(&caps, CYBT_CMD_AVRC_CT_PAUSE, 0x0102u, buf, sizeof(buf));
-    assert(n == 7);
-    const uint8_t expect_pause[] = { 0x19, 0x05, 0x11, 0x02, 0x00, 0x02, 0x01 };
-    assert(memcmp(buf, expect_pause, sizeof(expect_pause)) == 0);
+    const uint16_t ops[] = {
+        CYBT_CMD_AVRC_CT_PAUSE, cybt_scrub_opcode(true, true), cybt_scrub_opcode(true, false),
+        cybt_scrub_opcode(false, true), cybt_scrub_opcode(false, false)
+    };
+    for (size_t i = 0; i < sizeof(ops) / sizeof(*ops); ++i) {
+        const uint8_t expected[] = {0x19, (uint8_t)(5 + i), 0x11, 2, 0, 2, 1};
+        assert(cybt_avrc_ct_handle_cmd(&caps, ops[i], 0x0102u, buf, sizeof(buf)) == 7);
+        assert(memcmp(buf, expected, sizeof(expected)) == 0);
+    }
 
-    /* Reject non-handle-only opcode */
     assert(cybt_avrc_ct_handle_cmd(&caps, CYBT_CMD_AVRC_CT_VOLUME_LEVEL, 1, buf, sizeof(buf))
            == CYBT_ERR_ARG);
-    /* Reject short buffer */
     assert(cybt_avrc_ct_handle_cmd(&caps, CYBT_CMD_AVRC_CT_PLAY, 1, buf, 6) == CYBT_ERR_BUF);
 
-    /* Absolute volume (0..100%) */
-    n = cybt_avrc_ct_set_volume_pct(&caps, 0x0007u, 75u, buf, sizeof(buf));
-    assert(n == 8);
+    assert(cybt_avrc_ct_set_volume_pct(&caps, 7, 75, buf, sizeof(buf)) == 8);
     const uint8_t expect_vol[] = { 0x19, 0x13, 0x11, 0x03, 0x00, 0x07, 0x00, 75 };
     assert(memcmp(buf, expect_vol, sizeof(expect_vol)) == 0);
     assert(cybt_avrc_ct_set_volume_pct(&caps, 0x0007u, 101u, buf, sizeof(buf)) == CYBT_ERR_RANGE);
@@ -91,47 +85,58 @@ static void test_avrc_decoder(void)
 
     assert(cybt_avrc_decode_event(CYBT_EVT_AVRC_TG_VOLUME_LEVEL, tg_vol, 2, &ev) == CYBT_ERR_MALFORMED);
     assert(cybt_avrc_decode_event(0x9999u, tg_vol, 3, &ev) == CYBT_ERR_UNSUPPORTED);
+
+    struct cybt_ct_session ct = {0};
+    uint8_t conn[] = {1, 2, 3, 4, 5, 6, 0, 0x34, 0x12};
+    assert(cybt_avrc_decode_event(0x1101, conn, 8, &ev) == CYBT_ERR_MALFORMED);
+    assert(cybt_avrc_decode_event(0x1101, conn, 9, &ev) == CYBT_OK);
+    assert(!cybt_ct_apply(&ct, tg_conn, &ev) && !ct.connected);
+    assert(cybt_ct_apply(&ct, conn, &ev) && ct.handle == 0x1234);
+    uint8_t play[] = {0x34, 0x12, 1};
+    assert(cybt_avrc_decode_event(0x1104, play, 3, &ev) == CYBT_OK);
+    assert(!cybt_ct_apply(&ct, conn, &ev) && ct.playing);
+    ct.seeking = true;
+    assert(cybt_avrc_decode_event(0x1102, tg_next, 2, &ev) == CYBT_OK);
+    assert(!cybt_ct_apply(&ct, conn, &ev) && ct.connected && ct.seeking);
+    assert(cybt_avrc_decode_event(0x1102, play, 2, &ev) == CYBT_OK);
+    assert(!cybt_ct_apply(&ct, conn, &ev) && !ct.connected && !ct.playing && !ct.seeking);
+    conn[6] = 1;
+    assert(cybt_avrc_decode_event(0x1101, conn, 9, &ev) == CYBT_OK);
+    assert(!cybt_ct_apply(&ct, conn, &ev) && !ct.connected);
+    memset(conn + 6, 0, 3);
+    assert(cybt_avrc_decode_event(0x1101, conn, 9, &ev) == CYBT_OK);
+    assert(cybt_ct_apply(&ct, conn, &ev) && ct.connected && ct.handle == 0);
 }
 
-static void test_dyson_zone_framing(void)
+static void check_volume(uint8_t pct)
 {
-    uint8_t frags[16][DYSON_FRAG_CAP];
-    uint8_t lens[16];
-    struct dyson_assembler asm_ctx;
-    struct dyson_msg msg;
-    dyson_assembler_reset(&asm_ctx);
+    int16_t q8 = (int16_t)llroundf((-62.0f + (float)pct * 0.62f) * 256.0f);
+    float db = (float)q8 / 256.0f;
+    assert(llroundf((db + 62.0f) * (100.0f / 62.0f)) == pct);
+}
 
-    /* Single-fragment SET ANC = transparency (0x02) on attr 0x400A */
-    uint8_t val = DYSON_ANC_TRANSPARENCY;
-    int nf = dyson_attr_set_frags(DYSON_ATTR_ANC_MODE, &val, 1u, frags, lens, 16u);
-    assert(nf == 1);
-    assert(lens[0] == 7);
-    const uint8_t expect_anc[] = { 0x80, 0x93, 0x0A, 0x40, 0x01, 0x00, 0x02 };
-    assert(memcmp(frags[0], expect_anc, sizeof(expect_anc)) == 0);
-    assert(dyson_assembler_push(&asm_ctx, frags[0], lens[0], &msg) == 1);
-    assert(msg.type == DYSON_MSG_ATTR_SET && msg.len == 5);
-
-    /* Multi-fragment round-trip (45 bytes) with stray leading fragment */
-    uint8_t big[45];
-    for (size_t i = 0; i < sizeof(big); i++) {
-        big[i] = (uint8_t)(i * 3u + 1u);
+static void test_vol_roundtrip_and_status(void)
+{
+    struct cybt_avrc_evt ev;
+    const uint8_t status[] = {CYBT_STATUS_SUCCESS, CYBT_STATUS_IN_PROGRESS, CYBT_STATUS_WRONG_STATE};
+    for (size_t i = 0; i < sizeof(status); ++i) {
+        assert(cybt_avrc_decode_event(CYBT_EVT_AVRC_TG_COMMAND_STATUS, status + i, 1, &ev) == CYBT_OK);
+        assert(ev.kind == CYBT_AVRC_EVT_TG_STATUS && ev.status == status[i]);
+        assert(cybt_avrc_decode_event(CYBT_EVT_AVRC_CT_COMMAND_STATUS, status + i, 1, &ev) == CYBT_OK);
+        assert(ev.kind == CYBT_AVRC_EVT_CT_STATUS && ev.status == status[i]);
     }
-    nf = dyson_fragment(DYSON_MSG_REAUTH_A, big, sizeof(big), frags, lens, 16u);
-    assert(nf == 3);
-    uint8_t stray[] = { 0x01, 0xDE, 0xAD };
-    assert(dyson_assembler_push(&asm_ctx, stray, sizeof(stray), &msg) == 0);
-    for (int i = 0; i < nf - 1; i++) {
-        assert(dyson_assembler_push(&asm_ctx, frags[i], lens[i], &msg) == 0);
-    }
-    assert(dyson_assembler_push(&asm_ctx, frags[nf - 1], lens[nf - 1], &msg) == 1);
-    assert(msg.type == DYSON_MSG_REAUTH_A && msg.len == sizeof(big));
-    assert(memcmp(msg.payload, big, sizeof(big)) == 0);
 
-    /* Subscribe EQ mode 0x400B */
-    nf = dyson_attr_subscribe_frags(DYSON_ATTR_EQ_MODE, frags, lens, 16u);
-    assert(nf == 1 && lens[0] == 5);
-    const uint8_t expect_sub[] = { 0x80, 0x96, 0x0B, 0x40, 0x00 };
-    assert(memcmp(frags[0], expect_sub, sizeof(expect_sub)) == 0);
+    for (uint8_t pct = 0; pct <= 100; ++pct) check_volume(pct);
+
+    for (uint8_t vol = 0U; vol <= 127U; vol++) {
+        uint8_t payload[] = { 0x04, 0x00, vol };
+        assert(cybt_avrc_decode_event(CYBT_EVT_AVRC_TG_VOLUME_LEVEL, payload, 3, &ev) == CYBT_OK);
+        assert(ev.kind == CYBT_AVRC_EVT_TG_VOLUME_LEVEL && ev.volume == vol);
+        // 0x070c reports percentages directly
+        uint8_t pct = (ev.volume > 100U) ? 100U : ev.volume;
+        assert(pct == (vol > 100U ? 100U : vol));
+        check_volume(pct);
+    }
 }
 
 int main(void)
@@ -139,7 +144,7 @@ int main(void)
     test_caps_gating();
     test_avrc_encoders();
     test_avrc_decoder();
-    test_dyson_zone_framing();
-    printf("ALL TESTS PASSED\n");
+    test_vol_roundtrip_and_status();
+    puts("ALL TESTS PASSED");
     return 0;
 }

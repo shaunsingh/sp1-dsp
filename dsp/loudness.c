@@ -1,6 +1,102 @@
 #include "loudness.h"
-#include "inline/loudness.h"
-#include "../data/loudness.h"
+#include "biquad.h"
+#include "hot.h"
+#include <math.h>
+
+
+
+
+static inline float sp1_loud_clampf(float x, float lo, float hi)
+{
+    if (x < lo) return lo;
+    if (x > hi) return hi;
+    return x;
+}
+
+static inline float sp1_loud_absf(float x)
+{
+    return (x < 0.0f) ? -x : x;
+}
+
+static inline int sp1_loud_is_finitef(float x)
+{
+    union { float f; uint32_t u; } v = { .f = x };
+    return (v.u & 0x7F800000u) != 0x7F800000u;
+}
+
+static inline float sp1_loud_flush(float x)
+{
+#if !defined(__ARM_ARCH_7EM__)
+    union { float f; uint32_t u; } v = { .f = x };
+    if ((v.u & 0x7F800000u) < 0x21800000u) return 0.0f;
+#endif
+    return sp1_loud_is_finitef(x) ? x : 0.0f;
+}
+
+static inline float sp1_loud_lerpf(float a, float b, float t)
+{
+    return a + (b - a) * t;
+}
+
+// specialize the df2t loop at each call site so steady blocks need no ramp deltas
+static inline __attribute__((always_inline)) void sp1_loud_filter(
+    sp1_loudness_state_t *s, const float *in, float *out, size_t num_frames,
+    const sp1_loudness_biquad_t *ls_step, const sp1_loudness_biquad_t *hs_step)
+{
+    float lb0 = s->ls.b0, lb1 = s->ls.b1, lb2 = s->ls.b2, la1 = s->ls.a1, la2 = s->ls.a2;
+    float hb0 = s->hs.b0, hb1 = s->hs.b1, hb2 = s->hs.b2, ha1 = s->hs.a1, ha2 = s->hs.a2;
+    // exclude the feedthrough term from feedback rounding at low frequencies
+    if (!ls_step) {
+        lb1 = lb1 - lb0 * la1;
+        lb2 = lb2 - lb0 * la2;
+    }
+    float a1 = s->z1_ls[0], a2 = s->z2_ls[0];
+    float b1 = s->z1_ls[1], b2 = s->z2_ls[1];
+    float c1 = s->z1_hs[0], c2 = s->z2_hs[0];
+    float d1 = s->z1_hs[1], d2 = s->z2_hs[1];
+
+    for (size_t i = 0u; i < num_frames; ++i) {
+        if (ls_step != NULL) {
+            lb0 += ls_step->b0; lb1 += ls_step->b1; lb2 += ls_step->b2;
+            la1 += ls_step->a1; la2 += ls_step->a2;
+            hb0 += hs_step->b0; hb1 += hs_step->b1; hb2 += hs_step->b2;
+            ha1 += hs_step->a1; ha2 += hs_step->a2;
+        }
+        const float xl = in[i * 2u];
+        const float xr = in[i * 2u + 1u];
+
+        const float ml = lb0 * xl + a1;
+        float el = ls_step ? ml : a1;
+        a1 = lb1 * xl - la1 * el + a2;
+        a2 = lb2 * xl - la2 * el;
+
+        const float mr = lb0 * xr + b1;
+        float er = ls_step ? mr : b1;
+        b1 = lb1 * xr - la1 * er + b2;
+        b2 = lb2 * xr - la2 * er;
+
+        const float yl = hb0 * ml + c1;
+        c1 = hb1 * ml - ha1 * yl + c2;
+        c2 = hb2 * ml - ha2 * yl;
+
+        const float yr = hb0 * mr + d1;
+        d1 = hb1 * mr - ha1 * yr + d2;
+        d2 = hb2 * mr - ha2 * yr;
+
+        out[i * 2u] = yl;
+        out[i * 2u + 1u] = yr;
+    }
+
+    if (!sp1_loud_is_finitef(c1 + d1 + a1 + b1))
+        for (size_t i = 0; i < num_frames * 2; ++i)
+            if (!sp1_loud_is_finitef(out[i])) out[i] = 0;
+    s->z1_ls[0] = sp1_loud_flush(a1); s->z2_ls[0] = sp1_loud_flush(a2);
+    s->z1_ls[1] = sp1_loud_flush(b1); s->z2_ls[1] = sp1_loud_flush(b2);
+    s->z1_hs[0] = sp1_loud_flush(c1); s->z2_hs[0] = sp1_loud_flush(c2);
+    s->z1_hs[1] = sp1_loud_flush(d1); s->z2_hs[1] = sp1_loud_flush(d2);
+}
+
+#include "data/iso226.h"
 
 #define SP1_DEFAULT_BLOCK_ALPHA 0.12f // tau ~= 10.4ms @ 64-frame/48khz blocks
 #define SP1_RAMP_SETTLE_EPS     1e-4f
@@ -76,6 +172,11 @@ static void sp1_recompute_targets(sp1_loudness_state_t *s, int immediate)
     sp1_eval_lut(s->mode, eff_att_db, &s->ls_target, &s->hs_target, &s->peak_boost_db);
 
     // zero-clip invariant: volume_db + makeup_preamp_db + peak_boost_db <= 0
+    const sp1_loudness_biquad_t *l = &s->ls_target, *h = &s->hs_target;
+    float dc = (l->b0 + l->b1 + l->b2) / (1 + l->a1 + l->a2) *
+               (h->b0 + h->b1 + h->b2) / (1 + h->a1 + h->a2);
+    s->peak_boost_db = fmaxf(s->peak_boost_db, 20.0f * log10f(dc));
+
     float excess = s->volume_db + s->peak_boost_db;
     s->makeup_preamp_db = (s->volume_db <= 0.0f && excess > 0.0f) ? -excess : 0.0f;
 
@@ -104,7 +205,6 @@ void sp1_loudness_init(sp1_loudness_state_t *s, sp1_loudness_mode_t mode, float 
         : SP1_LOUDNESS_DEFAULT_REF_SPL_DB;
     s->volume_db = 0.0f;
     s->coeff_alpha = SP1_DEFAULT_BLOCK_ALPHA;
-    s->reserved = 0u;
     sp1_recompute_targets(s, 1);
 }
 
@@ -211,6 +311,37 @@ static __attribute__((noinline)) void sp1_loud_process_ramp(
     }
 }
 
+static __attribute__((noinline)) void sp1_loud_process_steady(
+    sp1_loudness_state_t *s, const float *in, float *out, size_t num_frames)
+{
+    sp1_loud_filter(s, in, out, num_frames, NULL, NULL);
+}
+
+void sp1_loudness_step_block(sp1_loudness_state_t *s)
+{
+    if (s == NULL || s->ramping == 0u) return;
+    const float alpha = s->coeff_alpha;
+    sp1_loudness_biquad_t ls_end, hs_end;
+    sp1_lerp_biquad(&s->ls, &s->ls_target, alpha, &ls_end);
+    sp1_lerp_biquad(&s->hs, &s->hs_target, alpha, &hs_end);
+    s->ls = ls_end;
+    s->hs = hs_end;
+    s->current_att_db = sp1_loud_lerpf(s->current_att_db, s->target_att_db, alpha);
+    if (sp1_max_biquad_delta(&s->ls, &s->ls_target) <= SP1_RAMP_SETTLE_EPS &&
+        sp1_max_biquad_delta(&s->hs, &s->hs_target) <= SP1_RAMP_SETTLE_EPS &&
+        sp1_loud_absf(s->current_att_db - s->target_att_db) <= 0.01f) {
+        s->ls = s->ls_target;
+        s->hs = s->hs_target;
+        s->current_att_db = s->target_att_db;
+        s->ramping = 0u;
+        if (s->mode == (uint8_t)SP1_LOUDNESS_OFF || s->target_att_db <= 0.0f) {
+            s->bypass_active = 1u;
+            s->z1_ls[0] = s->z2_ls[0] = s->z1_ls[1] = s->z2_ls[1] = 0.0f;
+            s->z1_hs[0] = s->z2_hs[0] = s->z1_hs[1] = s->z2_hs[1] = 0.0f;
+        }
+    }
+}
+
 void sp1_loudness_process_f32(sp1_loudness_state_t *s,
                               const float *in, float *out, size_t num_frames)
 {
@@ -228,5 +359,5 @@ void sp1_loudness_process_f32(sp1_loudness_state_t *s,
         return;
     }
 
-    sp1_loud_filter(s, in, out, num_frames, NULL, NULL);
+    sp1_loud_process_steady(s, in, out, num_frames);
 }

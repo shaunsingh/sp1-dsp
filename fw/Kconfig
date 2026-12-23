@@ -4,8 +4,4 @@ config SP1_USB_IDENTITY_PROTOCOL_MAX
 	bool "advertise protocol max usb identity (0x3302:0x43cc)"
 	default y
 
-config SP1_UAC2_ATMOS_8CH
-	bool "enable 8ch 16-bit uac2 atmos binaural input"
-	default n
-
 source "Kconfig.zephyr"

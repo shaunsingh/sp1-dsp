@@ -1,81 +1,285 @@
 #include "atmos.h"
-#include "inline/atmos.h"
-#include "inline/fdn.h"
-#include "../data/apple.h"
-
+#include "hot.h"
+#include "unpack.h"
+#include "data/hrtflut.h"
 #include <math.h>
 #include <string.h>
 
-#define SP1_NOINLINE      __attribute__((noinline))
-#define SP1_SQRT_HALF     0.70710678118f
+#define SP1_NOINLINE  __attribute__((noinline))
+#if defined(__GNUC__) && !defined(__clang__)
+#define SP1_NOCLONE   __attribute__((noinline, noclone))
+#else
+#define SP1_NOCLONE   __attribute__((noinline))
+#endif
+#define SP1_SQRT_HALF 0.70710678118f
 
-#define SP1_PAIR(ipsi, c, gain, delay) \
-    { &(ipsi), gain, (c).b, (c).hf * (c).g, (1.0f - (c).hf) * (c).g, delay }
 
-static const sp1_hrtf_cfg_t front = SP1_PAIR(K_FL_IPSI_1BQ, K_FL_CNT_1P, 0.80f, 11U);
-static const sp1_hrtf_cfg_t side = SP1_PAIR(K_SL_IPSI_1BQ, K_SL_CNT_1P, 0.60f, 34U);
-static const sp1_hrtf_cfg_t rear = SP1_PAIR(K_BL_IPSI_1BQ, K_BL_CNT_1P, 0.62f, 17U);
-static const sp1_hrtf_cfg_t height = SP1_PAIR(K_TFL_IPSI_1BQ, K_TFL_CNT_1P, 0.66f, 9U);
 
-SP1_NOINLINE static void sp1_hrtf_pair_fast(sp1_atmos_pair_t *p, const sp1_hrtf_cfg_t *cfg,
-                                           const int16_t *in, const sp1_at_bin_t *bin)
+#define SP1_ATMOS_DENORM 1.0e-20f
+
+static inline float sp1_at_sanitize(float x)
 {
-    sp1_hrtf_pair(p, cfg, in, bin, true);
+    uint32_t u;
+    memcpy(&u, &x, sizeof(u));
+    const uint32_t exp = u & 0x7F800000U;
+    if (exp == 0x7F800000U) return 0.0f;
+#if !defined(__ARM_ARCH_7EM__)
+    if (exp == 0U) return 0.0f;
+#endif
+    return x;
 }
 
-SP1_NOINLINE static void sp1_hrtf_pair_f32(sp1_atmos_pair_t *p, const sp1_hrtf_cfg_t *cfg,
-                                          const float *in, const sp1_at_bin_t *bin)
+static inline float sp1_at_flush(float x)
 {
-    sp1_hrtf_pair(p, cfg, in, bin, false);
+#if !defined(__ARM_ARCH_7EM__)
+    if (fabsf(x) < SP1_ATMOS_DENORM) return 0.0f;
+#endif
+    return x;
 }
 
-static void sp1_flush_bq1(sp1_atmos_bq_state_t *st)
+// fmt: 0=f32, 1=i16, 2=i24 (frame_off = byte offset of frame, ch_off = channel index)
+static inline float sp1_at_sample(const void *in, size_t frame, unsigned ch,
+                                  unsigned stride_ch, unsigned fmt)
+{
+    if (fmt == 0U) return sp1_at_sanitize(((const float *)in)[frame * stride_ch + ch]);
+    if (fmt == 1U) {
+        const int16_t v = ((const int16_t *)in)[frame * stride_ch + ch];
+        return (float)v * (1.0f / 32768.0f);
+    }
+    const uint8_t *p = (const uint8_t *)in + (frame * stride_ch + ch) * 3U;
+    return (float)sp1_unpack1(p) * 0x1p-31f;
+}
+
+typedef struct {
+    float *lr;
+    float *send;
+    uint32_t wr, n;
+    uint32_t stride;
+} sp1_at_bin_t;
+
+#if defined(__ARM_ARCH_7EM__) && defined(__ARM_FP)
+extern void sp1_hrtf_pair_f32_asm(sp1_atmos_pair_t *p, const sp1_hrtf_cfg_t *cfg,
+                                  const float *in, const sp1_at_bin_t *bin);
+extern void sp1_hrtf_pair_i16_asm(sp1_atmos_pair_t *p, const sp1_hrtf_cfg_t *cfg,
+                                  const int16_t *in, const sp1_at_bin_t *bin);
+extern void sp1_hrtf_pair_i24_asm(sp1_atmos_pair_t *p, const sp1_hrtf_cfg_t *cfg,
+                                  const uint8_t *in, const sp1_at_bin_t *bin);
+extern void sp1_atmos_clfe_f32_asm(sp1_atmos_bq_state_t *bq_lfe, const sp1_at_pair_c_t *fc_k,
+                                   const sp1_biquad_f32_t *lfe_k, const float *in,
+                                   float *lr, float *send24, float *lf_buf,
+                                   float send_fc, float lfe_cur, uint32_t pairs, uint32_t stride);
+extern void sp1_atmos_clfe_i16_asm(sp1_atmos_bq_state_t *bq_lfe, const sp1_at_pair_c_t *fc_k,
+                                   const sp1_biquad_f32_t *lfe_k, const int16_t *in,
+                                   float *lr, float *send24, float *lf_buf,
+                                   float send_fc, float lfe_cur, uint32_t pairs, uint32_t stride);
+extern void sp1_atmos_clfe_i24_asm(sp1_atmos_bq_state_t *bq_lfe, const sp1_at_pair_c_t *fc_k,
+                                   const sp1_biquad_f32_t *lfe_k, const uint8_t *in,
+                                   float *lr, float *send24, float *lf_buf,
+                                   float send_fc, float lfe_cur, uint32_t pairs, uint32_t stride);
+extern void sp1_atmos_post_asm(sp1_atmos_bq_state_t *pres_st, const sp1_at_pair_c_t *pres_k,
+                               float *lr, const float *lf_buf, uint32_t n);
+#endif
+
+static inline float sp1_at_bq(sp1_atmos_bq_state_t *st, const sp1_biquad_f32_t *c, float x)
+{
+    const float y = c->b0 * x + st->s1;
+    st->s1 = c->b1 * x + c->a1_neg * y + st->s2;
+    st->s2 = c->b2 * x + c->a2_neg * y;
+    return y;
+}
+
+static inline sp1_at_pair_c_t sp1_at_prep_pair(const sp1_biquad_f32_t *c, float gain0)
+{
+    return (sp1_at_pair_c_t){
+        c[0].b0 * gain0,
+        (c[0].b1 + c[0].b0 * c[0].a1_neg) * gain0,
+        (c[0].b2 + c[0].b0 * c[0].a2_neg) * gain0,
+        c[0].a1_neg, c[0].a2_neg,
+        c[1].b0,
+        c[1].b1 + c[1].b0 * c[1].a1_neg,
+        c[1].b2 + c[1].b0 * c[1].a2_neg,
+        c[1].a1_neg, c[1].a2_neg,
+    };
+}
+
+static inline sp1_hrtf_cfg_t sp1_at_prep_hrtf(const sp1_biquad_f32_t *c, sp1_1pole_hs_t hs,
+                                              float gain, uint32_t delay, float send_w)
+{
+    return (sp1_hrtf_cfg_t){
+        c[0].b0 * gain,
+        (c[0].b1 + c[0].b0 * c[0].a1_neg) * gain,
+        (c[0].b2 + c[0].b0 * c[0].a2_neg) * gain,
+        c[0].a1_neg, c[0].a2_neg,
+        c[1].b0,
+        c[1].b1 + c[1].b0 * c[1].a1_neg,
+        c[1].b2 + c[1].b0 * c[1].a2_neg,
+        c[1].a1_neg, c[1].a2_neg,
+        1.0f - hs.b,
+        hs.b * (1.0f - hs.hf) * hs.g * gain,
+        hs.hf * hs.g * gain,
+        send_w,
+        delay,
+    };
+}
+
+static inline void sp1_at_bq_pair_2x(const sp1_at_pair_c_t *k,
+                                     sp1_atmos_bq_state_t *l0, sp1_atmos_bq_state_t *l1,
+                                     sp1_atmos_bq_state_t *r0, sp1_atmos_bq_state_t *r1,
+                                     float xl, float xr, float *out_l, float *out_r)
+{
+    const float ml = k->ab0 * xl + l0->s1;
+    const float mr = k->ab0 * xr + r0->s1;
+    const float t1al = k->ab1 * xl + l0->s2;
+    const float t1ar = k->ab1 * xr + r0->s2;
+    const float eal = l0->s1, ear = r0->s1;
+    l0->s1 = k->aa1 * eal + t1al;
+    r0->s1 = k->aa1 * ear + t1ar;
+    const float yl = k->bb0 * ml + l1->s1;
+    const float yr = k->bb0 * mr + r1->s1;
+    l0->s2 = k->aa2 * eal + k->ab2 * xl;
+    r0->s2 = k->aa2 * ear + k->ab2 * xr;
+
+    const float t1bl = k->bb1 * ml + l1->s2;
+    const float t1br = k->bb1 * mr + r1->s2;
+    const float ebl = l1->s1, ebr = r1->s1;
+    l1->s1 = k->ba1 * ebl + t1bl;
+    r1->s1 = k->ba1 * ebr + t1br;
+    l1->s2 = k->ba2 * ebl + k->bb2 * ml;
+    r1->s2 = k->ba2 * ebr + k->bb2 * mr;
+    *out_l = yl;
+    *out_r = yr;
+}
+
+static inline void sp1_hrtf_pair_c(sp1_atmos_pair_t *p, const sp1_hrtf_cfg_t *cfg,
+                                   const void *in, unsigned ch_off, unsigned stride_ch,
+                                   const sp1_at_bin_t *bin, unsigned fmt)
+{
+    sp1_atmos_bq_state_t l0 = p->left[0], l1 = p->left[1];
+    sp1_atmos_bq_state_t r0 = p->right[0], r1 = p->right[1];
+    const sp1_at_pair_c_t k = {
+        cfg->ab0, cfg->ab1, cfg->ab2, cfg->aa1, cfg->aa2,
+        cfg->bb0, cfg->bb1, cfg->bb2, cfg->ba1, cfg->ba2,
+    };
+    const float lp_a = cfg->lp_a, lp_b = cfg->lp_b, gh = cfg->gh, send_w = cfg->send_w;
+    const uint32_t wr0 = bin->wr, n = bin->n, delay = cfg->delay;
+    float ml = p->lp_l, mr = p->lp_r;
+    float *lr = bin->lr;
+    float *send_lr = bin->send;
+    const bool has_hf = (gh != 0.0f);
+    for (uint32_t i = 0; i < n; i++) {
+        const float xl = sp1_at_sample(in, i, ch_off, stride_ch, fmt);
+        const float xr = sp1_at_sample(in, i, ch_off + 1U, stride_ch, fmt);
+        float yl, yr;
+        sp1_at_bq_pair_2x(&k, &l0, &l1, &r0, &r1, xl, xr, &yl, &yr);
+        ml = lp_a * ml + lp_b * xl;
+        mr = lp_a * mr + lp_b * xr;
+        const float cl = has_hf ? (ml + xl * gh) : ml;
+        const float cr = has_hf ? (mr + xr * gh) : mr;
+        const uint32_t wi = (wr0 + i) & (SP1_ATMOS_ITD_LEN - 1U);
+        const uint32_t ri = (wi - delay) & (SP1_ATMOS_ITD_LEN - 1U);
+        p->itd[wi][0] = cl;
+        p->itd[wi][1] = cr;
+        const float ol = yl + p->itd[ri][1];
+        const float or_ = yr + p->itd[ri][0];
+        if (has_hf) {
+            lr[2U * i] = ol;
+            lr[2U * i + 1U] = or_;
+            send_lr[2U * i] = send_w * ol;
+            send_lr[2U * i + 1U] = send_w * or_;
+        } else {
+            lr[2U * i] += ol;
+            lr[2U * i + 1U] += or_;
+            send_lr[2U * i] += send_w * ol;
+            send_lr[2U * i + 1U] += send_w * or_;
+        }
+    }
+    p->left[0] = l0; p->left[1] = l1;
+    p->right[0] = r0; p->right[1] = r1;
+    p->lp_l = ml; p->lp_r = mr;
+}
+
+static inline void sp1_at_apply_xfade(sp1_atmos_state_t *s, float *lr, size_t n)
+{
+    if (s->xfade_arm) {
+        s->xfade_off_l = s->last_l - lr[0];
+        s->xfade_off_r = s->last_r - lr[1];
+        s->xfade_arm = false;
+        s->xfade_pos = SP1_ATMOS_XFADE_FRAMES;
+    }
+    const size_t fade = s->xfade_pos < n ? s->xfade_pos : n;
+    for (size_t i = 0; i < fade; i++) {
+        const float w = (float)s->xfade_pos * (1.0f / (float)SP1_ATMOS_XFADE_FRAMES);
+        lr[2U * i] += s->xfade_off_l * w;
+        lr[2U * i + 1U] += s->xfade_off_r * w;
+        s->xfade_pos--;
+    }
+    s->last_l = lr[2U * n - 2U];
+    s->last_r = lr[2U * n - 1U];
+}
+
+#if defined(__ARM_ARCH_7EM__) && defined(__ARM_FP)
+_Static_assert(offsetof(sp1_fdn_t, m0) == 16U, "fdn m0 offset");
+_Static_assert(offsetof(sp1_fdn_t, d0) == 32U, "fdn d0 offset");
+_Static_assert(offsetof(sp1_atmos_pair_t, itd) == 40U, "pair itd offset");
+_Static_assert(offsetof(sp1_atmos_state_t, bq_fc) == offsetof(sp1_atmos_state_t, bq_lfe) + 8U, "fc contiguous");
+_Static_assert(offsetof(sp1_atmos_state_t, pres_r) == offsetof(sp1_atmos_state_t, pres_l) + 16U, "pres contiguous");
+#endif
+
+static inline const sp1_atmos_prof_cfg_t *active_cfg(const sp1_atmos_state_t *s)
+{
+    return (s->target == SP1_ATMOS_TARGET_APPLE) ? &K_ATMOS_PROF_APPLE : &K_ATMOS_PROF_DOLBY;
+}
+
+static void flush_bq(sp1_atmos_bq_state_t *st)
 {
     st->s1 = sp1_at_flush(sp1_at_sanitize(st->s1));
     st->s2 = sp1_at_flush(sp1_at_sanitize(st->s2));
 }
 
-static void sp1_flush_pair(sp1_atmos_pair_t *p)
+SP1_RAMFUNC SP1_NOINLINE static void flush_pair(sp1_atmos_pair_t *p)
 {
-    sp1_flush_bq1(&p->left);
-    sp1_flush_bq1(&p->right);
+    flush_bq(&p->left[0]);
+    flush_bq(&p->left[1]);
+    flush_bq(&p->right[0]);
+    flush_bq(&p->right[1]);
     p->lp_l = sp1_at_flush(sp1_at_sanitize(p->lp_l));
     p->lp_r = sp1_at_flush(sp1_at_sanitize(p->lp_r));
 }
 
-static void sp1_flush_all_states(sp1_atmos_state_t *s)
+SP1_RAMFUNC static void flush_all_states(sp1_atmos_state_t *s)
 {
-    sp1_flush_bq1(&s->bq_lfe);
-    sp1_flush_bq1(&s->bq_fc);
-    sp1_flush_pair(&s->front);
-    sp1_flush_pair(&s->side);
-    if (s->layout != SP1_LAYOUT_5_1) sp1_flush_pair(&s->aux);
-    s->fdn_damp0 = sp1_at_flush(sp1_at_sanitize(s->fdn_damp0));
-    s->fdn_damp1 = sp1_at_flush(sp1_at_sanitize(s->fdn_damp1));
-    s->fdn_damp2 = sp1_at_flush(sp1_at_sanitize(s->fdn_damp2));
-    s->fdn_damp3 = sp1_at_flush(sp1_at_sanitize(s->fdn_damp3));
+    flush_bq(&s->bq_fc[0]);
+    flush_bq(&s->bq_fc[1]);
+    flush_bq(&s->pres_l[0]);
+    flush_bq(&s->pres_l[1]);
+    flush_bq(&s->pres_r[0]);
+    flush_bq(&s->pres_r[1]);
+    flush_pair(&s->front);
+    flush_pair(&s->side);
+    if (s->layout != SP1_LAYOUT_5_1) flush_pair(&s->aux);
+    s->fdn.m0 = sp1_at_flush(sp1_at_sanitize(s->fdn.m0));
+    s->fdn.m1 = sp1_at_flush(sp1_at_sanitize(s->fdn.m1));
+    s->fdn.m2 = sp1_at_flush(sp1_at_sanitize(s->fdn.m2));
+    s->fdn.m3 = sp1_at_flush(sp1_at_sanitize(s->fdn.m3));
 }
 
-static void sp1_apply_mode_params(sp1_atmos_state_t *s)
+// native 48 khz true 4x4 orthogonal h4 fdn params (zero aliasing)
+static void apply_mode_params(sp1_atmos_state_t *s)
 {
-    float rt60_s = 0.30f, damp_c = 0.76f, wet = 0.25f, dry = 0.955f;
+    float rt60_s = 0.24f, damp_b = 0.72f, wet = 0.14f, dry = 0.98f;
     switch (s->mode) {
-    case SP1_ATMOS_OFF:  rt60_s = 0.0f;  wet = 0.0f;  dry = 1.0f;   break;
-    case SP1_ATMOS_NEAR: rt60_s = 0.16f; damp_c = 0.85f; wet = 0.16f; dry = 0.985f; break;
-    case SP1_ATMOS_FAR:  rt60_s = 0.48f; damp_c = 0.68f; wet = 0.35f; dry = 0.915f; break;
+    case SP1_ATMOS_OFF:  rt60_s = 0.12f; damp_b = 0.85f; wet = 0.00f; dry = 1.00f; break;
+    case SP1_ATMOS_NEAR: rt60_s = 0.16f; damp_b = 0.82f; wet = 0.08f; dry = 0.99f; break;
+    case SP1_ATMOS_FAR:  rt60_s = 0.36f; damp_b = 0.64f; wet = 0.24f; dry = 0.94f; break;
     default: break;
     }
 
-    if (rt60_s > 0.01f) {
-        const float k = -3.0f / (48000.0f * rt60_s);
-        s->fdn_g0 = 0.5f * powf(10.0f, k * (float)SP1_ATMOS_FDN_D0);
-        s->fdn_g1 = 0.5f * powf(10.0f, k * (float)SP1_ATMOS_FDN_D1);
-        s->fdn_g2 = 0.5f * powf(10.0f, k * (float)SP1_ATMOS_FDN_D2);
-        s->fdn_g3 = 0.5f * powf(10.0f, k * (float)SP1_ATMOS_FDN_D3);
-    } else {
-        s->fdn_g0 = s->fdn_g1 = s->fdn_g2 = s->fdn_g3 = 0.0f;
-    }
-    s->fdn_damp_c = damp_c;
+    const float k = -3.0f / (48000.0f * rt60_s);
+    s->fdn_g0 = 0.5f * powf(10.0f, k * (float)SP1_FDN_D0);
+    s->fdn_g1 = 0.5f * powf(10.0f, k * (float)SP1_FDN_D1);
+    s->fdn_g2 = 0.5f * powf(10.0f, k * (float)SP1_FDN_D2);
+    s->fdn_g3 = 0.5f * powf(10.0f, k * (float)SP1_FDN_D3);
+    s->fdn_damp_c = damp_b;
     s->room_wet = wet;
     s->dry_trim = dry;
 }
@@ -86,27 +290,62 @@ void sp1_atmos_init(sp1_atmos_state_t *s)
     memset(s, 0, sizeof(*s));
     s->layout = SP1_LAYOUT_7_1;
     s->mode = SP1_ATMOS_MID;
-    s->lfe_gain_db = 0.0f;
-    s->lfe_gain_lin = 1.0f;
-    sp1_apply_mode_params(s);
+    s->target = SP1_ATMOS_TARGET_DOLBY;
+    for (uint32_t i = 0U; i < SP1_ATMOS_PAIR_COUNT; i++) {
+        s->pair_dist[i] = SP1_ATMOS_MID;
+    }
+    s->lfe_gain_db = K_ATMOS_PROF_DOLBY.lfe_default_db;
+    s->lfe_current = s->lfe_gain_lin = powf(10.0f, s->lfe_gain_db * 0.05f);
+    s->room_scale = 1.0f;
+    apply_mode_params(s);
+}
+
+void sp1_atmos_set_room_scale(sp1_atmos_state_t *s, float scale)
+{
+    if (!s) return;
+    float v = sp1_at_sanitize(scale);
+    if (v < 0.16667f) v = 0.16667f;
+    else if (v > 2.40f) v = 2.40f;
+    s->room_scale = v;
 }
 
 void sp1_atmos_set_layout(sp1_atmos_state_t *s, sp1_atmos_layout_t layout)
 {
-    if (!s || layout >= SP1_LAYOUT_COUNT || s->layout == layout) return;
+    if (!s || (unsigned)layout >= SP1_LAYOUT_COUNT || s->layout == layout) return;
     s->layout = layout;
-    memset(&s->aux, 0, sizeof(s->aux));
+    memset((unsigned char *)s + offsetof(sp1_atmos_state_t, bq_lfe), 0,
+           sizeof(*s) - offsetof(sp1_atmos_state_t, bq_lfe));
     s->xfade_arm = true;
     s->xfade_pos = 0U;
 }
 
 void sp1_atmos_set_mode(sp1_atmos_state_t *s, sp1_atmos_binaural_mode_t mode)
 {
-    if (!s || mode >= SP1_ATMOS_MODE_COUNT || s->mode == mode) return;
+    if (!s || (unsigned)mode >= SP1_ATMOS_MODE_COUNT || s->mode == mode) return;
+    if (mode == SP1_ATMOS_OFF) {
+        memset((unsigned char *)s + offsetof(sp1_atmos_state_t, bq_lfe), 0,
+               sizeof(*s) - offsetof(sp1_atmos_state_t, bq_lfe));
+    }
     s->mode = mode;
-    sp1_apply_mode_params(s);
+    apply_mode_params(s);
     s->xfade_arm = true;
     s->xfade_pos = 0U;
+}
+
+void sp1_atmos_set_target(sp1_atmos_state_t *s, sp1_atmos_target_t target)
+{
+    if (!s || (unsigned)target >= SP1_ATMOS_TARGET_COUNT || s->target == target) return;
+    s->target = target;
+    sp1_atmos_set_lfe_gain_db(s, active_cfg(s)->lfe_default_db);
+    s->xfade_arm = true;
+    s->xfade_pos = 0U;
+}
+
+void sp1_atmos_set_pair_dist(sp1_atmos_state_t *s, sp1_atmos_pair_id_t pair,
+                             sp1_atmos_binaural_mode_t dist)
+{
+    if (!s || (unsigned)pair >= SP1_ATMOS_PAIR_COUNT || (unsigned)dist >= SP1_ATMOS_MODE_COUNT) return;
+    s->pair_dist[pair] = dist;
 }
 
 void sp1_atmos_set_lfe_gain_db(sp1_atmos_state_t *s, float lfe_gain_db)
@@ -115,142 +354,407 @@ void sp1_atmos_set_lfe_gain_db(sp1_atmos_state_t *s, float lfe_gain_db)
     float g = sp1_at_sanitize(lfe_gain_db);
     if (g < -12.0f) g = -12.0f;
     else if (g > 12.0f) g = 12.0f;
+    if (g == s->lfe_gain_db) return;
     s->lfe_gain_db = g;
     s->lfe_gain_lin = powf(10.0f, g * (1.0f / 20.0f));
+    s->lfe_step = (s->lfe_gain_lin - s->lfe_current) / (float)SP1_ATMOS_XFADE_FRAMES;
+    s->lfe_remaining = SP1_ATMOS_XFADE_FRAMES;
 }
 
-SP1_NOINLINE static uint32_t sp1_atmos_fdn_chunk(sp1_atmos_state_t *s, float *lr, uint32_t rem)
+static inline float lfe_gain(sp1_atmos_state_t *s)
 {
-    const float g0 = s->fdn_g0, g1 = s->fdn_g1, g2 = s->fdn_g2, g3 = s->fdn_g3;
-    const float damp = s->fdn_damp_c, wet = s->room_wet, dry = s->dry_trim;
-    float m0 = s->fdn_damp0, m1 = s->fdn_damp1, m2 = s->fdn_damp2, m3 = s->fdn_damp3;
-    const uint32_t p0 = s->fdn_p0, p1 = s->fdn_p1, p2 = s->fdn_p2, p3 = s->fdn_p3;
-    const uint32_t no_wrap = sp1_fdn_run(rem, SP1_ATMOS_FDN_D0 - p0, SP1_ATMOS_FDN_D1 - p1,
-                                         SP1_ATMOS_FDN_D2 - p2, SP1_ATMOS_FDN_D3 - p3);
-    float *d0 = s->fdn_d0 + p0, *d1 = s->fdn_d1 + p1;
-    float *d2 = s->fdn_d2 + p2, *d3 = s->fdn_d3 + p3;
-    s->fdn_p0 = sp1_fdn_next(p0, no_wrap, SP1_ATMOS_FDN_D0);
-    s->fdn_p1 = sp1_fdn_next(p1, no_wrap, SP1_ATMOS_FDN_D1);
-    s->fdn_p2 = sp1_fdn_next(p2, no_wrap, SP1_ATMOS_FDN_D2);
-    s->fdn_p3 = sp1_fdn_next(p3, no_wrap, SP1_ATMOS_FDN_D3);
-    for (uint32_t i = 0; i < no_wrap; i++) {
-        const float xl = lr[2U * i], xr = lr[2U * i + 1U];
-        const float v0 = d0[i], v1 = d1[i], v2 = d2[i], v3 = d3[i];
-        m0 += damp * (v0 - m0); m1 += damp * (v1 - m1);
-        m2 += damp * (v2 - m2); m3 += damp * (v3 - m3);
-        const float s01 = m0 + m1, d01 = m0 - m1, s23 = m2 + m3, d23 = m2 - m3;
-        d0[i] = (s01 + s23) * g0 + xl * 0.50f;
-        d1[i] = (d01 + d23) * g1 + xr * 0.50f;
-        d2[i] = (s01 - s23) * g2 + (xl - xr) * 0.35f;
-        d3[i] = (d01 - d23) * g3 + (xl + xr) * 0.32f;
-        lr[2U * i] = xl * dry + (v0 + v2) * wet;
-        lr[2U * i + 1U] = xr * dry + (v1 - v3) * wet;
+    if (s->lfe_remaining) {
+        if (--s->lfe_remaining) s->lfe_current += s->lfe_step;
+        else s->lfe_current = s->lfe_gain_lin;
     }
-    s->fdn_damp0 = m0; s->fdn_damp1 = m1; s->fdn_damp2 = m2; s->fdn_damp3 = m3;
-    return no_wrap;
+    return s->lfe_current;
 }
 
-static inline void sp1_atmos_downmix(sp1_atmos_state_t *s, const void *in,
-                                     float *lr, size_t frames, bool pcm)
+SP1_NOINLINE static void atmos_center_lfe_c(sp1_atmos_state_t *s,
+                                            const void *in, unsigned stride_ch,
+                                            float *lr, float *send, float *lf_buf,
+                                            uint32_t n, unsigned fmt)
 {
+    const sp1_at_pair_c_t fc_k = s->fc_k;
+    const float send_fc = s->send_fc;
+    const sp1_biquad_f32_t lfe_c = K_ATMOS_LFE_150;
+    sp1_atmos_bq_state_t fc0 = s->bq_fc[0], fc1 = s->bq_fc[1];
     sp1_atmos_bq_state_t lfe = s->bq_lfe;
-    for (size_t i = 0; i < frames; i++) {
-        const size_t k = i * SP1_ATMOS_MAX_CHANNELS;
-        const float fc = sp1_at_sample(in, k + 2U, pcm) * SP1_SQRT_HALF;
-        const float lf = sp1_at_bq(&lfe, &K_LFE_LPF, sp1_at_sample(in, k + 3U, pcm)) * s->lfe_gain_lin;
-        float sl = sp1_at_sample(in, k + 4U, pcm), sr = sp1_at_sample(in, k + 5U, pcm);
-        if (s->layout != SP1_LAYOUT_5_1) {
-            sl += sp1_at_sample(in, k + 6U, pcm);
-            sr += sp1_at_sample(in, k + 7U, pcm);
+    float lfe_cur = s->lfe_current;
+    const float lfe_step = s->lfe_step, lfe_lin = s->lfe_gain_lin;
+    uint32_t lfe_rem = s->lfe_remaining;
+
+    for (uint32_t i = 0; i < n; i++) {
+        const float xc = sp1_at_sample(in, i, 2U, stride_ch, fmt);
+        const float xl = sp1_at_sample(in, i, 3U, stride_ch, fmt);
+        const float mc = fc_k.ab0 * xc + fc0.s1;
+        const float ec0 = fc0.s1;
+        fc0.s1 = fc_k.aa1 * ec0 + fc_k.ab1 * xc + fc0.s2;
+        const float c = mc + fc1.s1;
+        fc0.s2 = fc_k.aa2 * ec0 + fc_k.ab2 * xc;
+        const float ec1 = fc1.s1;
+        fc1.s1 = fc_k.ba1 * ec1 + fc_k.bb1 * mc + fc1.s2;
+        fc1.s2 = fc_k.ba2 * ec1 + fc_k.bb2 * mc;
+        if (lfe_rem) {
+            if (--lfe_rem) lfe_cur += lfe_step;
+            else lfe_cur = lfe_lin;
         }
-        lr[2U * i] = sp1_at_sample(in, k, pcm) + fc + lf + sl * SP1_SQRT_HALF;
-        lr[2U * i + 1U] = sp1_at_sample(in, k + 1U, pcm) + fc + lf + sr * SP1_SQRT_HALF;
+        lf_buf[i] = sp1_at_bq(&lfe, &lfe_c, xl) * lfe_cur;
+        lr[2U * i] += c;
+        lr[2U * i + 1U] += c;
+        const float sc = send_fc * c;
+        send[2U * i] += sc;
+        send[2U * i + 1U] += sc;
     }
+    s->bq_fc[0] = fc0;
+    s->bq_fc[1] = fc1;
     s->bq_lfe = lfe;
-    sp1_flush_bq1(&s->bq_lfe);
+    s->lfe_current = lfe_cur;
+    s->lfe_remaining = lfe_rem;
+}
+
+SP1_NOINLINE static void atmos_post_c(sp1_atmos_state_t *s,
+                                      float *lr, const float *lf_buf, uint32_t n)
+{
+    const sp1_at_pair_c_t k = s->pres_k;
+    sp1_atmos_bq_state_t pl0 = s->pres_l[0], pl1 = s->pres_l[1];
+    sp1_atmos_bq_state_t pr0 = s->pres_r[0], pr1 = s->pres_r[1];
+
+    for (uint32_t i = 0; i < n; i++) {
+        float ol, or_;
+        sp1_at_bq_pair_2x(&k, &pl0, &pl1, &pr0, &pr1, lr[2U * i], lr[2U * i + 1U], &ol, &or_);
+        const float bass = lf_buf[i];
+        lr[2U * i] = ol + bass;
+        lr[2U * i + 1U] = or_ + bass;
+    }
+    s->pres_l[0] = pl0; s->pres_l[1] = pl1;
+    s->pres_r[0] = pr0; s->pres_r[1] = pr1;
+}
+
+SP1_NOINLINE static void atmos_downmix(sp1_atmos_state_t *s, const void *in,
+                                       unsigned stride_ch, float *lr, size_t frames, unsigned fmt)
+{
+    for (size_t i = 0; i < frames; i++) {
+        const float fc = sp1_at_sample(in, i, 2U, stride_ch, fmt) * SP1_SQRT_HALF;
+        const float lf = sp1_at_bq(&s->bq_lfe, &K_ATMOS_LFE_150,
+                                   sp1_at_sample(in, i, 3U, stride_ch, fmt)) * lfe_gain(s);
+        float sl = sp1_at_sample(in, i, 4U, stride_ch, fmt);
+        float sr = sp1_at_sample(in, i, 5U, stride_ch, fmt);
+        if (s->layout != SP1_LAYOUT_5_1 && stride_ch >= 8U) {
+            sl += sp1_at_sample(in, i, 6U, stride_ch, fmt);
+            sr += sp1_at_sample(in, i, 7U, stride_ch, fmt);
+        }
+        lr[2U * i] = sp1_at_sample(in, i, 0U, stride_ch, fmt) + fc + sl * SP1_SQRT_HALF + lf;
+        lr[2U * i + 1U] = sp1_at_sample(in, i, 1U, stride_ch, fmt) + fc + sr * SP1_SQRT_HALF + lf;
+    }
     sp1_at_apply_xfade(s, lr, frames);
 }
 
-static inline void sp1_atmos_render_chunk(sp1_atmos_state_t *s, const void *in,
-                                          float *lr, uint32_t n, bool pcm)
+// returns pair activity bits (0..2); sets bit 31 if any f32 sample in ch 0..7 is nan/inf
+SP1_NOINLINE static uint32_t scan_pair_activity(const void *in, uint32_t n, uint32_t sl_off,
+                                                uint32_t aux_off, bool has_aux, unsigned fmt)
 {
-    const sp1_at_bin_t bin = {lr, s->itd_wr, n};
-    sp1_atmos_bq_state_t fc = s->bq_fc;
-    for (uint32_t i = 0; i < n; i++) {
-        const float x = sp1_at_sample(in, i * SP1_ATMOS_MAX_CHANNELS + 2U, pcm) * 0.68f;
-        lr[2U * i] = lr[2U * i + 1U] = sp1_at_bq(&fc, &K_FC_1BQ, x);
-    }
-    s->bq_fc = fc;
-
-    const bool back = s->layout == SP1_LAYOUT_7_1;
-    const uint32_t sl = back ? 6U : 4U, aux = back ? 4U : 6U;
-    const sp1_hrtf_cfg_t *cfg = back ? &rear : &height;
-    if (pcm) {
-        const int16_t *src = in;
-        sp1_hrtf_pair_fast(&s->front, &front, src, &bin);
-        sp1_hrtf_pair_fast(&s->side, &side, src + sl, &bin);
-        if (s->layout != SP1_LAYOUT_5_1) sp1_hrtf_pair_fast(&s->aux, cfg, src + aux, &bin);
+    uint32_t mask = 0U;
+    if (fmt == 1U) {
+        const uint32_t *w = (const uint32_t *)in;
+        uint32_t f = 0U, sv = 0U, a = 0U;
+        const uint32_t sw = sl_off >> 1U, aw = aux_off >> 1U;
+        uint32_t i = 0U;
+        if (has_aux) {
+            for (; i + 3U < n; i += 4U, w += 16U) {
+                f  |= w[0]  | w[4]  | w[8]  | w[12];
+                sv |= w[sw] | w[sw + 4U] | w[sw + 8U] | w[sw + 12U];
+                a  |= w[aw] | w[aw + 4U] | w[aw + 8U] | w[aw + 12U];
+            }
+            for (; i < n; i++, w += 4U) {
+                f |= w[0]; sv |= w[sw]; a |= w[aw];
+            }
+        } else {
+            for (; i + 3U < n; i += 4U, w += 16U) {
+                f  |= w[0]  | w[4]  | w[8]  | w[12];
+                sv |= w[sw] | w[sw + 4U] | w[sw + 8U] | w[sw + 12U];
+            }
+            for (; i < n; i++, w += 4U) {
+                f |= w[0]; sv |= w[sw];
+            }
+        }
+        if (f) mask |= 1U;
+        if (sv) mask |= 2U;
+        if (a) mask |= 4U;
+    } else if (fmt == 0U) {
+        const uint32_t *w = (const uint32_t *)in;
+        uint32_t f = 0U, sv = 0U, a = 0U, bad = 0U;
+        for (uint32_t i = 0; i < n; i++, w += 8U) {
+            const uint32_t w0 = w[0], w1 = w[1], w2 = w[2], w3 = w[3];
+            const uint32_t ws0 = w[sl_off], ws1 = w[sl_off + 1U];
+            f |= w0 | w1;
+            sv |= ws0 | ws1;
+            bad |= ((w0 & 0x7FFFFFFFU) + 0x00800000U) | ((w1 & 0x7FFFFFFFU) + 0x00800000U) |
+                   ((w2 & 0x7FFFFFFFU) + 0x00800000U) | ((w3 & 0x7FFFFFFFU) + 0x00800000U) |
+                   ((ws0 & 0x7FFFFFFFU) + 0x00800000U) | ((ws1 & 0x7FFFFFFFU) + 0x00800000U);
+            if (has_aux) {
+                const uint32_t wa0 = w[aux_off], wa1 = w[aux_off + 1U];
+                a |= wa0 | wa1;
+                bad |= ((wa0 & 0x7FFFFFFFU) + 0x00800000U) | ((wa1 & 0x7FFFFFFFU) + 0x00800000U);
+            }
+        }
+        if (f & 0x7FFFFFFFU) mask |= 1U;
+        if (sv & 0x7FFFFFFFU) mask |= 2U;
+        if (a & 0x7FFFFFFFU) mask |= 4U;
+        if (bad & 0x80000000U) mask |= 0x80000000U;
     } else {
-        const float *src = in;
-        sp1_hrtf_pair_f32(&s->front, &front, src, &bin);
-        sp1_hrtf_pair_f32(&s->side, &side, src + sl, &bin);
-        if (s->layout != SP1_LAYOUT_5_1) sp1_hrtf_pair_f32(&s->aux, cfg, src + aux, &bin);
+        mask = has_aux ? 7U : 3U;
     }
-    s->itd_wr = (bin.wr + n) & (SP1_ATMOS_ITD_LEN - 1U);
-    for (uint32_t pos = 0; pos < n; ) {
-        pos += sp1_atmos_fdn_chunk(s, lr + 2U * pos, n - pos);
-    }
+    return mask;
+}
 
-    // coherent lfe bypasses the fdn
-    sp1_atmos_bq_state_t lfe = s->bq_lfe;
+static inline bool pair_state_zero(const sp1_atmos_pair_t *p)
+{
+    return (p->left[0].s1 == 0.0f && p->left[0].s2 == 0.0f &&
+            p->left[1].s1 == 0.0f && p->left[1].s2 == 0.0f &&
+            p->right[0].s1 == 0.0f && p->right[0].s2 == 0.0f &&
+            p->right[1].s1 == 0.0f && p->right[1].s2 == 0.0f &&
+            p->lp_l == 0.0f && p->lp_r == 0.0f);
+}
+
+// the front pair opens the mix, without it the accumulators start from silence
+static inline void sp1_at_clear(float *lr, float *send, uint32_t n)
+{
     for (uint32_t i = 0; i < n; i++) {
-        const float x = sp1_at_sample(in, i * SP1_ATMOS_MAX_CHANNELS + 3U, pcm);
-        const float lv = sp1_at_bq(&lfe, &K_LFE_LPF, x) * s->lfe_gain_lin;
-        lr[2U * i] += lv;
-        lr[2U * i + 1U] += lv;
+        lr[2U * i] = lr[2U * i + 1U] = 0.0f;
+        send[2U * i] = send[2U * i + 1U] = 0.0f;
     }
-    s->bq_lfe = lfe;
+}
+
+SP1_NOINLINE static void atmos_render_chunk_c(sp1_atmos_state_t *s, const void *in,
+                                              unsigned stride_ch, float *lr, uint32_t n, unsigned fmt,
+                                              uint32_t sl_off, uint32_t aux_off,
+                                              bool skip_fl, bool skip_sl, bool skip_ax)
+{
+    float lf_buf[SP1_ATMOS_ITD_LEN];
+    float send[2U * SP1_ATMOS_ITD_LEN];
+    const uint32_t wr = s->itd_wr;
+    const sp1_at_bin_t bin = { lr, send, wr, n, 0U };
+    if (skip_fl) sp1_at_clear(lr, send, n);
+    else sp1_hrtf_pair_c(&s->front, &s->fl_cfg, in, 0U, stride_ch, &bin, fmt);
+    if (!skip_sl) sp1_hrtf_pair_c(&s->side, &s->sl_cfg, in, sl_off, stride_ch, &bin, fmt);
+    if (!skip_ax) sp1_hrtf_pair_c(&s->aux, &s->ax_cfg, in, aux_off, stride_ch, &bin, fmt);
+    s->itd_wr = (wr + n) & (SP1_ATMOS_ITD_LEN - 1U);
+    atmos_center_lfe_c(s, in, stride_ch, lr, send, lf_buf, n, fmt);
+    sp1_fdn_run_frames(&s->fdn, &s->fcfg, send, lr, n);
+    atmos_post_c(s, lr, lf_buf, n);
     sp1_at_apply_xfade(s, lr, n);
+}
+
+static uint32_t atmos_cfg_key(const sp1_atmos_state_t *s)
+{
+    return (uint32_t)s->layout | ((uint32_t)s->mode << 3) | ((uint32_t)s->target << 6) |
+           ((uint32_t)s->pair_dist[0] << 8) | ((uint32_t)s->pair_dist[1] << 11) |
+           ((uint32_t)s->pair_dist[2] << 14) | ((uint32_t)s->pair_dist[3] << 17) | 0x80000000U;
+}
+
+SP1_NOINLINE static void atmos_sync_cfg(sp1_atmos_state_t *s)
+{
+    const sp1_atmos_hrtf_core_t *core = &K_ATMOS_HRTF_CORE;
+    const sp1_atmos_prof_cfg_t *cfg = active_cfg(s);
+    const bool back = s->layout == SP1_LAYOUT_7_1;
+    const float rsc = s->room_scale;
+    // dry trim rides on the source gains, sends divide it back out
+    const float dry = s->dry_trim, wsc = rsc / dry;
+    const float send_fl = core->base_send_fl * wsc * K_ATMOS_DIST_SCALE[s->pair_dist[SP1_ATMOS_PAIR_FRONT]];
+    const float send_sl = core->base_send_sl * wsc * K_ATMOS_DIST_SCALE[s->pair_dist[SP1_ATMOS_PAIR_SIDE]];
+    const float send_ax = core->base_send_aux * wsc * K_ATMOS_DIST_SCALE[s->pair_dist[SP1_ATMOS_PAIR_AUX]];
+    s->send_fc = core->base_send_fc * wsc * K_ATMOS_DIST_SCALE[s->pair_dist[SP1_ATMOS_PAIR_FC]];
+    s->fl_cfg = sp1_at_prep_hrtf(core->fl, core->fl_c, cfg->g_fl * dry, core->itd_fl, send_fl);
+    s->sl_cfg = sp1_at_prep_hrtf(core->sl, core->sl_c, cfg->g_sl * dry, core->itd_sl, send_sl);
+    s->ax_cfg = back ?
+        sp1_at_prep_hrtf(core->bl, core->bl_c, cfg->g_bl * dry, core->itd_bl, send_ax) :
+        sp1_at_prep_hrtf(core->tfl, core->tfl_c, cfg->g_tfl * dry, core->itd_tfl, send_ax);
+    s->fc_k = sp1_at_prep_pair(core->fc, cfg->g_fc * dry);
+    s->pres_k = sp1_at_prep_pair(cfg->pres, 1.0f);
+    // damping states carry the old one-pole gain, keep a ringing tail level across room changes
+    const float ring = (1.0f - s->fcfg.keep) / s->fdn_damp_c;
+    s->fdn.m0 *= ring; s->fdn.m1 *= ring; s->fdn.m2 *= ring; s->fdn.m3 *= ring;
+    const float g[4] = { s->fdn_g0, s->fdn_g1, s->fdn_g2, s->fdn_g3 };
+    s->fcfg = sp1_fdn_cfg(g, s->fdn_damp_c, 0.35f, s->room_wet * SP1_SQRT_HALF);
+    s->cfg_key = atmos_cfg_key(s);
+    s->cfg_room_scale = rsc;
+    s->cfg_fdn_wet = s->room_wet;
+    s->cfg_dry_trim = s->dry_trim;
+}
+
+static inline void atmos_ensure_cfg(sp1_atmos_state_t *s)
+{
+    if (__builtin_expect(s->cfg_key != atmos_cfg_key(s) || s->cfg_room_scale != s->room_scale ||
+                         s->cfg_fdn_wet != s->room_wet || s->cfg_dry_trim != s->dry_trim, 0)) {
+        atmos_sync_cfg(s);
+    }
+}
+
+SP1_RAMFUNC SP1_NOCLONE
+static void atmos_render_chunk_int(sp1_atmos_state_t *s, const void *in,
+                                   unsigned stride_ch, float *lr, uint32_t n, unsigned fmt)
+{
+    atmos_ensure_cfg(s);
+    const bool has_aux = s->layout != SP1_LAYOUT_5_1;
+    const bool back = s->layout == SP1_LAYOUT_7_1;
+    const uint32_t sl_off = back ? 6U : 4U, aux_off = back ? 4U : 6U;
+    const bool aligned = (fmt == 2U) || (((uintptr_t)in & 3U) == 0U);
+    uint32_t qm = s->quiet_mask;
+    // probe every eighth chunk while all pairs play, every chunk once one goes quiet
+    const bool probe = fmt == 1U && aligned && (qm != 0U || (++s->quiet_probe & 7U) == 0U);
+    const uint32_t act = probe ? scan_pair_activity(in, n, sl_off, aux_off, has_aux, 1U) : (has_aux ? 7U : 3U);
+
+    const bool skip_fl = !(act & 1U) && ((qm & 0x0FU) == 0x0FU) && pair_state_zero(&s->front);
+    const bool skip_sl = !(act & 2U) && (((qm >> 4) & 0x0FU) == 0x0FU) && pair_state_zero(&s->side);
+    const bool skip_ax = !has_aux || (!(act & 4U) && (((qm >> 8) & 0x0FU) == 0x0FU) && pair_state_zero(&s->aux));
+    qm = ((act & 1U) ? 0U : (((qm & 0x0FU) + 1U) > 0x0FU ? 0x0FU : ((qm & 0x0FU) + 1U))) |
+         (((act & 2U) ? 0U : ((((qm >> 4) & 0x0FU) + 1U) > 0x0FU ? 0x0FU : (((qm >> 4) & 0x0FU) + 1U))) << 4) |
+         (((act & 4U) ? 0U : ((((qm >> 8) & 0x0FU) + 1U) > 0x0FU ? 0x0FU : (((qm >> 8) & 0x0FU) + 1U))) << 8);
+    s->quiet_mask = qm;
+
+#if defined(__ARM_ARCH_7EM__) && defined(__ARM_FP)
+    if (__builtin_expect(aligned && (s->lfe_remaining == 0U), 1)) {
+        float lf_buf[SP1_ATMOS_ITD_LEN];
+        float send[2U * SP1_ATMOS_ITD_LEN];
+        const uint32_t wr = s->itd_wr;
+        const uint32_t byte_stride = stride_ch * 3U;
+        const uint32_t ch_bytes = (fmt == 1U) ? 2U : 3U;
+        const uint8_t *p = (const uint8_t *)in;
+        typedef void (*hrtf_fn_t)(sp1_atmos_pair_t *, const sp1_hrtf_cfg_t *, const void *, const sp1_at_bin_t *);
+        const hrtf_fn_t hrtf_fn = (fmt == 1U) ?
+            (hrtf_fn_t)(void *)SP1_ICODE(sp1_hrtf_pair_i16_asm) :
+            (hrtf_fn_t)(void *)SP1_ICODE(sp1_hrtf_pair_i24_asm);
+        const sp1_at_bin_t bin = { lr, send, wr, n, byte_stride };
+        if (skip_fl) sp1_at_clear(lr, send, n);
+        else hrtf_fn(&s->front, &s->fl_cfg, p, &bin);
+        if (!skip_sl) hrtf_fn(&s->side, &s->sl_cfg, p + sl_off * ch_bytes, &bin);
+        if (!skip_ax) hrtf_fn(&s->aux, &s->ax_cfg, p + aux_off * ch_bytes, &bin);
+        s->itd_wr = (wr + n) & (SP1_ATMOS_ITD_LEN - 1U);
+        if (fmt == 1U) {
+            SP1_ICODE(sp1_atmos_clfe_i16_asm)(&s->bq_lfe, &s->fc_k, &K_ATMOS_LFE_150, (const int16_t *)in,
+                                              lr, send, lf_buf, s->send_fc, s->lfe_current, n, byte_stride);
+        } else {
+            SP1_ICODE(sp1_atmos_clfe_i24_asm)(&s->bq_lfe, &s->fc_k, &K_ATMOS_LFE_150, (const uint8_t *)in,
+                                              lr, send, lf_buf, s->send_fc, s->lfe_current, n, byte_stride);
+        }
+        SP1_ICODE(sp1_fdn_run_asm)(&s->fdn, &s->fcfg, send, lr, n);
+        SP1_ICODE(sp1_atmos_post_asm)(s->pres_l, &s->pres_k, lr, lf_buf, n);
+        sp1_at_apply_xfade(s, lr, n);
+        return;
+    }
+#endif
+
+    atmos_render_chunk_c(s, in, stride_ch, lr, n, fmt, sl_off, aux_off, skip_fl, skip_sl, skip_ax);
+}
+
+static void atmos_render_chunk(sp1_atmos_state_t *s, const void *in,
+                               unsigned stride_ch, float *lr, uint32_t n, unsigned fmt)
+{
+    if (fmt != 0U) {
+        atmos_render_chunk_int(s, in, stride_ch, lr, n, fmt);
+        return;
+    }
+    atmos_ensure_cfg(s);
+    const bool has_aux = s->layout != SP1_LAYOUT_5_1;
+    const bool back = s->layout == SP1_LAYOUT_7_1;
+    const uint32_t sl_off = back ? 6U : 4U, aux_off = back ? 4U : 6U;
+    const bool aligned = ((uintptr_t)in & 3U) == 0U;
+    const uint32_t act = aligned ? scan_pair_activity(in, n, sl_off, aux_off, has_aux, 0U) : 7U;
+    uint32_t qm = s->quiet_mask;
+    const bool skip_fl = !(act & 1U) && ((qm & 0x0FU) == 0x0FU) && pair_state_zero(&s->front);
+    const bool skip_sl = !(act & 2U) && (((qm >> 4) & 0x0FU) == 0x0FU) && pair_state_zero(&s->side);
+    const bool skip_ax = !has_aux || (!(act & 4U) && (((qm >> 8) & 0x0FU) == 0x0FU) && pair_state_zero(&s->aux));
+    qm = ((act & 1U) ? 0U : (((qm & 0x0FU) + 1U) > 0x0FU ? 0x0FU : ((qm & 0x0FU) + 1U))) |
+         (((act & 2U) ? 0U : ((((qm >> 4) & 0x0FU) + 1U) > 0x0FU ? 0x0FU : (((qm >> 4) & 0x0FU) + 1U))) << 4) |
+         (((act & 4U) ? 0U : ((((qm >> 8) & 0x0FU) + 1U) > 0x0FU ? 0x0FU : (((qm >> 8) & 0x0FU) + 1U))) << 8);
+    s->quiet_mask = qm;
+#if defined(__ARM_ARCH_7EM__) && defined(__ARM_FP)
+    if (aligned && !(act & 0x80000000U) && (s->lfe_remaining == 0U)) {
+        float lf_buf[SP1_ATMOS_ITD_LEN];
+        float send[2U * SP1_ATMOS_ITD_LEN];
+        const uint32_t wr = s->itd_wr;
+        const sp1_at_bin_t bin = { lr, send, wr, n, 0U };
+        if (skip_fl) sp1_at_clear(lr, send, n);
+        else sp1_hrtf_pair_f32_asm(&s->front, &s->fl_cfg, (const float *)in, &bin);
+        if (!skip_sl) sp1_hrtf_pair_f32_asm(&s->side, &s->sl_cfg, (const float *)in + sl_off, &bin);
+        if (!skip_ax) sp1_hrtf_pair_f32_asm(&s->aux, &s->ax_cfg, (const float *)in + aux_off, &bin);
+        s->itd_wr = (wr + n) & (SP1_ATMOS_ITD_LEN - 1U);
+        sp1_atmos_clfe_f32_asm(&s->bq_lfe, &s->fc_k, &K_ATMOS_LFE_150, (const float *)in,
+                               lr, send, lf_buf, s->send_fc, s->lfe_current, n, 0U);
+        sp1_fdn_run_frames(&s->fdn, &s->fcfg, send, lr, n);
+        SP1_ICODE(sp1_atmos_post_asm)(s->pres_l, &s->pres_k, lr, lf_buf, n);
+        sp1_at_apply_xfade(s, lr, n);
+        return;
+    }
+#endif
+    atmos_render_chunk_c(s, in, stride_ch, lr, n, 0U, sl_off, aux_off, skip_fl, skip_sl, skip_ax);
+}
+
+// poison can sit in the 353..1051 frame delay lines long after the output looks clean, drop all of it
+SP1_NOINLINE static void atmos_heal(sp1_atmos_state_t *s, float *lr, size_t frames)
+{
+    memset((unsigned char *)s + offsetof(sp1_atmos_state_t, bq_lfe), 0,
+           sizeof(*s) - offsetof(sp1_atmos_state_t, bq_lfe));
+    // the next chunk rebuilds the coefficients too
+    s->fcfg = (sp1_fdn_cfg_t){0};
+    s->cfg_key = 0U;
+    for (size_t i = 0; i < 2U * frames; i++) lr[i] = sp1_at_sanitize(lr[i]);
+    s->last_l = lr[2U * frames - 2U];
+    s->last_r = lr[2U * frames - 1U];
+    s->xfade_off_l = sp1_at_sanitize(s->xfade_off_l);
+    s->xfade_off_r = sp1_at_sanitize(s->xfade_off_r);
+}
+
+static inline void atmos_process(sp1_atmos_state_t *s, const void *in,
+                                 unsigned stride_ch, float *out_lr, size_t frames, unsigned fmt)
+{
+    if (!s || !in || !out_lr || !frames) return;
+    float *const lr = out_lr;
+    const size_t total = frames;
+    if (s->mode == SP1_ATMOS_OFF) {
+        atmos_downmix(s, in, stride_ch, out_lr, frames, fmt);
+        if (!isfinite(lr[2U * total - 2U] + lr[2U * total - 1U])) atmos_heal(s, lr, total);
+        else if (fmt == 0U) for (size_t i = 0; i < 2U * total; i++) lr[i] = sp1_at_sanitize(lr[i]);
+        return;
+    }
+    const size_t frame_bytes = (fmt == 0U) ? (stride_ch * 4U) : (fmt == 1U) ? (stride_ch * 2U) : (stride_ch * 3U);
+    const uint8_t *p = (const uint8_t *)in;
+    while (frames != 0U) {
+        const uint32_t n = frames < SP1_ATMOS_ITD_LEN ? (uint32_t)frames : SP1_ATMOS_ITD_LEN;
+        if (fmt != 0U) SP1_ICODE(atmos_render_chunk_int)(s, p, stride_ch, out_lr, n, fmt);
+        else atmos_render_chunk(s, p, stride_ch, out_lr, n, 0U);
+        p += n * frame_bytes;
+        out_lr += 2U * n;
+        frames -= n;
+    }
+    // recursive filters show in the last frame, the reverb only in its damping states
+    if (__builtin_expect(!isfinite(out_lr[-1] + out_lr[-2] + s->fdn.m0 + s->fdn.m1 + s->fdn.m2 + s->fdn.m3), 0)) {
+        atmos_heal(s, lr, total);
+        return;
+    }
+#if defined(__ARM_ARCH_7EM__) && defined(__ARM_FP)
+    if (fmt != 0U) return;
+#endif
+    SP1_ICODE(flush_all_states)(s);
 }
 
 void sp1_atmos_process_f32_to_stereo(sp1_atmos_state_t *s, const float *in_8ch,
                                      float *out_lr, size_t frames)
 {
-    if (!s || !in_8ch || !out_lr || !frames) return;
-    if (s->mode == SP1_ATMOS_OFF) {
-        sp1_atmos_downmix(s, in_8ch, out_lr, frames, false);
-        for (size_t i = 0; i < 2U * frames; i++) out_lr[i] = sp1_at_sanitize(out_lr[i]);
-        return;
-    }
-    // float input may alias the stereo destination
-    float lr[2U * SP1_ATMOS_ITD_LEN];
-    while (frames != 0U) {
-        const uint32_t room = SP1_ATMOS_ITD_LEN - s->itd_wr;
-        const uint32_t n = frames < room ? (uint32_t)frames : room;
-        sp1_atmos_render_chunk(s, in_8ch, lr, n, false);
-        for (uint32_t i = 0; i < 2U * n; i++) out_lr[i] = sp1_at_sanitize(lr[i]);
-        in_8ch += n * SP1_ATMOS_MAX_CHANNELS;
-        out_lr += 2U * n;
-        frames -= n;
-    }
-    sp1_flush_all_states(s);
+    atmos_process(s, in_8ch, SP1_ATMOS_MAX_CHANNELS, out_lr, frames, 0U);
 }
 
 void sp1_atmos_process_i16_to_stereo(sp1_atmos_state_t *s, const int16_t *in_8ch,
                                      float *out_lr, size_t frames)
 {
-    if (!s || !in_8ch || !out_lr || !frames) return;
-    if (s->mode == SP1_ATMOS_OFF) {
-        sp1_atmos_downmix(s, in_8ch, out_lr, frames, true);
-        return;
-    }
-    while (frames != 0U) {
-        const uint32_t room = SP1_ATMOS_ITD_LEN - s->itd_wr;
-        const uint32_t n = frames < room ? (uint32_t)frames : room;
-        sp1_atmos_render_chunk(s, in_8ch, out_lr, n, true);
-        in_8ch += n * SP1_ATMOS_MAX_CHANNELS;
-        out_lr += 2U * n;
-        frames -= n;
-    }
-    sp1_flush_all_states(s);
+    atmos_process(s, in_8ch, SP1_ATMOS_MAX_CHANNELS, out_lr, frames, 1U);
+}
+
+void sp1_atmos_process_i24_to_stereo(sp1_atmos_state_t *s, const uint8_t *in_pcm,
+                                     unsigned channels, float *out_lr, size_t frames)
+{
+    if (!s || (channels != 6U && channels != 8U)) return;
+    if (channels == 6U && s->layout != SP1_LAYOUT_5_1) return;
+    atmos_process(s, in_pcm, channels, out_lr, frames, 2U);
 }
