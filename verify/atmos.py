@@ -16,6 +16,7 @@ import ctypes
 import os
 import json
 import math
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -37,6 +38,8 @@ MODE_NEAR = 1
 MODE_MID = 2
 MODE_FAR = 3
 
+TARGET_APPLE = 1
+
 
 class AtmosState(ctypes.Structure):
     # Over-allocate opaque buffer >= sizeof(sp1_atmos_state_t)
@@ -57,6 +60,7 @@ def build_shared_lib():
     lib.sp1_atmos_set_layout.argtypes = [ctypes.POINTER(AtmosState), ctypes.c_int]
     lib.sp1_atmos_set_mode.argtypes = [ctypes.POINTER(AtmosState), ctypes.c_int]
     lib.sp1_atmos_set_lfe_gain_db.argtypes = [ctypes.POINTER(AtmosState), ctypes.c_float]
+    lib.sp1_atmos_set_target.argtypes = [ctypes.POINTER(AtmosState), ctypes.c_int]
     lib.sp1_atmos_process_f32_to_stereo.argtypes = [
         ctypes.POINTER(AtmosState),
         ctypes.POINTER(ctypes.c_float),
@@ -142,13 +146,14 @@ def main():
 
     print("=== Tier 2: Float64 Psychoacoustic, KEMAR HRTF Oracle & Hypothesis ===")
 
-    # Ground-truth Rev B ITD delays (11 / 27 / 12 / 21 smp @ 48 kHz) & Apple HRTFHQ ILD
+    # Ground-truth ITD delays (11 / 27 / 12 / 12 smp @ 48 kHz) & Apple HRTFHQ ILD
+    # TFL at 45 deg az / 45 deg el is 30 deg lateral: Woodworth (a/c)(theta + sin theta) = 261 us
     apple_truth = {
         "FC":  {"itd_us": 0.00,   "wood_us": 0.0,   "ild_hi_db": 0.00,  "ipsi_rmse_db": 1.435, "contra_rmse_db": 1.231},
         "FL":  {"itd_us": 229.17, "wood_us": 261.1, "ild_hi_db": 9.93,  "ipsi_rmse_db": 0.948, "contra_rmse_db": 1.750},
         "SL":  {"itd_us": 562.50, "wood_us": 655.8, "ild_hi_db": 23.39, "ipsi_rmse_db": 1.106, "contra_rmse_db": 0.524},
         "BL":  {"itd_us": 250.00, "wood_us": 380.7, "ild_hi_db": 23.68, "ipsi_rmse_db": 1.098, "contra_rmse_db": 1.904},
-        "TFL": {"itd_us": 437.50, "wood_us": 212.1, "ild_hi_db": 12.57, "ipsi_rmse_db": 0.490, "contra_rmse_db": 1.122},
+        "TFL": {"itd_us": 250.00, "wood_us": 261.1, "ild_hi_db": 12.57, "ipsi_rmse_db": 0.490, "contra_rmse_db": 1.122},
     }
 
     # 1. Per-angle ITD & ILD in NEAR mode (cleanest direct arrival; FDN starts >= 7 ms)
@@ -309,6 +314,42 @@ def main():
         summary["loudness_db"][m_name] = round(delta, 2)
         print(f"  {m_name:4s}: {delta:+5.2f} dB")
         assert abs(delta) <= 2.5
+
+    # 5b. apple target presence cascade: broad 12.5 khz air lift, no narrow 14 khz spike, level kept
+    hdr = (ROOT / "dsp" / "data" / "hrtflut.h").read_text()
+    blk = re.search(r"K_ATMOS_PROF_APPLE = \{(.*?)\n\};", hdr, re.S).group(1)
+    pres = [[float(v) for v in re.findall(r"-?\d+\.\d+", row)]
+            for row in re.findall(r"\{([^{}]*)\}", re.search(r"\.pres\s*=\s*\{(.*?\})\s*\},\s*\n", blk, re.S).group(1))]
+    g_apple = float(re.search(r"\.g_fl = 0\.70795f \* (\d+\.\d+)f", blk).group(1))
+    f = np.linspace(20.0, 20000.0, 20000)
+    z = np.exp(-2j * np.pi * f / FS)
+    h = np.full(f.shape, g_apple, dtype=complex)
+    for b0, b1, b2, a1n, a2n in pres:
+        h *= (b0 + b1 * z + b2 * z * z) / (1.0 - a1n * z - a2n * z * z)
+    mag = 20.0 * np.log10(np.abs(h))
+    hi = f >= 8000.0
+    peak_db, peak_hz = float(mag[hi].max()), float(f[hi][np.argmax(mag[hi])])
+    pink_db = 10.0 * math.log10(float(np.sum(np.abs(h) ** 2 / f) / np.sum(1.0 / f)))
+    print(f"\n[5b] APPLE presence: peak {peak_db:+.2f} dB @ {peak_hz:.0f} Hz (target <= +3.0 dB, 11.5-13.5 kHz), "
+          f"pink {pink_db:+.4f} dB (legacy -0.3659 dB, |delta| <= 0.05)")
+    assert len(pres) == 2 and all(len(r) == 5 and r[0] == 1.0 for r in pres)
+    assert peak_db <= 3.0 and 11500.0 <= peak_hz <= 13500.0
+    assert abs(pink_db + 0.3659) <= 0.05
+    summary["apple_pres"] = {"peak_db": round(peak_db, 2), "peak_hz": round(peak_hz), "pink_db": round(pink_db, 4)}
+    lib.sp1_atmos_init(ctypes.byref(s))
+    lib.sp1_atmos_set_layout(ctypes.byref(s), LAYOUT_7_1)
+    lib.sp1_atmos_set_mode(ctypes.byref(s), MODE_MID)
+    lib.sp1_atmos_set_target(ctypes.byref(s), TARGET_APPLE)
+    y = np.zeros((n_loud, 2), dtype=np.float32)
+    lib.sp1_atmos_process_f32_to_stereo(
+        ctypes.byref(s),
+        noise.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+        y.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+        n_loud,
+    )
+    apple_db = 20.0 * math.log10(max(float(np.sqrt(np.mean(y[4800:] ** 2))), 1e-12) / max(ref_rms, 1e-12))
+    print(f"  APPLE MID render: finite={bool(np.all(np.isfinite(y)))}, {apple_db:+5.2f} dB vs DOLBY OFF (|delta| <= 2.5)")
+    assert np.all(np.isfinite(y)) and abs(apple_db) <= 2.5
 
     # 6. 10-second soak test (480,000 frames)
     soak_chunk = rng.standard_normal((1024, 8)).astype(np.float32) * 0.1

@@ -7,18 +7,11 @@
 typedef enum { SP1_LINE_MORE, SP1_LINE_READY, SP1_LINE_BAD } sp1_line_event_t;
 
 typedef struct {
-	char text[96];
+	// an upload chunk carries 256 bytes in hex after its verb and offset
+	char text[560];
 	size_t pos;
 	bool last_cr, discard;
 } sp1_line_t;
-
-// input went missing here, nothing up to the next terminator can be trusted
-static inline void sp1_line_lost(sp1_line_t *l)
-{
-	l->pos = 0U;
-	l->last_cr = false;
-	l->discard = true;
-}
 
 static inline sp1_line_event_t sp1_line_feed(sp1_line_t *l, char c)
 {

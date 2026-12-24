@@ -67,7 +67,8 @@ sp1_bq_gen_stereo:
     vldmia  r1,  {s10-s17}      // 2 sections * 4 stereo states
     mov     r6, r3              // src
     mov     r7, r4              // dst
-    mov     r12, r5             // frame count
+    mov.w   r12, r5             // frame count
+    .balign 4
 .gs2_f:
     vldmia  r6!, {s18-s21}
     BQ_GEN5_S s18, s19, s22, s23, s0, s1, s2, s3, s4, s10, s11, s12, s13, s24, s25, s26, s27
@@ -86,14 +87,13 @@ sp1_bq_gen_stereo:
 .gs_one:
     vldmia  r0!, {s0-s4}        // 1 section * 5 coeffs
     vldmia  r1,  {s10-s13}      // 1 section * 4 stereo states
-    mov     r6, r3
-    mov     r7, r4
-    mov     r12, r5
+    .balign 4
 .gs1_f:
-    vldmia  r6!, {s18, s19}
-    BQ_GEN5_S s18, s19, s20, s21, s0, s1, s2, s3, s4, s10, s11, s12, s13, s22, s23, s24, s25
-    vstmia  r7!, {s20, s21}
-    subs    r12, r12, #1
+    vldmia  r3!, {s18-s21}
+    BQ_GEN5_S s18, s19, s22, s23, s0, s1, s2, s3, s4, s10, s11, s12, s13, s26, s27, s28, s29
+    BQ_GEN5_S s20, s21, s24, s25, s0, s1, s2, s3, s4, s10, s11, s12, s13, s26, s27, s28, s29
+    vstmia  r4!, {s22-s25}
+    subs    r5, r5, #2
     bne     .gs1_f
     vstmia  r1!, {s10-s13}
 
@@ -102,6 +102,7 @@ sp1_bq_gen_stereo:
     pop     {r4-r7, pc}
 .gs_ret:
     bx      lr
+.size sp1_bq_gen_stereo, .-sp1_bq_gen_stereo
 
 // void sp1_bq_peak_stereo(const sp1_bq_peak_t *c, sp1_bq_st_t *st, uint32_t n,
 //                         const float *in_lr, float *out_lr, size_t frames)
@@ -128,7 +129,8 @@ sp1_bq_peak_stereo:
     vldmia  r1,  {s9-s20}       // 3 sections * 4 stereo states
     mov     r6, r3
     mov     r7, r4
-    mov     r12, r5
+    mov.w   r12, r5
+    .balign 4
 .ps3_f:
     vldmia  r6!, {s21-s24}
     BQ_PEAK_S s21, s22, s0, s1, s2, s9,  s10, s11, s12, s25, s26, s27, s28, s29, s30
@@ -151,33 +153,29 @@ sp1_bq_peak_stereo:
     blt     .ps_one
     vldmia  r0!, {s0-s5}
     vldmia  r1,  {s12-s19}
-    mov     r6, r3
-    mov     r7, r4
-    mov     r12, r5
+    .balign 4
 .ps2_f:
-    vldmia  r6!, {s24, s25}
+    vldmia  r3!, {s22-s25}
+    BQ_PEAK_S s22, s23, s0, s1, s2, s12, s13, s14, s15, s26, s27, s28, s29, s30, s31
+    BQ_PEAK_S s22, s23, s3, s4, s5, s16, s17, s18, s19, s26, s27, s28, s29, s30, s31
     BQ_PEAK_S s24, s25, s0, s1, s2, s12, s13, s14, s15, s26, s27, s28, s29, s30, s31
     BQ_PEAK_S s24, s25, s3, s4, s5, s16, s17, s18, s19, s26, s27, s28, s29, s30, s31
-    vstmia  r7!, {s24, s25}
-    subs    r12, r12, #1
+    vstmia  r4!, {s22-s25}
+    subs    r5, r5, #2
     bne     .ps2_f
     vstmia  r1!, {s12-s19}
-    mov     r3, r4
-    subs    r2, r2, #2
-    beq     .ps_done
+    b       .ps_done
 
 .ps_one:
     vldmia  r0!, {s0-s2}
     vldmia  r1,  {s12-s15}
-    mov     r6, r3
-    mov     r7, r4
-    mov     r12, r5
+    .balign 4
 .ps1_f:
-    vldmia  r6!, {s22-s25}
+    vldmia  r3!, {s22-s25}
     BQ_PEAK_S s22, s23, s0, s1, s2, s12, s13, s14, s15, s26, s27, s28, s29, s30, s31
     BQ_PEAK_S s24, s25, s0, s1, s2, s12, s13, s14, s15, s26, s27, s28, s29, s30, s31
-    subs    r12, r12, #2
-    vstmia  r7!, {s22-s25}
+    subs    r5, r5, #2
+    vstmia  r4!, {s22-s25}
     bne     .ps1_f
     vstmia  r1!, {s12-s15}
 
@@ -186,3 +184,4 @@ sp1_bq_peak_stereo:
     pop     {r4-r7, pc}
 .ps_ret:
     bx      lr
+.size sp1_bq_peak_stereo, .-sp1_bq_peak_stereo

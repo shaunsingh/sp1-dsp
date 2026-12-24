@@ -1,15 +1,15 @@
 #include "walkplay.h"
-#include "../dsp/data/presets.h"
+#include "testpresets.h"
 #include <assert.h>
 #include <stdio.h>
 
 int main(void)
 {
-    for (uint8_t slot = 0; slot < SP1_NUM_DEFAULT_PRESETS; ++slot) {
+    for (uint8_t slot = 0; slot < SP1_NUM_TEST_PRESETS; ++slot) {
         wp_proto_state_t src, dst;
         wp_proto_init(&src, NULL, NULL);
         wp_proto_init(&dst, NULL, NULL);
-        src.live = g_sp1_default_presets[slot];
+        src.live = g_sp1_test_presets[slot];
         uint8_t req[5] = {WP_OP_READ, WP_CMD_GLOBAL_GAIN};
         uint8_t reply[WP_HID_PAYLOAD_LEN], scratch[WP_HID_PAYLOAD_LEN];
         assert(wp_proto_handle_payload(&src, req, sizeof(req), reply));

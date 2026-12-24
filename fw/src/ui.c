@@ -7,6 +7,7 @@
 
 #include <errno.h>
 #include <math.h>
+#include <string.h>
 #include <zephyr/device.h>
 #include <zephyr/drivers/gpio.h>
 #include <zephyr/drivers/pwm.h>
@@ -39,6 +40,7 @@ static const struct gpio_dt_spec pgood     = GPIO_DT_SPEC_GET(USER, pgood_gpios)
 static const struct gpio_dt_spec emmc_vccq = GPIO_DT_SPEC_GET(USER, emmc_vccq_gpios);
 static const struct gpio_dt_spec emmc_rst  = GPIO_DT_SPEC_GET(USER, emmc_rst_gpios);
 static const struct gpio_dt_spec bt_rst    = GPIO_DT_SPEC_GET(USER, bt_rst_gpios);
+static const struct gpio_dt_spec bt_csn    = GPIO_DT_SPEC_GET(USER, bt_csn_gpios);
 
 static const struct pwm_dt_spec leds[8] = {
 	PWM_DT_SPEC_GET(DT_NODELABEL(led_t1)),
@@ -105,6 +107,9 @@ int sp1_board_io_init(void)
 	err |= gpio_pin_configure_dt(&osc_en, GPIO_OUTPUT_INACTIVE);
 	err |= gpio_pin_configure_dt(&cs42_rst, GPIO_OUTPUT_ACTIVE);
 	err |= gpio_pin_configure_dt(&tas_rst, GPIO_OUTPUT_ACTIVE);
+	// the driver skips a disconnect on a pin it never used, the bootloader may have left it driven
+	nrf_gpio_cfg_default(NRF_DT_GPIOS_TO_PSEL(USER, bt_csn_gpios));
+	err |= gpio_pin_configure_dt(&bt_csn, GPIO_DISCONNECTED);
 	err |= gpio_pin_configure_dt(&bt_rst, GPIO_OUTPUT_ACTIVE);
 	err |= gpio_pin_configure_dt(&emmc_rst, GPIO_OUTPUT_ACTIVE);
 	err |= gpio_pin_configure_dt(&emmc_vccq, GPIO_OUTPUT_INACTIVE);
@@ -128,6 +133,7 @@ void sp1_board_osc_enable(bool on) { gpio_pin_set_dt(&osc_en, on); }
 void sp1_board_cs42_reset(bool assert) { gpio_pin_set_dt(&cs42_rst, assert); }
 void sp1_board_tas_reset(bool assert) { gpio_pin_set_dt(&tas_rst, assert); }
 void sp1_board_bt_reset(bool assert) { gpio_pin_set_dt(&bt_rst, assert); }
+void sp1_board_bt_csn(bool high) { (void)gpio_pin_configure_dt(&bt_csn, high ? GPIO_OUTPUT_ACTIVE : GPIO_DISCONNECTED); }
 void sp1_board_btn_supply(bool on) { gpio_pin_set_dt(&btn_com, on); }
 
 void sp1_board_codecs_kill(void)
@@ -162,6 +168,12 @@ void sp1_board_prepare_system_off(void)
 		nrf_gpio_pin_clear(led_pins[i]);
 		nrf_gpio_cfg_output(led_pins[i]);
 	}
+	// a background scan can still own the saadc
+	NRF_SAADC->TASKS_STOP = 1;
+	for (int n = 0; n < 10000 && !NRF_SAADC->EVENTS_STOPPED; n++) {
+	}
+	NRF_SAADC->EVENTS_STOPPED = 0;
+	NRF_SAADC->ENABLE = 0;
 
 	gpio_pin_set_dt(&osc_en, 0);
 	gpio_pin_set_dt(&btn_com, 1);
@@ -169,6 +181,10 @@ void sp1_board_prepare_system_off(void)
 	gpio_pin_set_dt(&tas_rst, 1);
 	gpio_pin_set_dt(&emmc_vccq, 0);
 	gpio_pin_set_dt(&bt_rst, 1);
+	sp1_board_bt_csn(false);
+	// controller rts and tx, a recovery cut short may still drive them
+	nrf_gpio_cfg_default(NRF_GPIO_PIN_MAP(1, 1));
+	nrf_gpio_cfg_default(NRF_GPIO_PIN_MAP(1, 2));
 
 	nrf_gpio_cfg_sense_input(NRF_GPIO_PIN_MAP(0, 27),
 				 NRF_GPIO_PIN_PULLUP,
@@ -230,7 +246,12 @@ static const uint32_t saadc_pselp[7] = {
 };
 
 static const sp1_ui_ops_t *g_ops;
-static int16_t g_raw_adc[7] __aligned(4);
+static int16_t g_raw_adc[7];
+static int16_t g_adc_dma[8] __aligned(4);
+static bool g_adc_busy;
+
+// audio owns ppi channels 0 and 1
+#define SP1_ADC_PPI_CH 2U
 static sp1_btn_state_t g_btn;
 static sp1_fader_t g_faders[4];
 static bool g_fader_caught[4];
@@ -311,31 +332,59 @@ static void saadc_hw_init(void)
 	NRF_SAADC->CH[6].CONFIG = batt_cfg;
 	NRF_SAADC->CH[7].PSELP = SAADC_CH_PSELP_PSELP_NC;
 	NRF_SAADC->CH[7].PSELN = SAADC_CH_PSELN_PSELN_NC;
+	NRF_PPI->CH[SP1_ADC_PPI_CH].EEP = (uint32_t)&NRF_SAADC->EVENTS_STARTED;
+	NRF_PPI->CH[SP1_ADC_PPI_CH].TEP = (uint32_t)&NRF_SAADC->TASKS_SAMPLE;
+	NRF_PPI->CHENSET = 1UL << SP1_ADC_PPI_CH;
 }
 
-static bool read_all_adc(void)
+// polled scan avoids nrfx_saadc irq hang under 1 khz usb sof, ppi samples once started
+static void adc_start(void)
 {
-	// polled scan avoids nrfx_saadc irq hang under 1 khz usb sof
 	NRF_SAADC->ENABLE = 1U;
 	NRF_SAADC->EVENTS_STARTED = 0U;
 	NRF_SAADC->EVENTS_END = 0U;
 	NRF_SAADC->EVENTS_STOPPED = 0U;
-	NRF_SAADC->RESULT.PTR = (uint32_t)(uintptr_t)g_raw_adc;
+	NRF_SAADC->RESULT.PTR = (uint32_t)(uintptr_t)g_adc_dma;
 	NRF_SAADC->RESULT.MAXCNT = 7U;
-
-	bool complete = false;
 	NRF_SAADC->TASKS_START = 1U;
-	if (saadc_wait_event(&NRF_SAADC->EVENTS_STARTED, 1000U)) {
-		NRF_SAADC->TASKS_SAMPLE = 1U;
-		complete = saadc_wait_event(&NRF_SAADC->EVENTS_END, 2000U) && NRF_SAADC->RESULT.AMOUNT == 7U;
-	}
+	g_adc_busy = true;
+}
+
+// true when a whole scan landed, the scan has ended or overrun so stopped follows within cycles
+static bool adc_finish(void)
+{
+	bool complete = NRF_SAADC->EVENTS_END && NRF_SAADC->RESULT.AMOUNT == 7U;
+
 	NRF_SAADC->TASKS_STOP = 1U;
-	bool stopped = saadc_wait_event(&NRF_SAADC->EVENTS_STOPPED, 1000U);
+	for (int n = 0; n < 1000 && !NRF_SAADC->EVENTS_STOPPED; n++) {
+	}
+	bool stopped = NRF_SAADC->EVENTS_STOPPED != 0U;
+
 	NRF_SAADC->EVENTS_STARTED = 0U;
 	NRF_SAADC->EVENTS_END = 0U;
 	NRF_SAADC->EVENTS_STOPPED = 0U;
 	NRF_SAADC->ENABLE = 0U;
-	return complete && stopped;
+	g_adc_busy = false;
+	if (!complete || !stopped) return false;
+	memcpy(g_raw_adc, g_adc_dma, sizeof(g_raw_adc));
+	return true;
+}
+
+// collect the scan started by the last poll, then start the next one
+static bool adc_poll(void)
+{
+	bool fresh = g_adc_busy && adc_finish();
+
+	adc_start();
+	return fresh;
+}
+
+static bool read_all_adc(void)
+{
+	if (g_adc_busy) (void)adc_finish();
+	adc_start();
+	(void)saadc_wait_event(&NRF_SAADC->EVENTS_END, 3000U);
+	return adc_finish();
 }
 
 bool sp1_board_l1_high(void)
@@ -394,8 +443,13 @@ static void update_leds(uint32_t now_ms)
 	static sp1_bt_led_t bt_led;
 	uint8_t side[4];
 	bool show_bt = g_ops->bt_state && sp1_led_bt(&bt_led, g_ops->bt_state(), now_ms, side);
-	if (g_btn.off_hold_ms >= 1000U) {
-		uint32_t stage = (g_btn.off_hold_ms - 1000U) / 1000U;
+	if (g_ops->phone_pairing && g_ops->phone_pairing() && !(g_ops->bt_state && cybt_searching(g_ops->bt_state()))) {
+		sp1_led_compute_bt_sweep(side, now_ms);
+		show_bt = true;
+	}
+	// a t4 tap toggles the faders, so the countdown waits a quarter of the hold, then p1..p4 drop in four even steps
+	if (g_btn.off_hold_ms >= SP1_BTN_OFF_MS / 4U) {
+		uint32_t stage = (g_btn.off_hold_ms - SP1_BTN_OFF_MS / 4U) * 4U / (SP1_BTN_OFF_MS - SP1_BTN_OFF_MS / 4U);
 
 		if (stage < 3U) {
 			for (uint8_t i = 0U; i < 4U; i++) {
@@ -435,7 +489,7 @@ static void update_leds(uint32_t now_ms)
 		for (uint8_t i = 0; i < 4; ++i) sp1_led_set((uint8_t)(4U + i), side[i]);
 		return;
 	}
-	if (!sp1_usb_is_streaming()) {
+	if (!g_ops->audio_live || !g_ops->audio_live()) {
 		// dark while playing, battery bar when idle
 		int raw = g_raw_adc[6];
 		int lit = 1;
@@ -571,6 +625,7 @@ int sp1_ui_init(const sp1_ui_ops_t *ops)
 	g_vol_tap_dir = 0.0f;
 	sp1_btn_init(&g_btn);
 	saadc_hw_init();
+	adc_start();
 	return 0;
 }
 
@@ -601,10 +656,16 @@ void sp1_ui_flash_top_all(uint32_t now_ms)
 	g_top_start_ms = now_ms;
 }
 
+void sp1_ui_alert(uint32_t now_ms)
+{
+	g_top_mode = SP1_TOP_ALERT;
+	g_top_start_ms = now_ms;
+}
+
 void sp1_ui_poll(uint32_t now_ms)
 {
 	uint32_t ev = 0U;
-	if (read_all_adc()) {
+	if (adc_poll()) {
 		g_adc_fail = 0U;
 		ev = sp1_btn_step(&g_btn, g_raw_adc[0], g_raw_adc[1], sp1_board_fn_pressed(), now_ms);
 	} else {
@@ -666,6 +727,9 @@ void sp1_ui_poll(uint32_t now_ms)
 		if ((ev & SP1_BTN_USB_MODE) != 0U && g_ops->on_cycle_usb_mode) {
 			g_ops->on_cycle_usb_mode();
 		}
+		if ((ev & SP1_BTN_INPUT) != 0U && g_ops->on_input) g_ops->on_input();
+		if ((ev & SP1_BTN_OUTPUT) != 0U && g_ops->on_output) g_ops->on_output();
+		if ((ev & SP1_BTN_PAIR_PHONE) != 0U && g_ops->on_pair_phone) g_ops->on_pair_phone();
 		if ((ev & SP1_BTN_DYSON_ANC) != 0U && g_ops->on_dyson_anc) {
 			g_ops->on_dyson_anc();
 		}

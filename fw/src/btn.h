@@ -47,12 +47,17 @@ typedef enum {
 	SP1_BTN_SCRUB_END      = 1U << 17,
 	SP1_BTN_PAIR           = 1U << 18,
 	SP1_BTN_USB_MODE       = 1U << 19,
+	SP1_BTN_INPUT          = 1U << 20,
+	SP1_BTN_OUTPUT         = 1U << 21,
+	SP1_BTN_PAIR_PHONE     = 1U << 22,
 } sp1_btn_evt_t;
 
 #define SP1_LED_HALF_PCT       32U
 #define SP1_LED_ACTIVE_PCT     100U
 #define SP1_LED_FLASH_MS       360U
 #define SP1_LED_FLASH_HALF_MS  90U
+#define SP1_LED_ALERT_MS       900U
+#define SP1_LED_ALERT_HALF_MS  150U
 #define SP1_PRESET_OVERLAY_MS  1800U
 
 typedef enum {
@@ -61,6 +66,7 @@ typedef enum {
 	SP1_TOP_BAR,
 	SP1_TOP_SELECT,
 	SP1_TOP_FLASH,
+	SP1_TOP_ALERT,
 } sp1_top_mode_t;
 
 typedef struct {
@@ -167,9 +173,12 @@ static inline void sp1_led_compute_top(uint8_t out[4], sp1_top_mode_t mode,
 			out[bar_count - 1U] = SP1_LED_ACTIVE_PCT;
 		}
 		break;
+	case SP1_TOP_ALERT:
 	case SP1_TOP_FLASH: {
-		bool on = (flash_elapsed_ms < SP1_LED_FLASH_MS) &&
-			  (((flash_elapsed_ms / SP1_LED_FLASH_HALF_MS) & 1U) == 0U);
+		const bool alert = mode == SP1_TOP_ALERT;
+		const uint32_t half = alert ? SP1_LED_ALERT_HALF_MS : SP1_LED_FLASH_HALF_MS;
+		bool on = (flash_elapsed_ms < (alert ? SP1_LED_ALERT_MS : SP1_LED_FLASH_MS)) &&
+			  (((flash_elapsed_ms / half) & 1U) == 0U);
 		uint8_t duty = on ? SP1_LED_ACTIVE_PCT : 0U;
 
 		out[0] = out[1] = out[2] = out[3] = duty;
@@ -197,7 +206,7 @@ static inline uint8_t sp1_side_bar_pick(bool vol_active, uint32_t vol_stamp_ms,
 	return 0U;
 }
 
-#define SP1_BTN_OFF_MS         5000U
+#define SP1_BTN_OFF_MS         3000U
 #define SP1_BTN_DFU_MS         3000U
 #define SP1_SCRUB_MS           350U
 // function doubles as modifier; reserve longer window for chords
@@ -220,7 +229,8 @@ static inline bool sp1_repeat_due(uint32_t now, uint32_t start, uint32_t *next)
 
 static inline sp1_top_mode_t sp1_overlay_mode(sp1_top_mode_t mode, uint32_t elapsed_ms)
 {
-	uint32_t duration = mode == SP1_TOP_FLASH ? SP1_LED_FLASH_MS : SP1_PRESET_OVERLAY_MS;
+	uint32_t duration = mode == SP1_TOP_FLASH ? SP1_LED_FLASH_MS :
+			    mode == SP1_TOP_ALERT ? SP1_LED_ALERT_MS : SP1_PRESET_OVERLAY_MS;
 	return elapsed_ms < duration ? mode : SP1_TOP_STEADY;
 }
 
@@ -231,6 +241,8 @@ typedef struct {
 	uint8_t l2_cnt;
 	sp1_l2_btn_t vol_held;
 	uint32_t since, off_hold_ms;
+	sp1_l2_btn_t side;     // next or prev went down under fn
+	uint32_t side_since;
 	bool armed, fn_prev, locked, fired, scrubbing, chord_fired;
 } sp1_btn_state_t;
 
@@ -380,7 +392,23 @@ static inline uint32_t sp1_btn_step(sp1_btn_state_t *st, int16_t raw_l1, int16_t
 	st->fn_prev = fn;
 	st->l1_prev = l1;
 
+	// fn with next or prev acts on release so the long press can still take over
+	if (st->side != SP1_L2_NONE) {
+		if (l1) {
+			st->side = SP1_L2_NONE;
+		} else if (l2 != st->side) {
+			if (l2 == SP1_L2_NONE) ev |= st->side == SP1_L2_NEXT ? SP1_BTN_INPUT : SP1_BTN_OUTPUT;
+			st->side = SP1_L2_NONE;
+		} else if (l2 == SP1_L2_NEXT && fn && l2_raw == l2 && now_ms - st->side_since >= SP1_PAIR_MS) {
+			ev |= SP1_BTN_PAIR_PHONE;
+			st->side = SP1_L2_NONE;
+		}
+	}
 	if (l2 != st->l2_prev) {
+		if (fn && !l1 && st->l2_prev == SP1_L2_NONE && (l2 == SP1_L2_NEXT || l2 == SP1_L2_PREV)) {
+			st->side = l2;
+			st->side_since = now_ms;
+		}
 		if (st->vol_held != SP1_L2_NONE) {
 			st->vol_held = SP1_L2_NONE;
 			ev |= SP1_BTN_VOL_REL;

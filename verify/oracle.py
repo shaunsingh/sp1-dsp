@@ -90,7 +90,7 @@ def build_and_load_lib() -> tuple[ctypes.CDLL, int]:
         os.environ.get("CC", "clang"), "-std=c11", "-ffp-contract=off", "-Wall", "-Wextra", "-Werror", "-Wpedantic", "-Wconversion",
         "-O2", "-shared", "-fPIC",
         "-Idsp",
-        "dsp/peq.c", "dsp/loudness.c", "dsp/codec.c", "dsp/asrc.c",
+        "dsp/peq.c", "dsp/ahead.c", "dsp/loudness.c", "dsp/codec.c", "dsp/asrc.c",
         "-lm", "-o", str(so_path),
     ]
     subprocess.run(cmd, cwd=ROOT, check=True)
@@ -543,6 +543,10 @@ def verify_asrc(lib: ctypes.CDLL, pipe_size: int) -> Dict[str, Any]:
     n_idx = np.arange(len(h_inter), dtype=np.float64)
     pb_mags = np.array([20.0 * math.log10(abs(np.sum(h_inter * np.exp(-1j * 2 * math.pi * f / (FS * 128.0) * n_idx))) / 128.0) for f in pb_freqs])
     sb_mags = np.array([20.0 * math.log10(abs(np.sum(h_inter * np.exp(-1j * 2 * math.pi * f / (FS * 128.0) * n_idx))) / 128.0) for f in sb_freqs])
+    dense_mags = 20.0 * np.log10(np.abs(np.fft.rfft(h_inter, n=6144000 // 100)[280:471]) / 128.0)
+    dense_worst_idx = int(np.argmax(dense_mags))
+    dense_worst_db = float(dense_mags[dense_worst_idx])
+    dense_worst_hz = float((280 + dense_worst_idx) * 100)
     passband_ripple_db = float(np.max(np.abs(pb_mags)))
     worst_alias_db = float(np.max(sb_mags))
 
@@ -567,6 +571,8 @@ def verify_asrc(lib: ctypes.CDLL, pipe_size: int) -> Dict[str, Any]:
         "worst_thdn_db": round(worst_thdn_db, 2),
         "passband_ripple_20_20k_db": round(passband_ripple_db, 4),
         "worst_alias_28k_47k_db": round(worst_alias_db, 2),
+        "dense_alias_28k_47k_db": round(dense_worst_db, 2),
+        "dense_alias_28k_47k_hz": int(dense_worst_hz),
         "c_runtime_gains_500ppm": rms_gains,
     }
 

@@ -16,11 +16,41 @@ PRESETS = [('dyson-neutral', 'IEF Neutral 2023'), ('dyson-harman', 'Harman OE 20
 
 
 def render(presets):
+    kind_fn = {'LOW_SHELF': 'ls', 'PEAKING': 'pk', 'HIGH_SHELF': 'hs', 'LOW_PASS': 'lp', 'HIGH_PASS': 'hp'}
     blocks = []
-    for (key, label), preamp, bands in presets:
-        rows = [f'SP1_PRESET_BAND({kind}, {hz:.0f}, {gain:.8f}, {q:.8f})' for kind, hz, gain, q in bands]
-        blocks.append('\n'.join([f'SP1_PRESET_BEGIN("{key}", "{label}", {preamp})', *rows, 'SP1_PRESET_END()']))
-    return '\n\n'.join(blocks) + '\n'
+    for (key, _label), preamp, bands in presets:
+        rows = [f'         ({kind_fn[kind]} {hz:.0f} {gain:.8g} {q:.8g})' for kind, hz, gain, q in bands]
+        head = f'   :{key}\n   (peq {preamp} [' + rows[0].lstrip()
+        tail = rows[-1] + '])' if len(rows) > 1 else ''
+        mid = rows[1:-1] if len(rows) > 1 else []
+        if len(rows) == 1:
+            blocks.append(head + '])')
+        else:
+            blocks.append('\n'.join([head, *mid, tail]))
+    return '(local presets\n  {\n' + '\n\n'.join(blocks) + '\n  })\n'
+
+
+def replace_presets_block(old, rendered):
+    start = old.find('(local presets')
+    if start < 0:
+        raise ValueError('could not locate (local presets ...) block in target file')
+    depth = 0
+    in_comment = False
+    for i in range(start, len(old)):
+        ch = old[i]
+        if in_comment:
+            if ch == '\n':
+                in_comment = False
+        elif ch == ';':
+            in_comment = True
+        elif ch == '(':
+            depth += 1
+        elif ch == ')':
+            depth -= 1
+            if depth == 0:
+                end = i + 1
+                return old[:start] + rendered.rstrip('\n') + old[end:]
+    raise ValueError('unterminated (local presets ...) block in target file')
 
 
 f = np.geomspace(20, 20000, 481)
@@ -37,10 +67,10 @@ def curve(root, pattern, **kwargs):
 
 
 def main():
-    parser = argparse.ArgumentParser(description='Fit the factory presets, dsp/data/presets.h and cli/build.rs read the .def')
+    parser = argparse.ArgumentParser(description='Fit the user PEQ presets as idiomatic Fennel for sp.fnl')
     parser.add_argument('root', type=Path, help='directory with the zone, harman, JM and pref curves')
     parser.add_argument('oe', help='file pattern of the over-ear neutral curve inside root')
-    parser.add_argument('--presets', type=Path, default=REPO / 'dsp/data/presets.def')
+    parser.add_argument('--presets', type=Path, default=REPO / 'sp.fnl')
     parser.add_argument('--response', type=Path, default=REPO / 'verify/response.csv')
     args = parser.parse_args()
     root = args.root
@@ -103,8 +133,12 @@ def main():
 
     for q, db, rms, ratio in fits:
         assert ratio <= 2 and rms < 1.5 and db.max() <= 6 and abs(levels(db)).max() < .24
-    args.presets.write_text(render([
-        (name, PREAMP_DB, [(kinds[t], *row) for t, row in zip(types, q)]) for name, (q, *_) in zip(PRESETS, fits)]))
+    rendered = render([
+        (name, PREAMP_DB, [(kinds[t], *row) for t, row in zip(types, q)]) for name, (q, *_) in zip(PRESETS, fits)])
+    if args.presets.exists():
+        args.presets.write_text(replace_presets_block(args.presets.read_text(), rendered))
+    else:
+        args.presets.write_text(rendered)
     np.savetxt(args.response, np.array(list(cols.values())).T, header=','.join(cols), delimiter=',', comments='', fmt='%.8f')
 
 

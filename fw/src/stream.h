@@ -27,7 +27,7 @@ typedef struct {
     _Alignas(4) uint8_t packed[SP1_RING_FRAMES * 18];
     float lr[2 * SP1_PULL];
     int32_t ring[2 * (SP1_RING_FRAMES + SP1_ASRC_TAPS + SP1_PULL)];
-    unsigned ready;
+    unsigned ready, rot;
     uint32_t hold[8];
 } sp1_stream_t;
 
@@ -74,11 +74,13 @@ static inline uint32_t sp1_stage_bed(sp1_stream_t *s, sp1_bed_t *bed, unsigned r
     unsigned stride = sp1_stride(bed->channels);
     unsigned n = SP1_RING_FRAMES - pos;
     if (n > frames) n = frames;
-    bool need_scan = false;
+    // fading channels every block, one held channel per block keeps the rest fresh
+    if (++s->rot >= bed->channels) s->rot = 0;
+    uint32_t scan = 1U << s->rot;
     for (unsigned ch = 0; ch < bed->channels; ++ch) {
-        if (s->hold[ch] <= 80000U) { need_scan = true; break; }
+        if (s->hold[ch] <= 80000U) scan |= 1U << ch;
     }
-    bed->skip_scan = !need_scan;
+    bed->scan = scan;
     bed->activity = 0;
     SP1_ICODE(sp1_bed_process)(bed, s->packed + pos * stride, n * stride, s->lr, n);
     if (n < frames) SP1_ICODE(sp1_bed_process)(bed, s->packed, (frames - n) * stride,
@@ -96,12 +98,8 @@ static inline uint32_t sp1_stage_bed(sp1_stream_t *s, sp1_bed_t *bed, unsigned r
     s->ready = avail;
     uint32_t mask = 0;
     for (unsigned ch = 0; ch < bed->channels; ++ch) {
-        if (need_scan) {
-            if (bed->activity & (1U << ch)) s->hold[ch] = 96000;
-            else s->hold[ch] = s->hold[ch] > frames ? s->hold[ch] - frames : 0;
-        } else {
-            s->hold[ch] = s->hold[ch] > frames ? s->hold[ch] - frames : 0;
-        }
+        if (bed->activity & (1U << ch)) s->hold[ch] = 96000;
+        else s->hold[ch] = s->hold[ch] > frames ? s->hold[ch] - frames : 0;
         if (s->hold[ch]) mask |= 1U << ch;
     }
     return mask;

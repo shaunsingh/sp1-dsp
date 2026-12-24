@@ -1,6 +1,7 @@
 #include "../fw/src/headroom.h"
 #include "../fw/src/stream.h"
 #include "rate.h"
+#include "testpresets.h"
 #include <assert.h>
 #include <math.h>
 #include <stdio.h>
@@ -35,7 +36,7 @@ static double check(int ppm, int hz, unsigned mode, unsigned slot)
     sp1_dsp_init(&p);
     sp1_asrc_reset(&p);
     sp1_peq_prepared_t bank;
-    sp1_prepare_profile(&g_sp1_default_presets[slot], &bank);
+    sp1_prepare_profile(&g_sp1_test_presets[slot], &bank);
     sp1_dsp_apply_peq_profile(&p, &bank);
     sp1_dsp_set_tone_db(&p, 1, 3);
     sp1_spatial_state_t space;

@@ -8,11 +8,13 @@
 
 #define CYBT_PKT_WICED_HCI         0x19U
 #define CYBT_HDR_LEN               5u
-#define CYBT_MAX_PAYLOAD           256u
-#define CYBT_MAX_WIRE_LEN          1024u
+// the longest compressed audio frame of the v2 controller
+#define CYBT_MAX_PAYLOAD           1550u
+#define CYBT_MAX_WIRE_LEN          CYBT_MAX_PAYLOAD
 #define CYBT_MAX_BOND_LEN          160U
 #define CYBT_MAX_NAME_LEN          32U
 #define CYBT_MAX_SCAN_RESULTS      8U
+#define CYBT_PEER_LEN              24U
 
 static inline uint16_t cybt_rd16(const uint8_t *p)
 {
@@ -79,6 +81,7 @@ typedef struct {
 	uint32_t cod;
 	int8_t rssi;
 	bool is_audio_sink;
+	bool zone;      // control service or product name of a dyson headset
 	char name[CYBT_MAX_NAME_LEN];
 } cybt_device_t;
 
@@ -120,8 +123,19 @@ typedef struct {
 	uint8_t scan_count;
 	cybt_device_t scan_results[CYBT_MAX_SCAN_RESULTS];
 	uint8_t peer_bda[6];
-	cybt_parser_t parser;
+	bool v2;                // our controller image runs, it also takes a phone and lists addresses msb first
+	struct {
+		bool linked, streaming;
+		uint8_t codec, bda[6];
+		uint16_t handle;
+	} phone;
+	// v2 bonds as slot, address, key, key type, headset first
+	uint8_t peer[2][CYBT_PEER_LEN];
+	uint8_t peer_ok, peer_dirty;
 } cybt_ctx_t;
+
+#define CYBT_PEER_HEADSET 0U
+#define CYBT_PEER_PHONE   1U
 
 // portable encoder, parser and state machine
 void cybt_core_init(cybt_ctx_t *ctx);
@@ -144,6 +158,14 @@ void cybt_parser_feed(cybt_parser_t *p, const uint8_t *data, size_t len,
 void cybt_core_handle_frame(cybt_ctx_t *ctx, const cybt_frame_t *frame);
 bool cybt_core_parse_inquiry_result(const cybt_frame_t *frame, cybt_device_t *out);
 bool cybt_device_is_audio_sink(const cybt_device_t *dev);
+// 0 not a headset, then any sink, a dyson headset, the bonded headset
+unsigned cybt_sink_rank(const cybt_device_t *dev, const uint8_t *bonded);
+int cybt_best_sink(const cybt_ctx_t *ctx);
+// same order, but only devices of an audio class and none of the n addresses in skip
+int cybt_next_sink(const cybt_ctx_t *ctx, const uint8_t *skip, uint8_t n);
+// address of the bonded headset in the byte order the running controller wants, or null
+const uint8_t *cybt_headset(const cybt_ctx_t *ctx);
+bool cybt_peer_load(cybt_ctx_t *ctx, uint8_t slot, const uint8_t rec[CYBT_PEER_LEN]);
 const char *cybt_state_name(cybt_state_t st);
 
 #endif

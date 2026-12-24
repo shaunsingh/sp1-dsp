@@ -34,8 +34,15 @@ sp1_rx_result_t sp1_audio_usb_rx(const void *data, uint32_t bytes);
 unsigned sp1_audio_channels(void);
 uint32_t sp1_audio_activity(void);
 float sp1_audio_reserve_db(void);
+// decoded phone audio instead of usb, crossed over with a short fade
+void sp1_audio_set_input(bool bt);
 
+// sp1_output_mode_t of the live output, speaker and bt change the chain
+void sp1_audio_set_route(uint8_t route);
 void sp1_audio_set_spatial_mode(sp1_spatial_mode_t mode);
+// drops the room while a phone codec needs the time, the chosen mode comes back by itself
+void sp1_audio_hold_spatial(bool hold);
+bool sp1_audio_spatial_held(void);
 void sp1_audio_set_spatial_strength(float strength);
 sp1_spatial_mode_t sp1_audio_get_spatial_mode(void);
 const char *sp1_spatial_mode_name(sp1_spatial_mode_t mode);
@@ -66,9 +73,16 @@ uint32_t sp1_audio_atmos_selftest_cycles(void);
 void sp1_audio_get_perf(sp1_perf_t *out);
 void sp1_audio_reset_perf(void);
 
+bool sp1_audio_set_match_floor(float floor_db, const sp1_peq_profile_t *active);
 void sp1_audio_set_peq_profile(const sp1_peq_profile_t *prof);
 void sp1_audio_set_bypass(bool bypass);
 void sp1_audio_set_digital_trim(float linear_gain);
+// linear sample peak the output never passes
+void sp1_audio_set_ceiling(float linear);
+// programme loudness follower, off by default
+void sp1_audio_set_adaptive(bool on);
+bool sp1_audio_get_adaptive(void);
+float sp1_audio_program_gain_db(void);
 void sp1_audio_set_tone_db(uint8_t idx, float gain_db);
 
 uint32_t sp1_audio_ring_fill(void);

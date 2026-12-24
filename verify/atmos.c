@@ -1,5 +1,5 @@
 /*
- * Tier 1 C11 Unit & ASan/UBSan Test Suite for SP-1 Atmos Binaural Renderer
+ * Tier 1 C11 Unit & ASan/UBSan Test Suite for SP1 Atmos Binaural Renderer
  */
 #include <assert.h>
 #include <math.h>
@@ -369,9 +369,57 @@ static void test_dual_target_and_pair_dist(void)
     printf("  [8] PASS: dual dolby/apple target, pair weights, and room_scale [0.167..2.40]\n");
 }
 
+static void put24(uint8_t *p, int32_t v)
+{
+    p[0] = (uint8_t)(v & 0xff);
+    p[1] = (uint8_t)((v >> 8) & 0xff);
+    p[2] = (uint8_t)((v >> 16) & 0xff);
+}
+
+// silent pairs on 24-bit beds are skipped, the output must match a renderer that never skips
+static void test_i24_quiet_pairs(void)
+{
+    enum { FRAMES = 6144, CHUNK = 64 };
+    static uint8_t pcm[FRAMES * 8U * 3U];
+    static float out_a[FRAMES * 2U], out_b[FRAMES * 2U];
+    const unsigned chans[2] = { 6U, 8U };
+    const sp1_atmos_layout_t lays[2] = { SP1_LAYOUT_5_1, SP1_LAYOUT_5_1_2 };
+    for (unsigned k = 0; k < 2U; ++k) {
+        const unsigned ch = chans[k];
+        memset(pcm, 0, sizeof(pcm));
+        for (size_t i = 0; i < FRAMES; ++i) {
+            // the side pair and the heights play only in short bursts
+            const bool burst = (i >= 1024U && i < 1536U) || (i >= 4608U && i < 5120U);
+            for (unsigned c = 0; c < ch; ++c) {
+                if (c >= 4U && !burst) continue;
+                double v = 0.2 * sin(2.0 * 3.14159265358979 * (180.0 + 97.0 * c) * (double)i / 48000.0);
+                put24(pcm + 3U * (i * ch + c), (int32_t)lrint(v * 8388607.0));
+            }
+        }
+        sp1_atmos_state_t a, b;
+        sp1_atmos_init(&a);
+        sp1_atmos_init(&b);
+        sp1_atmos_set_layout(&a, lays[k]);
+        sp1_atmos_set_layout(&b, lays[k]);
+        sp1_atmos_set_mode(&a, SP1_ATMOS_MID);
+        sp1_atmos_set_mode(&b, SP1_ATMOS_MID);
+        unsigned skipped = 0U;
+        for (size_t pos = 0; pos < FRAMES; pos += CHUNK) {
+            if (((a.quiet_mask >> 4) & 0x0FU) == 0x0FU) ++skipped;
+            b.quiet_mask = 0U;
+            sp1_atmos_process_i24_to_stereo(&a, pcm + 3U * pos * ch, ch, out_a + 2U * pos, CHUNK);
+            sp1_atmos_process_i24_to_stereo(&b, pcm + 3U * pos * ch, ch, out_b + 2U * pos, CHUNK);
+        }
+        assert(skipped > 0U);
+        for (size_t i = 0; i < FRAMES * 2U; ++i) assert(out_a[i] == out_b[i]);
+        printf("  [9] %u ch: side pair skipped for %u chunks, output identical\n", ch, skipped);
+    }
+    printf("  [9] PASS: 24-bit quiet pair skip is bit-exact\n");
+}
+
 int main(void)
 {
-    printf("=== Tier 1: SP-1 Atmos Binaural C11 Unit & Sanitizer Suite ===\n");
+    printf("=== Tier 1: SP1 Atmos Binaural C11 Unit & Sanitizer Suite ===\n");
     test_state_size_and_null_guards();
     test_channel_isolation();
     test_i16_vs_f32_equivalence();
@@ -381,6 +429,7 @@ int main(void)
     test_history_reset();
     test_lfe_gain();
     test_dual_target_and_pair_dist();
-    printf("=== ALL 8 / 8 C UNIT TESTS PASS ===\n");
+    test_i24_quiet_pairs();
+    printf("=== ALL 9 / 9 C UNIT TESTS PASS ===\n");
     return 0;
 }

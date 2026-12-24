@@ -10,6 +10,8 @@ void sp1_board_osc_enable(bool on);
 void sp1_board_cs42_reset(bool assert);
 void sp1_board_tas_reset(bool assert);
 void sp1_board_bt_reset(bool assert);
+// drive high to deselect flash, otherwise leave the pin floating
+void sp1_board_bt_csn(bool high);
 void sp1_board_btn_supply(bool on);
 void sp1_board_codecs_kill(void);
 void sp1_board_prepare_system_off(void);
@@ -41,9 +43,14 @@ typedef struct {
 	void (*on_dyson_fan)(void);
 	void (*on_cycle_usb_mode)(void);
 	void (*on_pair)(void);
+	void (*on_input)(void);
+	void (*on_output)(void);
+	void (*on_pair_phone)(void);
 	void (*on_fader_change)(uint8_t fader_idx, float val);
 	void (*on_dfu)(void);
 	void (*on_system_off)(void);
+	bool (*audio_live)(void);
+	bool (*phone_pairing)(void);
 	bool (*get_bypass)(void);
 	uint8_t (*get_slot)(void);
 	uint8_t (*get_spatial_level)(void);
@@ -58,6 +65,8 @@ void sp1_ui_notify_volume(uint32_t now_ms);
 void sp1_ui_show_top_bar(uint8_t count, uint32_t now_ms);
 void sp1_ui_show_top_select(uint8_t idx, uint32_t now_ms);
 void sp1_ui_flash_top_all(uint32_t now_ms);
+// three slow blinks, the bluetooth controller image is missing or refused
+void sp1_ui_alert(uint32_t now_ms);
 void sp1_ui_get_raw_adc(int16_t out[7]);
 
 #endif

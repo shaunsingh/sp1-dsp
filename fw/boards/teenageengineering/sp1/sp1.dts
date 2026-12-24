@@ -1,11 +1,11 @@
 /*
- * Teenage Engineering SP-1 (nRF52840) — Audited USB-C DAC Devicetree
+ * Teenage Engineering SP1 (nRF52840) — Audited USB-C DAC Devicetree
  *
  * Non-negotiable flash layout:
  *   0x00000..0x1FFFF : Stock TE bootloader (read-only, untouchable)
  *   0x20000..0xDCFFF : slot0_partition (application firmware, max 756 KB)
  *   0xDD000..0xDEFFF : storage_partition (8 KB NVS: 4 PEQ slots + prefs + cal)
- *   0xDF000..0xFEFFF : reserved_hi_partition (unused slot0 tail)
+ *   0xDF000..0xFEFFF : reserved_hi_partition (Bluetooth controller image)
  *   0xFF000..0xFFFFF : bootloader_magic (read-only — NEVER WRITE!)
  */
 
@@ -18,7 +18,7 @@
 #include "sp1-pinctrl.dtsi"
 
 / {
-	model = "Teenage Engineering SP-1 DAC";
+	model = "Teenage Engineering SP1 DAC";
 	compatible = "teenageengineering,sp1";
 
 	chosen {
@@ -63,6 +63,7 @@
 		emmc-rst-gpios  = <&gpio1 8 GPIO_ACTIVE_LOW>;
 		/* CYBT-353027 Bluetooth module held in reset */
 		bt-rst-gpios    = <&gpio0 10 GPIO_ACTIVE_LOW>;
+		bt-csn-gpios    = <&gpio1 5 GPIO_ACTIVE_HIGH>;
 	};
 };
 
@@ -156,7 +157,6 @@ zephyr_udc0: &usbd {
 		reserved_hi_partition: partition@df000 {
 			label = "reserved-hi";
 			reg = <0x000df000 0x00020000>;
-			read-only;
 		};
 
 		reserved_magic_partition: partition@ff000 {

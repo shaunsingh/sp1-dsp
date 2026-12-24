@@ -308,14 +308,12 @@ wp_proto_state_t *sp1_walkplay_hid_state(void)
 #if defined(CONFIG_SP1_USB_IDENTITY_PROTOCOL_MAX)
 #define SP1_USB_VID     0x3302U
 #define SP1_USB_PID     0x43CCU
-#define SP1_USB_MFR     "CrinEar"
-#define SP1_USB_PRODUCT "Protocol Max"
 #else
 #define SP1_USB_VID     0x1209U
 #define SP1_USB_PID     0x5350U
-#define SP1_USB_MFR     "SP-1 Community"
-#define SP1_USB_PRODUCT "SP-1 DAC"
 #endif
+#define SP1_USB_MFR     "SP1 Community"
+#define SP1_USB_PRODUCT "SP1"
 
 // 100 ma bus cap for mobile hosts
 #define SP1_USB_MAX_POWER_2MA 50U

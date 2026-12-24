@@ -1,7 +1,20 @@
 mainmenu "spfw"
 
 config SP1_USB_IDENTITY_PROTOCOL_MAX
-	bool "advertise protocol max usb identity (0x3302:0x43cc)"
+	bool "advertise SP1 webhid usb identity (0x3302:0x43cc)"
 	default y
+
+config SP1_BT_SINK
+	bool "take bluetooth audio from a phone"
+	default y
+	help
+	  needs the controller image uploaded once with spcli bt load-hcd
+
+config SP1_BT_AAC
+	bool "aac next to sbc"
+	depends on SP1_BT_SINK
+	default y
+	help
+	  links the helix fixed point decoder, see LICENSES/ for its terms
 
 source "Kconfig.zephyr"

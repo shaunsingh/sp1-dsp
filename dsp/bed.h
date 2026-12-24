@@ -11,7 +11,7 @@ typedef struct {
     sp1_atmos_state_t renderer;
     unsigned channels, bytes;
     uint32_t activity;
-    bool skip_scan;
+    uint32_t scan; // channels to scan for activity
     _Alignas(4) int16_t pcm16[SP1_ATMOS_BLOCK_FRAMES * SP1_ATMOS_MAX_CHANNELS];
 } sp1_bed_t;
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Read-only USB probe for a stock SP-1."""
+"""Read-only USB probe for a stock SP1."""
 import glob
 from pathlib import Path
 import sys
@@ -29,13 +29,13 @@ def scan_serial_ports():
 
 
 def main():
-    print("SP-1 Read-Only USB Probe (ZERO writes)")
+    print("SP1 Read-Only USB Probe (ZERO writes)")
     hits = scan_sysfs_usb()
     if hits:
         for bus, vid, pid, mfr, prod, ser in hits:
             print(f"  USB match [{bus}]: {vid:04X}:{pid:04X} mfr={mfr!r} prod={prod!r} serial={ser!r}")
     else:
-        print("  No SP-1 (2367:1701) or Protocol Max (3302:43CC) found via sysfs.")
+        print("  No SP1 (2367:1701) or SP1 WebHID (3302:43CC) found via sysfs.")
 
     ports = scan_serial_ports()
     if ports:

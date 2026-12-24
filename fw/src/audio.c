@@ -1,6 +1,9 @@
 #include "audio.h"
+#include "ahead.h"
+#include "btdecode.h"
 #include "controls.h"
 #include "guard.h"
+#include "nvs.h"
 #include "peq.h"
 #include "safety.h"
 
@@ -38,6 +41,10 @@ static uint32_t timestamp(unsigned channel)
 #define SP1_BLOCK_BYTES       (SP1_BLOCK_FRAMES * 2U * sizeof(int32_t))
 #define SP1_MAX_IN_PULL       (SP1_BLOCK_FRAMES + 4U)
 #define SP1_AUDIO_STACK_SIZE  8192U
+// 43 ms at the dither floor outlasts every filter tail once the 2.0 room is gone
+#define SP1_GATE_BLOCKS       32U
+// blocks down and up again when the input changes, 5.3 ms each way
+#define SP1_SWITCH_BLOCKS     4U
 // outranks the work queue (2) and main (4), usbd and udc_nrf at coop 8 still get in
 // at full load a slab block is always free and the wait below never blocks, sp1_guard_step covers that
 #define SP1_AUDIO_PRIO        K_PRIO_PREEMPT(0)
@@ -45,6 +52,8 @@ static uint32_t timestamp(unsigned channel)
 static const struct device *const g_i2s = DEVICE_DT_GET(DT_NODELABEL(i2s0));
 
 static struct sp1_dsp_pipeline g_dsp;
+static sp1_ahead_t g_ahead;
+static sp1_program_t g_program;
 static sp1_spatial_state_t g_spatial;
 static sp1_loudness_state_t g_loudness;
 static sp1_input_t g_input;
@@ -57,10 +66,12 @@ static sp1_perf_t g_perf;
 static sp1_dsp_pipeline_t g_design;
 static sp1_mailbox_t g_mailbox;
 static sp1_controls_t g_ctl;
+static float g_match_floor_db;
 static sp1_atmos_layout_t g_atmos_layout;
 static atomic_t g_wr_idx;
 static atomic_t g_rd_idx;
 static atomic_t g_streaming;
+static atomic_t g_want_bt;
 static atomic_t g_stream_gen;
 static atomic_t g_underruns;
 static atomic_t g_overruns;
@@ -73,6 +84,9 @@ static K_MUTEX_DEFINE(g_codec_lock);
 static bool g_restart_after_codec;
 static struct k_thread g_audio_thread;
 static bool g_started;
+static uint32_t g_profile_id;
+static bool g_hold_spatial;
+static uint32_t g_seed = 0x5EED1234U;
 
 static inline uint32_t dwt_now(void)
 {
@@ -108,12 +122,18 @@ static float atmos_room_scale_for(float strength)
 static void publish_controls(void)
 {
 	float peak = g_ctl.bank.global_bypass ? 0.0f : g_ctl.bank.peak_db;
-	float reserve = sp1_input_reserve(peak, &g_ctl.loud);
+	float base = sp1_input_reserve_with_floor(peak, g_match_floor_db, &g_ctl.loud);
+	float reserve = base + sp1_tone_reserve(sp1_dsp_get_tone_target_peak_db(&g_design), base, g_ctl.loud.volume_db);
 	if (reserve != g_ctl.reserve_db || !g_ctl.input_gain) {
 		g_ctl.reserve_db = reserve;
 		g_ctl.input_gain = powf(10.0f, -reserve * 0.05f);
 	}
+	// the choice stays with the listener, only what the audio thread gets is held back
+	const sp1_spatial_mode_t chosen = g_ctl.spatial;
+
+	if (g_hold_spatial) g_ctl.spatial = SP1_SPATIAL_OFF;
 	sp1_controls_publish(&g_mailbox, &g_ctl);
+	g_ctl.spatial = chosen;
 }
 
 // Cache the finite set of room coefficients before starting I2S
@@ -146,20 +166,20 @@ static void prepare_bed(void)
 
 static void clear_bed_history(void)
 {
-	memset((uint8_t *)&g_atmos + offsetof(sp1_atmos_state_t, bq_lfe), 0,
-	       sizeof(g_atmos) - offsetof(sp1_atmos_state_t, bq_lfe));
+	sp1_zero((uint8_t *)&g_atmos + offsetof(sp1_atmos_state_t, bq_lfe),
+		 sizeof(g_atmos) - offsetof(sp1_atmos_state_t, bq_lfe));
 }
 
-static void apply_bed(const sp1_controls_t *c)
+static void apply_bed(const sp1_controls_t *c, sp1_atmos_binaural_mode_t mode)
 {
-	unsigned i = c->mode;
-	if (g_atmos.mode != i || g_atmos.target != c->target) {
+	unsigned i = mode;
+	if (g_atmos.mode != mode || g_atmos.target != c->target) {
 		g_atmos.xfade_arm = true;
 		g_atmos.xfade_pos = 0;
 	}
-	if (g_atmos.mode != i) {
+	if (g_atmos.mode != mode) {
 		if (i == SP1_ATMOS_OFF) clear_bed_history();
-		g_atmos.mode = c->mode;
+		g_atmos.mode = mode;
 		g_atmos.fdn_g0 = g_room[i].g0;
 		g_atmos.fdn_g1 = g_room[i].g1;
 		g_atmos.fdn_g2 = g_room[i].g2;
@@ -181,29 +201,70 @@ static void apply_bed(const sp1_controls_t *c)
 
 static void apply_input_gain(void)
 {
-	if (g_input.db < g_input.held_db && sp1_input_fading(&g_dsp, &g_spatial, &g_loudness)) return;
+	const sp1_controls_t *c = &g_mailbox.slots[g_mailbox.read];
+	// a deferred profile still has the old bank playing, keep its headroom
+	if (g_input.db < g_input.held_db &&
+	    (g_profile_id != c->profile_id || sp1_input_fading(&g_dsp, &g_spatial, &g_loudness))) return;
 	g_input.held_db = g_input.db;
-	g_input.target = g_mailbox.slots[g_mailbox.read].input_gain;
+	g_input.target = c->input_gain * g_program.gain;
+}
+
+// a zero xorshift state never moves, so the dithered kernel keeps its knee and adds exact zeros
+static void set_dither(bool on)
+{
+	if (on == (g_dsp.rng_state != 0U)) return;
+	g_dsp.rng_state = on ? g_seed : 0U;
+	g_dsp.rng_prev = 0U;
+}
+
+// four bytes from the hardware rng, one per block, the fixed seed stays if none arrive
+static void collect_seed(void)
+{
+	static unsigned got;
+	if (got >= 4U || !NRF_RNG->EVENTS_VALRDY) return;
+	NRF_RNG->EVENTS_VALRDY = 0;
+	uint32_t seed = g_seed << 8 | (NRF_RNG->VALUE & 0xFFU);
+	if (++got < 4U) {
+		g_seed = seed;
+		return;
+	}
+	NRF_RNG->TASKS_STOP = 1;
+	if (!seed) return;
+	g_seed = seed;
+	if (g_dsp.rng_state) g_dsp.rng_state = seed;
 }
 
 static void consume_controls(void)
 {
-	static uint32_t profile_id;
 	const sp1_controls_t *c = sp1_controls_take(&g_mailbox);
-	if (!c) return;
-	if (profile_id != c->profile_id) {
-		profile_id = c->profile_id;
-		sp1_dsp_apply_peq_profile(&g_dsp, &c->bank);
-	} else if (g_dsp.bypass_target != c->bank.global_bypass) {
+	const sp1_controls_t *now = &g_mailbox.slots[g_mailbox.read];
+	// a bed target fade runs the c renderer for a block, the peq crossfade waits for the next one
+	const bool bed_fade = g_channels > 2 && (g_atmos.lfe_remaining || g_atmos.target != now->target);
+	if (g_profile_id != now->profile_id) {
+		if (!bed_fade) {
+			g_profile_id = now->profile_id;
+			sp1_dsp_apply_peq_profile(&g_dsp, &now->bank);
+		}
+	} else if (c && g_dsp.bypass_target != c->bank.global_bypass) {
 		sp1_dsp_set_bypass(&g_dsp, c->bank.global_bypass);
 	}
+	if (!c) return;
 	sp1_apply_tone(&g_dsp, c);
 	sp1_apply_loudness(&g_loudness, &c->loud);
+	// the mono speaker folds binaural and upmix cues into comb notches, it gets the plain mix
+	const bool speaker = c->route == SP1_OUT_SPK;
 	if (g_channels > 2) {
-		apply_bed(c);
+		apply_bed(c, speaker ? SP1_ATMOS_OFF : c->mode);
 	} else {
-		sp1_spatial_set_mode(&g_spatial, c->spatial);
+		sp1_spatial_set_mode(&g_spatial, speaker ? SP1_SPATIAL_OFF : c->spatial);
 		sp1_spatial_set_strength(&g_spatial, c->strength);
+	}
+	// bt requantizes to 16 bits, a 24-bit dither only adds noise there
+	set_dither(c->route != SP1_OUT_BT_TX);
+	g_ahead.ceiling = c->ceiling;
+	if (c->adaptive != g_program.on) {
+		sp1_program_init(&g_program);
+		g_program.on = c->adaptive;
 	}
 	g_input.db = c->reserve_db;
 	apply_input_gain();
@@ -225,7 +286,8 @@ static void reset_input(void)
 	atomic_set(&g_active_mask, 0);
 	g_rate = (sp1_rate_t){0};
 	g_stream.ready = 0;
-	memset(g_stream.hold, 0, sizeof(g_stream.hold));
+	sp1_program_restart(&g_program);
+	sp1_zero(g_stream.hold, sizeof(g_stream.hold));
 	if (g_channels > 2) {
 		clear_bed_history();
 		g_atmos.last_l = g_atmos.last_r = 0.0f;
@@ -259,6 +321,8 @@ sp1_rx_result_t sp1_audio_usb_rx(const void *data, uint32_t bytes)
 	atomic_set(&g_wr_idx, (atomic_val_t)wr);
 	return SP1_RX_ACCEPTED;
 }
+
+void sp1_audio_set_input(bool bt) { atomic_set(&g_want_bt, bt); }
 
 bool sp1_audio_streaming(void) { return atomic_get(&g_streaming) != 0; }
 
@@ -323,6 +387,37 @@ static int i2s_recover(bool *primed)
 	return i2s_prime_and_start();
 }
 
+// phone audio is already at our rate, beds keep their eightfold scale
+static size_t pull_phone(float *lr)
+{
+	const size_t got = sp1_btdecode_pull(lr, SP1_BLOCK_FRAMES);
+
+	memset(lr + 2U * got, 0, (SP1_BLOCK_FRAMES - got) * 2U * sizeof(float));
+	if (g_channels > 2) {
+		for (size_t i = 0; i < 2U * got; ++i) lr[i] *= 0.125f;
+	}
+	return got;
+}
+
+static void ramp_block(float *lr, unsigned from, unsigned to)
+{
+	const float step = ((float)to - (float)from) / (float)(SP1_SWITCH_BLOCKS * SP1_BLOCK_FRAMES);
+	float gain = (float)from / (float)SP1_SWITCH_BLOCKS;
+
+	for (unsigned i = 0; i < SP1_BLOCK_FRAMES; ++i) {
+		gain += step;
+		lr[2 * i] *= gain;
+		lr[2 * i + 1] *= gain;
+	}
+}
+
+static bool dither_floor(const int32_t *x)
+{
+	uint32_t over = 0U;
+	for (unsigned i = 0; i < 2U * SP1_BLOCK_FRAMES; ++i) over |= (uint32_t)(x[i] + 2) > 4U;
+	return !over;
+}
+
 static void audio_thread_entry(void *a, void *b, void *c)
 {
 	ARG_UNUSED(a); ARG_UNUSED(b); ARG_UNUSED(c);
@@ -332,8 +427,9 @@ static void audio_thread_entry(void *a, void *b, void *c)
 	static float peq_in[SP1_BLOCK_FRAMES * 2U];
 	atomic_val_t seen_gen = atomic_get(&g_stream_gen);
 	bool was_streaming = false;
-	bool primed = false;
-	uint32_t consec_timeout = 0U, ok_blocks = 0U;
+	bool primed = false, from_bt = false;
+	unsigned level = SP1_SWITCH_BLOCKS;
+	uint32_t consec_timeout = 0U, ok_blocks = 0U, quiet = 0U;
 	sp1_guard_t guard = {0};
 
 	k_mutex_lock(&g_codec_lock, K_FOREVER);
@@ -373,7 +469,15 @@ static void audio_thread_entry(void *a, void *b, void *c)
 		}
 		if (++ok_blocks > SP1_I2S_BLOCKS + 2U) consec_timeout = 0;
 
-		bool streaming = atomic_get(&g_streaming) != 0;
+		const bool want_bt = atomic_get(&g_want_bt) != 0;
+		if (want_bt != from_bt && level == 0U) {
+			if (from_bt) sp1_btdecode_leave();
+			from_bt = want_bt;
+			atomic_set(&g_rd_idx, atomic_get(&g_wr_idx));
+			primed = false;
+			reset_input();
+		}
+		bool streaming = !from_bt && atomic_get(&g_streaming) != 0;
 		atomic_val_t cur_gen = atomic_get(&g_stream_gen);
 		if (cur_gen != seen_gen || (was_streaming && !streaming)) {
 			seen_gen = cur_gen;
@@ -399,9 +503,23 @@ static void audio_thread_entry(void *a, void *b, void *c)
 				sp1_publish(&g_stream, rd - SP1_ASRC_TAPS, SP1_ASRC_TAPS);
 			primed = true;
 		}
+		collect_seed();
 		consume_controls();
-		if (!streaming || !primed || fill < SP1_BLOCK_FRAMES) {
-			memset(peq_in, 0, sizeof(peq_in));
+		// once the tails sit at the dither floor an idle link gets digital silence without running the chain
+		const bool busy = sp1_input_fading(&g_dsp, &g_spatial, &g_loudness) || g_dsp.tone_fade ||
+				  g_dsp.digital_trim_rem || g_dsp.queued || g_input.current != g_input.target;
+		bool live = false;
+		if (from_bt) {
+			const uint32_t t0 = dwt_now();
+			live = pull_phone(peq_in) != 0U;
+			c_asrc = dwt_now() - t0;
+			// the computer may keep sending, it must not find a full ring
+			atomic_set(&g_rd_idx, atomic_get(&g_wr_idx));
+			if (!live && !busy && quiet >= SP1_GATE_BLOCKS) sp1_zero(blk, SP1_BLOCK_BYTES);
+		} else if (!streaming && !busy && quiet >= SP1_GATE_BLOCKS) {
+			sp1_zero(blk, SP1_BLOCK_BYTES);
+		} else if (!streaming || !primed || fill < SP1_BLOCK_FRAMES) {
+			sp1_zero(peq_in, sizeof(peq_in));
 			if (streaming && primed) {
 				atomic_inc(&g_underruns);
 				reset_input();
@@ -422,6 +540,7 @@ static void audio_thread_entry(void *a, void *b, void *c)
 			if (g_channels > 2) g_stream.ready -= consumed;
 			c_asrc = dwt_now() - t0;
 
+			live = true;
 			__DMB();
 			atomic_set(&g_rd_idx, (atomic_val_t)((rd + (uint32_t)consumed) & SP1_RING_MASK));
 			if (produced < SP1_BLOCK_FRAMES) {
@@ -430,11 +549,22 @@ static void audio_thread_entry(void *a, void *b, void *c)
 			}
 		}
 
-		uint32_t t1 = dwt_now();
-		sp1_input_trim(&g_input, peq_in, SP1_BLOCK_FRAMES);
-		if (g_channels == 2) sp1_spatial_process_stereo_block(&g_spatial, peq_in, peq_in, SP1_BLOCK_FRAMES);
-		uint32_t t2 = dwt_now();
-		sp1_dsp_process_unified(&g_dsp, &g_loudness, peq_in, (int32_t *)blk, SP1_BLOCK_FRAMES);
+		uint32_t t1 = dwt_now(), t2 = t1;
+		// silence needs no ramp down, a new input ramps up with its first sound
+		const unsigned next = want_bt != from_bt ? (live && level ? level - 1U : 0U) :
+				      live && level < SP1_SWITCH_BLOCKS ? level + 1U : level;
+		if (live && (level != SP1_SWITCH_BLOCKS || next != level)) ramp_block(peq_in, level, next);
+		level = next;
+		const bool active = streaming || (from_bt && live);
+		if (active || busy || quiet < SP1_GATE_BLOCKS) {
+			if (g_program.on && active && live &&
+			    sp1_program_update(&g_program, peq_in, g_channels > 2 ? 8.0f : 1.0f)) apply_input_gain();
+			sp1_input_trim(&g_input, peq_in, SP1_BLOCK_FRAMES);
+			if (g_channels == 2) sp1_spatial_process_stereo_block(&g_spatial, peq_in, peq_in, SP1_BLOCK_FRAMES);
+			t2 = dwt_now();
+			sp1_dsp_process_unified(&g_dsp, &g_loudness, peq_in, (int32_t *)blk, SP1_BLOCK_FRAMES);
+			quiet = active || busy || !dither_floor(blk) ? 0U : quiet + 1U;
+		}
 		if (g_input.held_db != g_input.db) apply_input_gain();
 		uint32_t t4 = dwt_now();
 		perf_record(&g_perf.asrc, c_asrc);
@@ -473,13 +603,20 @@ int sp1_audio_init(unsigned mode)
 	NRF_PPI->CH[1].EEP = (uint32_t)&NRF_I2S->EVENTS_TXPTRUPD;
 	NRF_PPI->CH[1].TEP = (uint32_t)&NRF_TIMER2->TASKS_CAPTURE[3];
 	NRF_PPI->CHENSET = (1UL << 0) | (1UL << 1);
+	NRF_RNG->CONFIG = RNG_CONFIG_DERCEN_Msk;
+	NRF_RNG->EVENTS_VALRDY = 0;
+	NRF_RNG->TASKS_START = 1;
 	sp1_dsp_init(&g_dsp);
+	sp1_ahead_init(&g_ahead);
+	g_dsp.ahead = &g_ahead;
+	sp1_program_init(&g_program);
 	sp1_spatial_init(&g_spatial);
 	sp1_dsp_init(&g_design);
 	g_mailbox.write = 1;
 	g_mailbox.read = 2;
 	atomic_store(&g_mailbox.middle, 0);
 	g_ctl.trim = g_ctl.strength = 1.0f;
+	g_ctl.ceiling = SP1_AHEAD_CEILING;
 	g_ctl.mode = SP1_ATMOS_MID;
 	for (unsigned i = 0; i < SP1_ATMOS_PAIR_COUNT; ++i) g_ctl.dist[i] = SP1_ATMOS_MID;
 	sp1_loudness_init(&g_ctl.loud, SP1_LOUDNESS_OFF, SP1_LOUDNESS_DEFAULT_REF_SPL_DB);
@@ -520,12 +657,31 @@ void sp1_audio_reset_perf(void)
 	irq_unlock(key);
 }
 
+void sp1_audio_set_route(uint8_t route)
+{
+	if (route == g_ctl.route) return;
+	g_ctl.route = route;
+	publish_controls();
+}
+
 void sp1_audio_set_spatial_mode(sp1_spatial_mode_t mode)
 {
 	if (g_channels > 2 || mode >= SP1_SPATIAL_MODE_COUNT) mode = SP1_SPATIAL_OFF;
+	// choosing a mode asks for another try
+	sp1_btdecode_retry();
+	g_hold_spatial = false;
 	g_ctl.spatial = mode;
 	publish_controls();
 }
+
+void sp1_audio_hold_spatial(bool hold)
+{
+	if (hold == g_hold_spatial) return;
+	g_hold_spatial = hold;
+	publish_controls();
+}
+
+bool sp1_audio_spatial_held(void) { return g_hold_spatial && g_ctl.spatial != SP1_SPATIAL_OFF; }
 
 void sp1_audio_set_spatial_strength(float strength)
 {
@@ -552,10 +708,23 @@ void sp1_audio_set_tone_db(uint8_t idx, float gain_db)
 	publish_controls();
 }
 
+bool sp1_audio_set_match_floor(float floor_db, const sp1_peq_profile_t *active)
+{
+	floor_db = sp1_clamp_floor(floor_db);
+	if (floor_db == g_match_floor_db) return false;
+	g_match_floor_db = floor_db;
+	if (active) {
+		sp1_prepare_profile_with_floor(active, g_match_floor_db, &g_ctl.bank);
+		++g_ctl.profile_id;
+	}
+	publish_controls();
+	return true;
+}
+
 void sp1_audio_set_peq_profile(const sp1_peq_profile_t *prof)
 {
 	if (!prof) return;
-	sp1_prepare_profile(prof, &g_ctl.bank);
+	sp1_prepare_profile_with_floor(prof, g_match_floor_db, &g_ctl.bank);
 	++g_ctl.profile_id;
 	publish_controls();
 }
@@ -573,6 +742,23 @@ void sp1_audio_set_digital_trim(float linear_gain)
 	g_ctl.trim = linear_gain;
 	publish_controls();
 }
+
+void sp1_audio_set_ceiling(float linear)
+{
+	if (linear == g_ctl.ceiling) return;
+	g_ctl.ceiling = linear;
+	publish_controls();
+}
+
+void sp1_audio_set_adaptive(bool on)
+{
+	if (on == g_ctl.adaptive) return;
+	g_ctl.adaptive = on;
+	publish_controls();
+}
+
+bool sp1_audio_get_adaptive(void) { return g_ctl.adaptive; }
+float sp1_audio_program_gain_db(void) { return g_program.gain_db; }
 
 sp1_spatial_mode_t sp1_audio_get_spatial_mode(void) { return g_ctl.spatial; }
 

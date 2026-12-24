@@ -1,4 +1,5 @@
 #include "peq.h"
+#include "ahead.h"
 #include "hot.h"
 #include "loudness.h"
 #include <math.h>
@@ -6,7 +7,7 @@
 
 #define SP1_I2S_FULL_SCALE_POS 8388607.0f
 #define SP1_I2S_FULL_SCALE_NEG (-8388608.0f)
-#define SP1_SOFT_KNEE_START    0.95f
+#define SP1_SOFT_KNEE_START    SP1_AHEAD_CEILING
 #define SP1_DENORMAL_THRESH    1.0e-20f
 
 static inline uint32_t sp1_peq_magnitude(float x)
@@ -388,6 +389,7 @@ static __attribute__((noinline)) void sp1_peq_heal(sp1_dsp_pipeline_t *p, sp1_lo
             loud->hs = loud->hs_target;
         }
     }
+    if (p->ahead) sp1_ahead_reset(p->ahead);
     memset(out_i2s_lr, 0, frames * 2U * sizeof(int32_t));
 }
 
@@ -886,6 +888,11 @@ static inline void sp1_emit_frame(float l, float r, int32_t *out, uint32_t *rng,
     out[1] = sp1_float_to_i24_d(r, dr);
 }
 
+static bool sp1_tone_boosted(const sp1_dsp_pipeline_t *p)
+{
+    return p->tone_fade || p->tone_db[0] > 0.0f || p->tone_db[1] > 0.0f || p->tone_db[2] > 0.0f;
+}
+
 // false on a non-finite value anywhere in the block, the caller mutes and heals
 static __attribute__((noinline)) bool sp1_dsp_process_slow(
     sp1_dsp_pipeline_t *p, const float *in_lr, int32_t *out_i2s_lr,
@@ -920,6 +927,7 @@ static __attribute__((noinline)) bool sp1_dsp_process_slow(
                                prev_l, prev_r, frames);
     }
     const bool tone_any = p->tone_fade || p->tone_active_mask[0] || p->tone_active_mask[1] || p->tone_active_mask[2];
+    sp1_ahead_t *const ahead = frames == SP1_BLOCK_FRAMES ? p->ahead : NULL;
 
     uint32_t rng = p->rng_state;
     for (size_t i = 0U; i < frames; i++) {
@@ -957,12 +965,33 @@ static __attribute__((noinline)) bool sp1_dsp_process_slow(
         xr_b[i] = xr_b[i] + (yr - xr_b[i]) * wet;
         cur_l[i] = trim;
     }
+    const bool boosted = ahead && sp1_tone_boosted(p);
+    if (boosted) {
+        float *dry = ahead->dry[ahead->now];
+        for (size_t i = 0U; i < frames; i++) {
+            dry[2U * i] = xl_b[i] * cur_l[i];
+            dry[2U * i + 1U] = xr_b[i] * cur_l[i];
+        }
+    }
     if (tone_any) {
         sp1_peq_run_tone_block(p, xl_b, xr_b, frames);
     }
     // a fade can end inside the block and hide a fault of the outgoing side, so every frame counts
     if (fault || sp1_any_nonfinite(xl_b, frames) || sp1_any_nonfinite(xr_b, frames) ||
         sp1_peq_nonfinite(cur_l[frames - 1U] + trim_step)) return false;
+    if (ahead) {
+        float *mix = ahead->mix[ahead->now];
+        uint32_t dither = tone_any || loud_active;
+        for (size_t i = 0U; i < frames; i++) {
+            mix[2U * i] = xl_b[i] * cur_l[i];
+            mix[2U * i + 1U] = xr_b[i] * cur_l[i];
+            dither |= wet_f[i] != 0.0f || cur_l[i] != 1.0f;
+        }
+        float lr[SP1_BLOCK_FRAMES * 2U];
+        const float *src = sp1_ahead_run(ahead, boosted, &dither, lr);
+        SP1_ICODE(sp1_emit_i24_stereo)(src, out_i2s_lr, frames, 1.0f, dither, &p->rng_state, &p->rng_prev);
+        return true;
+    }
     uint32_t rng_prev = p->rng_prev;
     for (size_t i = 0U; i < frames; i++) {
         float out_l = xl_b[i] * cur_l[i];
@@ -1019,6 +1048,11 @@ void sp1_emit_i24_stereo(const float *in_lr, int32_t *out_i2s_lr, size_t frames,
         }
     }
 }
+
+void sp1_scale_stereo_f32(float *lr, size_t frames, float gain)
+{
+    for (size_t i = 0U; i < 2U * frames; i++) lr[i] *= gain;
+}
 #endif
 
 // a dry ramp: ceiling and dither pause on every frame that sits at exactly unity
@@ -1038,6 +1072,39 @@ static __attribute__((noinline)) void sp1_emit_ramp(sp1_dsp_pipeline_t *p, const
             sp1_emit_frame(lr[2U * i], lr[2U * i + 1U], &out[2U * i], &p->rng_state, &p->rng_prev);
         i = end;
     }
+}
+
+// bring the block to output level inside the lookahead slot and swap it for the previous one
+// null when the trim ramp is corrupt
+static __attribute__((noinline)) const float *sp1_peq_ahead(sp1_dsp_pipeline_t *p, const float *src,
+                                                            float gain, bool boosted, uint32_t *dither, float *out)
+{
+    sp1_ahead_t *s = p->ahead;
+    float *mix = s->mix[s->now], *dry = s->dry[s->now];
+    const size_t frames = SP1_BLOCK_FRAMES;
+    if (p->digital_trim_rem && sp1_peq_nonfinite(p->digital_trim_cur + p->digital_trim_step)) return NULL;
+    if (src != mix) SP1_COPY(mix, src, 2U * frames * sizeof(float));
+    if (p->digital_trim_rem) {
+        uint32_t unity[2] = { 0U, 0U };
+        const float cur = p->digital_trim_cur;
+        const uint32_t rem = p->digital_trim_rem;
+        if (boosted) {
+            (void)sp1_digital_trim_step_block(p, dry, dry, frames, unity);
+            p->digital_trim_cur = cur;
+            p->digital_trim_rem = rem;
+        }
+        (void)sp1_digital_trim_step_block(p, mix, mix, frames, unity);
+        *dither = 1U;
+    } else {
+        const float trim = p->digital_trim_cur;
+        if (trim != 1.0f) {
+            *dither = 1U;
+            if (boosted) SP1_ICODE(sp1_scale_stereo_f32)(dry, frames, trim);
+        }
+        gain *= trim;
+    }
+    if (gain != 1.0f) SP1_ICODE(sp1_scale_stereo_f32)(mix, frames, gain);
+    return sp1_ahead_run(s, boosted, dither, out);
 }
 
 #if defined(__ARM_ARCH_7EM__) && defined(__ARM_FP)
@@ -1060,7 +1127,10 @@ static SP1_RAMFUNC __attribute__((noinline)) void sp1_peq_fast(
     sp1_dsp_pipeline_t *p, sp1_loudness_state_t *loud,
     const float *in_lr, int32_t *out_i2s_lr, size_t frames, bool tone_any)
 {
-    float io_lr[SP1_BLOCK_FRAMES * 2U];
+    float local[SP1_BLOCK_FRAMES * 2U];
+    sp1_ahead_t *const ahead = frames == SP1_BLOCK_FRAMES ? p->ahead : NULL;
+    float *const io_lr = ahead ? ahead->mix[ahead->now] : local;
+    const bool boosted = ahead && tone_any && sp1_tone_boosted(p);
     float gain = p->bypass_target ? 1.0f : p->peq_preamp_lin;
     const float *src = in_lr;
 
@@ -1129,6 +1199,7 @@ static SP1_RAMFUNC __attribute__((noinline)) void sp1_peq_fast(
             src = io_lr;
             gain = 1.0f;
         }
+        if (boosted) SP1_COPY(ahead->dry[ahead->now], src, frames * 2U * sizeof(float));
         sp1_bq_gen_t tc[2];
         sp1_bq_st_t  ts[2];
         uint8_t idx[2];
@@ -1169,7 +1240,14 @@ static SP1_RAMFUNC __attribute__((noinline)) void sp1_peq_fast(
     }
 
     uint32_t dither = (!p->bypass_target || tone_any || loud_active) ? 1U : 0U;
-    if (__builtin_expect(p->digital_trim_rem != 0U, 0)) {
+    if (ahead) {
+        src = sp1_peq_ahead(p, src, gain, boosted, &dither, local);
+        if (!src) {
+            sp1_peq_heal(p, loud, out_i2s_lr, frames);
+            return;
+        }
+        gain = 1.0f;
+    } else if (__builtin_expect(p->digital_trim_rem != 0U, 0)) {
         uint32_t unity[2] = { 0U, 0U };
         if (!sp1_digital_trim_step_block(p, src, io_lr, frames, unity)) {
             sp1_peq_heal(p, loud, out_i2s_lr, frames);
@@ -1231,6 +1309,15 @@ static void sp1_peq_fast(sp1_dsp_pipeline_t *p, sp1_loudness_state_t *loud,
         }
         gain = 1.0f;
     }
+    sp1_ahead_t *const ahead = frames == SP1_BLOCK_FRAMES ? p->ahead : NULL;
+    const bool boosted = ahead && tone_any && sp1_tone_boosted(p);
+    if (boosted) {
+        float *dry = ahead->dry[ahead->now];
+        for (size_t i = 0U; i < frames; i++) {
+            dry[2U * i] = buf_l[i];
+            dry[2U * i + 1U] = buf_r[i];
+        }
+    }
     if (tone_any) {
         sp1_peq_run_tone_block(p, buf_l, buf_r, frames);
     }
@@ -1244,6 +1331,16 @@ static void sp1_peq_fast(sp1_dsp_pipeline_t *p, sp1_loudness_state_t *loud,
         tmp[2U * i + 1U] = buf_r[i];
     }
     uint32_t dither = (!p->bypass_target || tone_any || (loud && !loud->bypass_active)) ? 1U : 0U;
+    if (ahead) {
+        float ahead_lr[SP1_BLOCK_FRAMES * 2U];
+        const float *x = sp1_peq_ahead(p, tmp, gain, boosted, &dither, ahead_lr);
+        if (!x) {
+            sp1_peq_heal(p, loud, out_i2s_lr, frames);
+            return;
+        }
+        sp1_emit_i24_stereo(x, out_i2s_lr, frames, 1.0f, dither, &p->rng_state, &p->rng_prev);
+        return;
+    }
     if (p->digital_trim_rem) {
         uint32_t unity[2] = { 0U, 0U };
         if (!sp1_digital_trim_step_block(p, tmp, tmp, frames, unity)) {

@@ -1,5 +1,5 @@
 /*
- * SP-1 C11 Unit & Sanitizer Test Suite (tests/c_unit/test_sp1_dsp.c)
+ * SP1 C11 Unit & Sanitizer Test Suite (tests/c_unit/test_sp1_dsp.c)
  *
  * Compiled with:
  *   -std=c11 -Wall -Wextra -Werror -Wpedantic -Wconversion
@@ -528,6 +528,98 @@ static void test_unity_ramp_endpoint(void)
     compare_ramp(&p, in, 1.0f, 0);
 }
 
+static unsigned rng_draws(uint32_t from, uint32_t to)
+{
+    unsigned n = 0;
+    for (; from != to; ++n) {
+        assert(n < 1000);
+        from ^= from << 13;
+        from ^= from >> 17;
+        from ^= from << 5;
+    }
+    return n;
+}
+
+static void test_unity_crossing(void)
+{
+    static const struct { float from, to; unsigned draws, first, last; } ramps[] = {
+        {0.5f, 1.5f, 63, 32, 32}, {1.5f, 0.5f, 63, 32, 32}, {0.75f, 1.25f, 63, 32, 32}, {1.0f, 0x1.fffff8p-1f, 1, 1, 63},
+    };
+    float in[256];
+    int32_t out[256];
+    for (unsigned i = 0; i < 256; ++i) in[i] = 1.0f;
+    for (unsigned k = 0; k < sizeof(ramps) / sizeof(ramps[0]); ++k) {
+        // whole block, even splits and odd splits must all agree
+        for (unsigned split = 64; split; split = split == 64 ? 32 : split == 32 ? 31 : 0) {
+            sp1_dsp_pipeline_t p;
+            sp1_dsp_init(&p);
+            sp1_peq_profile_t prof = {.global_bypass = true};
+            sp1_dsp_set_peq_profile(&p, &prof);
+            p.digital_trim_cur = ramps[k].from;
+            p.digital_trim_target = ramps[k].to;
+            p.digital_trim_rem = SP1_XFADE_FRAMES;
+            p.digital_trim_step = (ramps[k].to - ramps[k].from) / SP1_XFADE_FRAMES;
+            sp1_dsp_pipeline_t check = p;
+            const uint32_t rng = p.rng_state;
+            for (unsigned pos = 0; pos < 64; ) {
+                unsigned n = split < 64 - pos ? split : 64 - pos;
+                sp1_dsp_process_stereo_block(&p, in, out + 2 * pos, n);
+                pos += n;
+            }
+            assert(rng_draws(rng, p.rng_state) == ramps[k].draws);
+            for (unsigned f = 1; f <= 64; ++f) {
+                const bool unity = f >= ramps[k].first && f <= ramps[k].last;
+                assert((out[2 * f - 2] == 8388607) == unity && (out[2 * f - 1] == 8388607) == unity);
+            }
+            compare_ramp(&check, in, ramps[k].to, ramps[k].to);
+        }
+    }
+}
+
+static void test_exact_fault_silence(void)
+{
+    static const float bad[] = { NAN, INFINITY, -INFINITY };
+    sp1_peq_profile_t empty = {0}, dry = {.global_bypass = true}, wet = {.preamp_db = -3.0f};
+    wet.bands[0] = (sp1_peq_band_cfg_t){SP1_PEQ_LOW_SHELF, 120.0f, 4.0f, 0.7f, true};
+    for (unsigned fault = 0; fault < 11; ++fault) {
+        for (unsigned k = 0; k < 3; ++k) {
+            for (unsigned n = 63; n <= 64; ++n) {
+                sp1_dsp_pipeline_t p;
+                sp1_loudness_state_t loud;
+                float in[128] = {0};
+                int32_t out[128];
+                sp1_dsp_init(&p);
+                sp1_loudness_init(&loud, SP1_LOUDNESS_FULL, 80.0f);
+                sp1_dsp_set_peq_profile(&p, fault == 6 || fault == 7 ? &dry : &empty);
+                if (fault > 2 && fault < 6) sp1_loudness_update_immediate(&loud, -20.0f, NULL);
+                switch (fault) {
+                case 0: in[20] = bad[k]; break;
+                case 1: sp1_dsp_set_peq_profile(&p, &wet); in[21] = bad[k]; break;
+                case 2: sp1_dsp_set_digital_trim(&p, 0.5f); in[0] = bad[k]; break;
+                case 3: sp1_dsp_set_peq_profile(&p, &wet); loud.z1_ls[0] = bad[k]; break;
+                case 4: loud.z2_hs[1] = bad[k]; break;
+                case 5: in[127 - 2 * (64 - n)] = bad[k]; break;
+                case 6: sp1_dsp_set_digital_trim(&p, 0.5f); in[9] = bad[k]; break;
+                // only one frame is left, so the target is reached inside the block
+                case 7: p.digital_trim_rem = 1; p.digital_trim_target = bad[k]; break;
+                case 8: p.digital_trim_rem = 1; p.digital_trim_target = bad[k]; break;
+                case 9: p.digital_trim_cur = 0.5f; p.digital_trim_rem = 40; p.digital_trim_step = bad[k]; break;
+                // the outgoing profile fades out before the block ends
+                default: sp1_dsp_set_peq_profile(&p, &wet); p.profile_xfade_pos = 40; p.peq_preamp_prev_lin = bad[k]; break;
+                }
+                const uint32_t rng = p.rng_state, prev = p.rng_prev;
+                sp1_dsp_process_unified(&p, &loud, in, out, n);
+                for (unsigned i = 0; i < 2 * n; ++i) assert(out[i] == 0);
+                assert(p.rng_state == rng && p.rng_prev == prev);
+                sp1_dsp_set_digital_trim(&p, 1.0f);
+                for (unsigned i = 0; i < 128; ++i) in[i] = 0.1f;
+                for (unsigned b = 0; b < 40; ++b) sp1_dsp_process_unified(&p, &loud, in, out, n);
+                assert(out[0] > 500000 && out[0] < 8000000 && isfinite(p.digital_trim_cur));
+            }
+        }
+    }
+}
+
 static void test_nonfinite_recovery(void)
 {
     const float bad[3] = { NAN, INFINITY, -INFINITY };
@@ -554,7 +646,8 @@ static void test_nonfinite_recovery(void)
             sp1_dsp_set_peq_profile(&p, &wet);
             for (unsigned i = 0; i < 128; ++i) in[i] = bad[k];
             sp1_dsp_process_stereo_block(&p, in, out, n);
-            for (unsigned i = 0; i < 2 * n; ++i) assert(abs(out[i]) <= 1);
+            for (unsigned i = 0; i < 2 * n; ++i) assert(out[i] == 0);
+            assert(p.rng_state == 0x5EED1234U);
             for (unsigned i = 0; i < 128; ++i) in[i] = 0.25f;
             for (unsigned b = 0; b < 40; ++b) sp1_dsp_process_stereo_block(&p, in, out, n);
             assert(out[2 * n - 1] > 1000000 && out[2 * n - 1] < 8000000);
@@ -588,6 +681,7 @@ static void test_nonfinite_recovery(void)
             for (unsigned i = 0; i < 2 * n; ++i) assert(out[i] == 0);
             assert(p.rng_state == rng);
             for (unsigned b = 0; b < 40; ++b) sp1_dsp_process_unified(&p, &loud, in, out, n);
+            assert(p.peq_preamp_lin == p.preamp_set && !memcmp(&loud.ls, &loud.ls_target, sizeof(loud.ls)));
             assert(out[0] > 100000 && out[0] < 8000000 && isfinite(p.peq_bq[0].a1_neg) && isfinite(loud.ls.b1));
         }
     }
@@ -622,7 +716,7 @@ static void test_preamp_before_tone_continuity(void)
 
 int main(void)
 {
-    printf("SP-1 C11 Unit & Sanitizer Suite\n");
+    printf("SP1 C11 Unit & Sanitizer Suite\n");
     printf("sizeof(sp1_dsp_pipeline_t) = %zu bytes\n", sizeof(sp1_dsp_pipeline_t));
 
     RUN_TEST(test_silence_and_zero_dc);
@@ -638,6 +732,8 @@ int main(void)
     RUN_TEST(test_unfactored_lp_and_loud_ramp);
     RUN_TEST(test_trim_ramp_paths_agree);
     RUN_TEST(test_unity_ramp_endpoint);
+    RUN_TEST(test_unity_crossing);
+    RUN_TEST(test_exact_fault_silence);
     RUN_TEST(test_nonfinite_recovery);
     RUN_TEST(test_preamp_before_tone_continuity);
 

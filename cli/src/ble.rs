@@ -1,4 +1,6 @@
 use crate::Result;
+#[cfg(target_os = "macos")]
+use crate::mask;
 
 #[cfg(target_os = "macos")]
 const UUIDS: [&str; 4] = [
@@ -53,7 +55,7 @@ print(json.dumps([(d.name or '', a.local_name or '', a.service_uuids, a.rssi)
     let mut found = false;
     for (name, local, services, rssi) in devices {
         if zone(&name) || zone(&local) || services.iter().any(|s| UUIDS.iter().any(|id| s.eq_ignore_ascii_case(id))) {
-            println!("BLE advertisement: name={name:?} local={local:?} RSSI={rssi} dBm services={services:?}");
+            println!("{}", mask(&format!("BLE advertisement: name={name:?} local={local:?} RSSI={rssi} dBm services={services:?}")));
             found = true;
         }
     }
@@ -71,13 +73,13 @@ pub fn dyson_scan() -> Result<()> {
                 println!("Classic: no Dyson Zone / WP01 entry in system_profiler");
             }
             for (name, state) in matches {
-                println!("Classic: {name:?} {state}");
+                println!("Classic: {:?} {state}", mask(name));
             }
         }
-        Err(err) => eprintln!("Classic state unknown: {err}"),
+        Err(err) => eprintln!("Classic state unknown: {}", mask(&err.to_string())),
     }
     if let Err(err) = advertisements() {
-        eprintln!("BLE state unknown (python3 / bleak): {err}");
+        eprintln!("BLE state unknown (python3 / bleak): {}", mask(&err.to_string()));
         devices?;
     }
     Ok(())

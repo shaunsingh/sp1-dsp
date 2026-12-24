@@ -17,10 +17,12 @@ typedef struct {
 	sp1_biquad_f32_t tone[3];
 	uint8_t mask[3];
 	sp1_loudness_state_t loud;
-	float reserve_db, input_gain, trim, strength;
+	float reserve_db, input_gain, trim, strength, ceiling;
 	sp1_spatial_mode_t spatial;
 	sp1_atmos_binaural_mode_t mode, dist[SP1_ATMOS_PAIR_COUNT];
 	sp1_atmos_target_t target;
+	uint8_t route;
+	bool adaptive;
 } sp1_controls_t;
 
 typedef struct {

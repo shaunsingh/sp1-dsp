@@ -1,5 +1,5 @@
 /*
- * SP-1 Spatial Upmixer — C11 Unit & ASan/UBSan Test Suite
+ * SP1 Spatial Upmixer — C11 Unit & ASan/UBSan Test Suite
  */
 #include "../dsp/spatial.h"
 
@@ -280,7 +280,7 @@ static int test_fader_high_2x_finite_and_louder_tail(void)
 
 int main(void)
 {
-    printf("Running SP-1 Spatial Upmixer C11 Unit Tests...\n");
+    printf("Running SP1 Spatial Upmixer C11 Unit Tests...\n");
     if (test_state_size_and_nulls()) return 1;
     if (test_off_bit_exact_bypass()) return 1;
     if (test_silence_dc_nyquist_nan_subnormal()) return 1;

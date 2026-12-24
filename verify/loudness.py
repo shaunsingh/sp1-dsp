@@ -8,7 +8,7 @@ Loads the compiled shared library libsp1_loudness.so and verifies:
      (RMSE <= 0.75 dB in FULL mode).
   3. Exact 0.000 dB unity bypass at V = 0 dB and in OFF mode.
   4. Strict zero-clipping invariant V + makeup_preamp + peak_boost <= 0.0 dB
-     across V in [-60, 0] dB in 0.25 dB steps (matching SP-1 volume steps).
+     across V in [-60, 0] dB in 0.25 dB steps (matching SP1 volume steps).
   5. APPLE (0.65x) mode ergonomics and graceful max boost capping at whisper levels.
   6. Hypothesis randomized volume-ramp / mode-switch property suite (>= 50 examples).
 """
@@ -289,7 +289,7 @@ def main():
     worst_margin_80 = -1e9
     worst_margin_65 = -1e9
     for mode in (SP1_LOUDNESS_OFF, SP1_LOUDNESS_APPLE, SP1_LOUDNESS_FULL):
-        for ref_spl in (65.0, 80.0, 95.0):
+        for ref_spl in (65.0, 80.0, 95.0, 120.0):
             s = LoudnessState()
             lib.sp1_loudness_init(ctypes.byref(s), mode, ctypes.c_float(ref_spl))
             for step in range(-240, 1):
@@ -303,7 +303,7 @@ def main():
                     worst_margin_80 = max(worst_margin_80, total)
                 if mode == SP1_LOUDNESS_FULL and ref_spl == 65.0:
                     worst_margin_65 = max(worst_margin_65, total)
-    print(f"\n[CHECK] Zero-clipping sweep (241 x 0.25 dB steps x 3 modes x 3 refs = 2,169 pts): PASS")
+    print(f"\n[CHECK] Zero-clipping sweep (241 x 0.25 dB steps x 3 modes x 4 refs = 2,892 pts): PASS")
     print(f"  Worst V + preamp + peak_boost: ref=80 -> {worst_margin_80:+.4f} dB, ref=65 -> {worst_margin_65:+.4f} dB")
 
     # 6. Hypothesis randomized volume-ramp / mode-switch property suite (>= 50 examples)
@@ -312,7 +312,7 @@ def main():
             st.tuples(
                 st.sampled_from([SP1_LOUDNESS_OFF, SP1_LOUDNESS_APPLE, SP1_LOUDNESS_FULL]),
                 st.floats(min_value=-60.0, max_value=6.0, allow_nan=False, allow_infinity=False),
-                st.floats(min_value=65.0, max_value=95.0, allow_nan=False, allow_infinity=False),
+                st.floats(min_value=65.0, max_value=120.0, allow_nan=False, allow_infinity=False),
             ),
             min_size=5,
             max_size=15,

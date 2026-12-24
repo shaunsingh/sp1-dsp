@@ -1,13 +1,14 @@
 #ifndef SP1_LOUDNESS_H
 #define SP1_LOUDNESS_H
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
 #define SP1_LOUDNESS_SAMPLE_RATE_HZ     48000.0f
 #define SP1_LOUDNESS_DEFAULT_REF_SPL_DB 80.0f
 #define SP1_LOUDNESS_MIN_REF_SPL_DB     65.0f
-#define SP1_LOUDNESS_MAX_REF_SPL_DB     95.0f
+#define SP1_LOUDNESS_MAX_REF_SPL_DB     120.0f
 #define SP1_LOUDNESS_MAX_ATT_DB         40.0f
 
 typedef enum sp1_loudness_mode {
@@ -54,5 +55,24 @@ void sp1_loudness_step_block(sp1_loudness_state_t *s);
 void sp1_loudness_get_coeffs(const sp1_loudness_state_t *s,
                              sp1_loudness_biquad_t *out_ls,
                              sp1_loudness_biquad_t *out_hs);
+
+// k-weighted programme level, full-rate 48 khz, turned into a slow gain toward one target
+#define SP1_PROGRAM_TARGET_LUFS (-18.0f)
+#define SP1_PROGRAM_CLAMP_DB    10.0f
+
+typedef struct {
+    float z[2][4];
+    float sum, fast, slow;       // block, 400 ms and gated programme power
+    uint32_t blocks, seen, gated;
+    float gain_db, gain;
+    bool on;
+} sp1_program_t;
+
+void sp1_program_init(sp1_program_t *s);
+// new material, the gain holds until the level is known again
+void sp1_program_restart(sp1_program_t *s);
+// 64 frame blocks before the user volume, scale brings them to full scale, true when gain changed
+bool sp1_program_update(sp1_program_t *s, const float *lr, float scale);
+float sp1_program_lufs(const sp1_program_t *s);
 
 #endif

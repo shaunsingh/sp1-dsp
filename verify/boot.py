@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unicorn Cortex-M4F boot & anti-brick safety smoke test for SP-1 zephyr.elf."""
+"""Unicorn Cortex-M4F boot & anti-brick safety smoke test for SP1 zephyr.elf."""
 import struct
 import sys
 from elftools.elf.elffile import ELFFile

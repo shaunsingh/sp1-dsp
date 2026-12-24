@@ -361,3 +361,77 @@ void sp1_loudness_process_f32(sp1_loudness_state_t *s,
 
     sp1_loud_process_steady(s, in, out, num_frames);
 }
+
+void sp1_program_init(sp1_program_t *s)
+{
+    if (!s) return;
+    *s = (sp1_program_t){ .gain = 1.0f };
+}
+
+void sp1_program_restart(sp1_program_t *s)
+{
+    if (!s) return;
+    for (unsigned c = 0U; c < 2U; ++c)
+        for (unsigned i = 0U; i < 4U; ++i) s->z[c][i] = 0.0f;
+    s->sum = s->fast = s->slow = 0.0f;
+    s->blocks = s->seen = s->gated = 0U;
+}
+
+#define PROGRAM_FRAMES 64U
+#define PROGRAM_BLOCKS 16U                   // one decision every 21 ms
+#define PROGRAM_SILENCE 1.17e-6f             // -60 lufs
+#define PROGRAM_SETTLE 469U                  // ten seconds of decisions
+#define PROGRAM_STEP_DB 0.02f                // under 1 db per second
+
+float sp1_program_lufs(const sp1_program_t *s)
+{
+    return (s && s->slow > 0.0f) ? -0.691f + 10.0f * log10f(s->slow) : -120.0f;
+}
+
+bool sp1_program_update(sp1_program_t *s, const float *lr, float scale)
+{
+    // full-rate 48 khz itu-r bs.1770-4 k-weighting (avoids decimation aliasing)
+    float power = 0.0f;
+    for (unsigned c = 0U; c < 2U; ++c) {
+        float *z = s->z[c];
+        for (unsigned i = c; i < 2U * PROGRAM_FRAMES; i += 2U) {
+            const float x = lr[i];
+            const float y = 1.5351249f * x + z[0];
+            z[0] = -2.6916962f * x + 1.6906593f * y + z[1];
+            z[1] = 1.1983928f * x - 0.7324808f * y;
+            const float k = y + z[2];
+            z[2] = -2.0f * y + 1.9900475f * k + z[3];
+            z[3] = y - 0.9900723f * k;
+            power += k * k;
+        }
+    }
+    s->sum += power * (scale * scale * (1.0f / PROGRAM_FRAMES));
+    if (++s->blocks < PROGRAM_BLOCKS) return false;
+    const float now = s->sum / PROGRAM_BLOCKS;
+    s->blocks = 0U;
+    s->sum = 0.0f;
+    if (!sp1_loud_is_finitef(now)) {
+        sp1_program_restart(s);
+        return false;
+    }
+    s->fast += (now - s->fast) * 0.0533f;
+    if (now < PROGRAM_SILENCE || s->fast < PROGRAM_SILENCE) return false;
+    // quiet passages stay out of the average, unless the programme has moved down for good
+    if (s->seen > 40U && (now < 0.1f * s->slow || s->fast < 0.1f * s->slow)) {
+        if (s->fast >= 0.1f * s->slow || ++s->gated < PROGRAM_SETTLE) return false;
+        s->seen = 0U;
+    }
+    s->gated = 0U;
+    if (s->seen < PROGRAM_SETTLE) ++s->seen;
+    s->slow += (now - s->slow) / (float)s->seen;
+    // two seconds of material before the first move
+    if (s->seen < 94U) return false;
+
+    const float want = sp1_loud_clampf(SP1_PROGRAM_TARGET_LUFS - sp1_program_lufs(s),
+                                       -SP1_PROGRAM_CLAMP_DB, SP1_PROGRAM_CLAMP_DB);
+    const float step = sp1_loud_clampf(want - s->gain_db, -PROGRAM_STEP_DB, PROGRAM_STEP_DB);
+    if (step == 0.0f) return false;
+    s->gain_db += step;
+    s->gain = powf(10.0f, s->gain_db * 0.05f);
+    return true;
+}

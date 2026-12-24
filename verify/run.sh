@@ -12,7 +12,8 @@ TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
 CFLAGS=(-std=c11 -O2 -Wall -Wextra -Werror -Wpedantic -Wconversion -Wno-sign-conversion -ffp-contract=off -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer)
-INCS=(-I"$ROOT/dsp" -I"$ROOT/proto")
+INCS=(-I"$ROOT/dsp" -I"$ROOT/proto" -I"$TMP")
+python3 "$ROOT/verify/presets.py" "$ROOT/sp.fnl" "$TMP/testpresets.h"
 
 build() {
   local name=$1
@@ -25,11 +26,25 @@ unit() {
   "$TMP/$1"
 }
 
+# bit packing and codec code carries deliberate narrowing
+port() {
+  local name=$1
+  shift
+  "${CC:-clang}" -std=c11 -O2 -Wall -Wextra -Werror -ffp-contract=off -fsanitize=address,undefined \
+    -fno-sanitize-recover=all -fno-omit-frame-pointer "${INCS[@]}" -I"$ROOT/verify" \
+    -I"$ROOT/third_party/libsbc/include" "$@" -lm -o "$TMP/$name"
+}
+# the controller image never lives in this tree, pass one to test it
+HCD="${SP1_HCD:-}"
+
 echo "== style audit =="
 python3 "$ROOT/verify/audit.py"
 
 echo "== peq/asrc/codec c unit (asan/ubsan) =="
-unit peq "$ROOT"/dsp/{peq,loudness,asrc,codec}.c "$ROOT/verify/peq.c"
+unit peq "$ROOT"/dsp/{peq,ahead,loudness,asrc,codec}.c "$ROOT/verify/peq.c"
+
+echo "== tone and mix lookahead c unit (asan/ubsan) =="
+unit ahead "$ROOT"/dsp/{peq,ahead,loudness}.c "$ROOT/verify/ahead.c"
 
 echo "== atmos c unit (asan/ubsan) =="
 unit atmos "$ROOT"/{dsp,verify}/atmos.c
@@ -37,24 +52,70 @@ for name in bed stream; do
   unit "$name" "$ROOT"/dsp/{atmos,bed}.c "$ROOT/verify/$name.c"
 done
 
+echo "== cinema level over bt (asan/ubsan) =="
+unit cinema "$ROOT"/dsp/{peq,ahead,atmos,bed,loudness,spatial}.c "$ROOT/verify/cinema.c"
+
 for name in loudness spatial; do
   echo "== $name c unit (asan/ubsan) =="
   unit "$name" "$ROOT"/{dsp,verify}/"$name.c"
 done
+echo "== spatial c unit, firmware build without the 2.0 room (asan/ubsan) =="
+unit dryspatial -DSP1_SPATIAL_NO_REVERB "$ROOT"/{dsp,verify}/spatial.c
 
 echo "== cybt hci c unit (asan/ubsan) =="
 unit cybt "$ROOT/proto/wiced.c" "$ROOT/verify/cybt.c"
+echo "== headset search in the bt driver (asan/ubsan) =="
+mkdir -p "$TMP/kernel/zephyr/sys"
+touch "$TMP"/kernel/zephyr/{kernel,sys/atomic,sys/ring_buffer}.h
+unit cybtfind -I"$TMP/kernel" -I"$ROOT/fw/drivers" -I"$ROOT/fw/src" "$ROOT"/proto/{avrcp,wiced}.c "$ROOT/verify/cybtfind.c"
 echo "== avrcp c unit (asan/ubsan) =="
 unit avrcp "$ROOT"/proto/{avrcp,wiced}.c "$ROOT/verify/avrcp.c"
+echo "== bt media parsers, loader and store c units (asan/ubsan) =="
+port latm "$ROOT"/{proto,verify}/latm.c
+"$TMP/latm"
+port a2dpsbc "$ROOT"/{proto,verify}/a2dpsbc.c "$ROOT"/third_party/libsbc/src/{sbc,bits}.c
+"$TMP/a2dpsbc"
+for taps in 16 20; do
+  port btasrc -DSP1_BTASRC_TAPS=$taps "$ROOT"/{dsp,verify}/btasrc.c
+  "$TMP/btasrc"
+done
+port btstream "$ROOT/dsp/btasrc.c" "$ROOT/verify/btstream.c"
+"$TMP/btstream"
+bt=("$ROOT"/{verify,fw/src}/btdecode.c "$ROOT/dsp/btasrc.c" "$ROOT/proto/a2dpsbc.c" "$ROOT"/third_party/libsbc/src/{sbc,bits}.c)
+port btsbc -DCONFIG_SP1_BT_SINK=1 "${bt[@]}"
+"$TMP/btsbc"
+# compile helix with strict asan and ubsan so any bounds or shift fault aborts
+(cd "$TMP" && "${CC:-clang}" -std=c11 -O2 -w -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -c "$ROOT"/third_party/helix-aac/*.c)
+helix=("$ROOT"/third_party/helix-aac/*.c)
+helix=("${helix[@]##*/}")
+helix=("${helix[@]/#/$TMP/}")
+helix=("${helix[@]/%.c/.o}")
+port btaac -DCONFIG_SP1_BT_SINK=1 -DCONFIG_SP1_BT_AAC=1 -I"$ROOT/third_party/helix-aac" "${bt[@]}" "$ROOT/proto/latm.c" "${helix[@]}"
+"$TMP/btaac" ${SP1_ADTS:-}
+port cybtload "$ROOT"/{proto,verify}/cybtload.c "$ROOT/proto/sha256.c"
+if [[ -n $HCD ]]; then
+  "$TMP/cybtload" "$HCD"
+else
+  echo 'SKIP cybtload (set SP1_HCD to sp1-mid.hcd)'
+fi
+build hcd -I"$ROOT/fw/src" "$ROOT"/proto/{cybtload,sha256}.c "$ROOT/fw/src/hcd.c" "$ROOT/verify/hcd.c"
+"$TMP/hcd" $HCD
+build cybtboot "$ROOT"/proto/{cybtboot,cybtload,sha256}.c "$ROOT/verify/cybtboot.c"
+"$TMP/cybtboot" $HCD
+if [[ -n $HCD ]]; then
+  python3 "$ROOT/verify/verifyhcd.py" --selftest --hcd "$HCD"
+else
+  echo 'SKIP real controller image (set SP1_HCD to sp1-mid.hcd)'
+fi
 echo "== ui ladder & button c unit (asan/ubsan) =="
 unit ui "$ROOT/verify/ui.c"
 
 echo "== tone and spatial controls (asan/ubsan) =="
-unit controls "$ROOT/verify/controls.c" "$ROOT"/dsp/{peq,loudness,spatial}.c
-walkplay=("$ROOT/proto/walkplay.c" "$ROOT/dsp/peq.c" "$ROOT/dsp/loudness.c")
+unit controls "$ROOT/verify/controls.c" "$ROOT"/dsp/{peq,ahead,loudness,spatial}.c
+walkplay=("$ROOT/proto/walkplay.c" "$ROOT"/dsp/{peq,ahead,loudness}.c)
 unit slots "${walkplay[@]}" "$ROOT/verify/slots.c"
 echo "== closed-loop full chain (asan/ubsan) =="
-unit chain "$ROOT/verify/chain.c" "$ROOT"/dsp/{peq,asrc,atmos,bed,loudness,spatial}.c
+unit chain "$ROOT/verify/chain.c" "$ROOT"/dsp/{peq,ahead,asrc,atmos,bed,loudness,spatial}.c
 echo "== preset loudness and shape match =="
 python3 "$ROOT/verify/match.py"
 echo "== bed route isolation =="
@@ -69,7 +130,7 @@ else
 fi
 
 echo "== py_compile =="
-python3 -m py_compile "$ROOT"/verify/{boot,probe,hil,audit,fit,kernels}.py
+python3 -m py_compile "$ROOT"/verify/{boot,probe,hil,audit,fit,kernels,presets}.py
 
 if [[ -n $ELF ]]; then
   echo "== unicorn m4f boot & 8-ch wdt ($ELF) =="

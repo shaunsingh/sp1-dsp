@@ -62,12 +62,14 @@ typedef struct {
     float ap_l[SP1_SPATIAL_AP_LEN];
     float ap_r[SP1_SPATIAL_AP_LEN];
 
+#ifndef SP1_SPATIAL_NO_REVERB
     uint32_t er_wr;
     float er_l[SP1_SPATIAL_ER_LEN];
     float er_r[SP1_SPATIAL_ER_LEN];
     float er_lp_l, er_lp_r;
 
     sp1_fdn_t fdn;
+#endif
 
     sp1_spatial_bq_st_t pq_l[2], pq_r[2];
 } sp1_spatial_state_t;

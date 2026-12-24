@@ -12,6 +12,7 @@
 #define SP1_TONE_DB 9.0f
 
 struct sp1_loudness_state;
+struct sp1_ahead;
 
 static inline float sp1_tone_gain(uint8_t band, float position)
 {
@@ -83,6 +84,7 @@ struct sp1_dsp_pipeline {
     uint64_t asrc_step_q32;
 
     float preamp_set;  // installed profile gain, restores a corrupt peq_preamp_lin
+    struct sp1_ahead *ahead;  // one block lookahead before the output, null keeps the direct path
 };
 
 void sp1_dsp_set_tone_db(sp1_dsp_pipeline_t *p, uint8_t idx, float gain_db);

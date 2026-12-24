@@ -19,12 +19,18 @@ target_sources(app PRIVATE
   src/cli.c
   src/ui.c
   src/nvs.c
+  src/hcd.c
   drivers/cs42l42.c
   drivers/tas2505.c
   drivers/cybt.c
+  drivers/hciuart.c
   ../proto/walkplay.c
   ../proto/wiced.c
   ../proto/avrcp.c
+  ../proto/cybtboot.c
+  ../proto/cybtload.c
+  ../proto/sha256.c
+  ../dsp/ahead.c
   ../dsp/asrc.c
   ../dsp/atmos.c
   ../dsp/bed.c
@@ -40,6 +46,22 @@ target_sources(app PRIVATE
   ../dsp/m4f/spatial.S
 )
 
+if(CONFIG_SP1_BT_SINK)
+  set(SP1_VENDOR ../third_party/libsbc/src/sbc.c ../third_party/libsbc/src/bits.c)
+  target_include_directories(app PRIVATE ../third_party/libsbc/include)
+  target_sources(app PRIVATE src/btdecode.c ../proto/a2dpsbc.c ../dsp/btasrc.c ../dsp/m4f/btasrc.S)
+  if(CONFIG_SP1_BT_AAC)
+    file(GLOB SP1_HELIX ${CMAKE_CURRENT_SOURCE_DIR}/../third_party/helix-aac/*.c)
+    list(APPEND SP1_VENDOR ${SP1_HELIX})
+    target_include_directories(app PRIVATE ../third_party/helix-aac)
+    target_sources(app PRIVATE ../proto/latm.c)
+  endif()
+  target_sources(app PRIVATE ${SP1_VENDOR})
+  # upstream code keeps its style, only its warnings are silenced
+  set_source_files_properties(${SP1_VENDOR} PROPERTIES COMPILE_OPTIONS "-O2;-w")
+  set_source_files_properties(../dsp/btasrc.c PROPERTIES COMPILE_OPTIONS "-O3;-ffp-contract=off")
+endif()
+
 # disable fma contraction on fpv4-sp-d16 where vfma/vfms is slower than vmul+vadd
 set_source_files_properties(
   src/audio.c
@@ -48,10 +70,14 @@ set_source_files_properties(
   ../dsp/atmos.c
   ../dsp/asrc.c
   ../dsp/peq.c
+  ../dsp/ahead.c
   ../dsp/bed.c
   PROPERTIES
   COMPILE_OPTIONS "-O3;-fno-math-errno;-fno-trapping-math;-ffp-contract=off;-fno-tree-loop-distribute-patterns"
 )
+
+# the 2.0 room sits 50 db under the music and costs 8.6k cycles a block, the atmos bed keeps its own fdn
+target_compile_definitions(app PRIVATE SP1_SPATIAL_NO_REVERB)
 
 zephyr_linker_sources(RAMFUNC_SECTION ramfunc.ld)
 target_link_libraries(app PRIVATE m)

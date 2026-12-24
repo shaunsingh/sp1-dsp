@@ -6,6 +6,7 @@ Currently offers:
 - Acts as a USB HQ dac/amp dongle w/ BT out
 - Loudness compensation
 - Reference* Stereo upmixing & on-device multichannel atmos rendering
+- BT middleman: phone -> SP1 dsp -> headset (sbc + aac in, sbc xq out), needs a controller image, see below
 - PEQ w/ profiles & support for directly pulling from https://graph.hangout.audio 
 
 ## layout
@@ -14,11 +15,13 @@ Currently offers:
 dsp/      pure c11 dsp + dsp/data/ luts + dsp/m4f/ asm
 proto/    walkplay schemeno16, wiced hci, avrcp, zone enums
 fw/       zephyr app, board, usb patches, drivers, etc.
+cybt/     cyw20706 controller app for bt middleman
 cli/      rust + luajit/fennel host (sp)cli
 verify/   arbitrary not very good verification 
 reports/  m4f disassembly and datasheet audit notes
 plots/    plots 
 dist/     zephyr distribution(s)
+third_party/  libsbc and helix aac
 sp.fnl    build config
 ```
 
@@ -43,12 +46,37 @@ for p in fw/patches/*.patch; do git -C "$ZEPHYR_BASE" apply "$PWD/$p"; done
 west build -p always -b sp1/nrf52840 fw  # writes build/zephyr/zephyr.bin
 ```
 
+kconfig: `CONFIG_SP1_BT_SINK=n` drops phone input, `CONFIG_SP1_BT_AAC=n` keeps it sbc only
+
+## bt middleman
+
+two ways to use the SP1 here, first is as a USB dac, second is as a BT middleman. 
+this allows us to fully wirelessly drive stereo processing but needs a bit of work as to build on the stock systems
+
+```sh
+BUILD_DIR=/tmp/hcd BTSDK_ROOT=... CROSS_COMPILE=arm-none-eabi- sh cybt/build-direct.sh
+SP1_HCD=/tmp/hcd/sp1-mid.hcd bash verify/run.sh
+spcli bt load-hcd /tmp/hcd/sp1-mid.hcd
+```
+
+| buttons | |
+|---|---|
+| `fn+next` tap | input: auto, usb, bt |
+| `fn+prev` tap | output: auto, bt |
+| `fn+next` 2 s | pair phone, open for 120s |
+| `fn+play` 2 s | pair headset, or bt off |
+
+- `SP1 (Bluetooth)`.
+- decoding shares cpu w/ dsp. 2.0 spatial can be dropped if resource lo
+
 ## install
 
 `dist/` holds the last staged release package and can lag behind the source, check it against `dist/SHA256SUMS.txt`;
 for the current source flash your own `build/zephyr/zephyr.bin`
 
 enter the stock bootloader (`t1+t4`) and flash the chosen `zephyr.bin` via `https://solderless.engineering/`
+
+see [guide.md](guide.md) for a more complete reference
 
 ## disclaimer
 

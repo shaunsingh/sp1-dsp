@@ -12,6 +12,12 @@ bool cybt_caps_parse_version(struct cybt_caps *caps, const uint8_t *payload, siz
     cybt_caps_reset(caps);
     if (!caps || !payload || len < sizeof(caps->version)) return false;
     memcpy(caps->version, payload, sizeof(caps->version));
+    // the v2 controller sends a bitmap instead of a list
+    if (len == 43u && payload[0] == 2u) {
+        memcpy(caps->groups, payload + 11, sizeof(caps->groups));
+        caps->valid = true;
+        return true;
+    }
     for (size_t i = sizeof(caps->version); i < len; i++) {
         uint8_t g = payload[i];
         caps->groups[g >> 3] |= (uint8_t)(1u << (g & 7u));
@@ -94,8 +100,10 @@ int cybt_avrc_decode_event(uint16_t opcode, const uint8_t *payload, size_t len,
         if (len < (ct ? 9u : 8u)) return CYBT_ERR_MALFORMED;
         out->kind = ct ? CYBT_AVRC_EVT_CT_CONNECTED : CYBT_AVRC_EVT_TG_CONNECTED;
         cybt_reverse_bda(out->bd_addr, payload);
-        if (ct) out->status = payload[6];
-        out->handle = cybt_rd16(payload + (ct ? 7 : 6));
+        // stock omits the status for a target link
+        const bool status = len >= 9u;
+        if (status) out->status = payload[6];
+        out->handle = cybt_rd16(payload + (status ? 7 : 6));
         break;
     }
     case CYBT_EVT_AVRC_CT_DISCONNECTED:

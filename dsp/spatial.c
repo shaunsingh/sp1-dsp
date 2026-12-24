@@ -98,11 +98,12 @@ static const sp1_spatial_cfg_t SP1_CFG_DOLBY = {
     .fdn_g      = { 0.5f * 0.86f, 0.5f * 0.79f, 0.5f * 0.71f, 0.5f * 0.60f },
     .fdn_damp_b = 0.52f,
     .out_trim   = 0.968f,
-    .pinna_g    = 0.9747268f,
+    .pinna_g    = 0.9436939f,
     .sub_gain   = 1.15f,
+    // 3.7 khz ear gain, then a q 3 air lift at 13.08 khz, +2.02 db at 1/12 oct like the baked dolby renders
     .pinna = {
         { 1.0f, -1.3491508f, 0.5594663f, 1.4992496f, -0.7104732f },
-        { 1.0f, -0.3158993f, 0.8239080f, 0.2623910f, -0.9215935f },
+        { 1.0f, 0.2356979f, 0.6758705f, -0.2465716f, -0.7531855f },
     },
 };
 
@@ -115,18 +116,19 @@ static const sp1_spatial_cfg_t SP1_CFG_APPLE = {
     .fdn_g      = { 0.5f * 0.80f, 0.5f * 0.72f, 0.5f * 0.62f, 0.5f * 0.50f },
     .fdn_damp_b = 0.58f,
     .out_trim   = 1.012f,
-    .pinna_g    = 0.9049468f,
+    .pinna_g    = 0.9402278f,
     .sub_gain   = 1.12f,
+    // 6.3/8 khz notch, then a q 2 air lift at 12.5 khz, +2.09 db at 1/3 oct like the baked personalized renders
     .pinna = {
         { 1.0f, -1.4908250f, 0.9216000f, 1.5209768f, -0.9146117f },
-        { 1.0f,  0.5084000f, 0.6618087f, -0.4917308f, -0.9215993f },
+        { 1.0f, 0.1001597f, 0.5314205f, -0.1086982f, -0.6619717f },
     },
 };
 
 static inline void reset_engine_state(sp1_spatial_state_t *s)
 {
     size_t start = offsetof(sp1_spatial_state_t, lp0_l);
-    memset((unsigned char *)s + start, 0, sizeof(*s) - start);
+    sp1_zero((unsigned char *)s + start, sizeof(*s) - start);
     s->sub_gs = 1.0f;
     s->coh[0] = s->coh[1] = s->coh[2] = 1.0f;
 }
@@ -296,24 +298,27 @@ static SP1_NOINLINE void process_spatial_engine(sp1_spatial_state_t *s,
     const float str = s->mix;
     const float lo = str < 1.0f ? str : 1.0f;
     const float hi = str > 1.0f ? (str - 1.0f) : 0.0f;
-    const float room_mul = 1.0f + 1.40f * hi;
     const float side_mul = 1.0f + 0.35f * hi;
     const float ap_mul = 1.0f + 0.50f * hi;
     const float w_scale = 0.4f + 0.6f * s->width;
+    const bool full_wet = (lo == 1.0f);
+#ifndef SP1_SPATIAL_NO_REVERB
+    const float room_mul = 1.0f + 1.40f * hi;
     const float r_scale = 0.25f + 0.75f * s->room_mix;
     const uint32_t er_mask = SP1_SPATIAL_ER_LEN - 1U;
-    const bool full_wet = (lo == 1.0f);
+    float er_lp_l = s->er_lp_l, er_lp_r = s->er_lp_r;
+    uint32_t er_wr = s->er_wr;
+    float *const er_l = s->er_l, *const er_r = s->er_r;
+#endif
 
     float lp0_l = s->lp0_l, lp0_r = s->lp0_r;
     float lp0b_l = s->lp0b_l, lp0b_r = s->lp0b_r;
     float lp1_l = s->lp1_l, lp1_r = s->lp1_r;
     float lp2_l = s->lp2_l, lp2_r = s->lp2_r;
-    float er_lp_l = s->er_lp_l, er_lp_r = s->er_lp_r;
-    uint32_t ap_p = s->ap_p, er_wr = s->er_wr;
+    uint32_t ap_p = s->ap_p;
     sp1_spatial_bq_st_t pq_l0 = s->pq_l[0], pq_l1 = s->pq_l[1];
     sp1_spatial_bq_st_t pq_r0 = s->pq_r[0], pq_r1 = s->pq_r[1];
     float *const ap_l = s->ap_l, *const ap_r = s->ap_r;
-    float *const er_l = s->er_l, *const er_r = s->er_r;
 
     const float ad1 = cfg->pinna[0].b1 + cfg->pinna[0].a1_neg;
     const float ad2 = cfg->pinna[0].b2 + cfg->pinna[0].a2_neg;
@@ -340,8 +345,10 @@ static SP1_NOINLINE void process_spatial_engine(sp1_spatial_state_t *s,
 
         const float sub_g = 1.0f + lo * (s->sub_gs * cfg->sub_gain - 1.0f);
         const float g_sub_h = 0.5f * sub_g;
+#ifndef SP1_SPATIAL_NO_REVERB
         const float er_w = lo * cfg->er_wet * r_scale * room_mul;
         const float fdn_w = lo * cfg->fdn_wet * r_scale * room_mul;
+#endif
         const float trim = 1.0f + lo * (cfg->out_trim - 1.0f);
 
         float sg[3], mg[3], rs[3];
@@ -381,7 +388,7 @@ static SP1_NOINLINE void process_spatial_engine(sp1_spatial_state_t *s,
 
         bool used_asm = false;
 #if defined(__ARM_ARCH_7EM__) && defined(__ARM_FP)
-        if (!ap_prime && n == SP1_SPATIAL_BLOCK_FRAMES && full_wet) {
+        if (!ap_prime && n == SP1_SPATIAL_BLOCK_FRAMES) {
             used_asm = true;
             float st8[8] = { lp0_l, lp0_r, lp0b_l, lp0b_r, lp1_l, lp1_r, lp2_l, lp2_r };
             const float fcfg_asm[17] = {
@@ -407,21 +414,28 @@ static SP1_NOINLINE void process_spatial_engine(sp1_spatial_state_t *s,
                 el_a[2] += b3l * b3l; er_a[2] += b3r * b3r; elr_a[2] += b3l * b3r;
             }
             e_cnt = 8U;
+#ifndef SP1_SPATIAL_NO_REVERB
             float er_st[2] = { er_lp_l, er_lp_r };
             SP1_ICODE(sp1_spatial_er_asm)(er_st, amb48, lr_buf, er_l, er_r, &er_wr, er_w);
             er_lp_l = er_st[0]; er_lp_r = er_st[1];
 
             const sp1_fdn_cfg_t fcfg = sp1_fdn_cfg(cfg->fdn_g, cfg->fdn_damp_b, 0.5f, fdn_w);
             sp1_fdn_run_frames(&s->fdn, &fcfg, amb48, lr_buf, 64U);
+#endif
 
             float pq_st[8] = {
                 pq_l0.s1, pq_l0.s2, pq_l1.s1, pq_l1.s2,
                 pq_r0.s1, pq_r0.s2, pq_r1.s1, pq_r1.s2,
             };
-            const float pq_k[10] = { ad1, ad2, aa1, aa2, bd1, bd2, ba1, ba2, trim, trim * pinna_g };
+            const float pq_k[10] = { ad1, ad2, aa1, aa2, bd1, bd2, ba1, ba2, trim, trim * pinna_g * lo };
             SP1_ICODE(sp1_spatial_pinna_asm)(pq_st, pq_k, lr_buf, sub_buf, dst, 32U);
             pq_l0.s1 = pq_st[0]; pq_l0.s2 = pq_st[1]; pq_l1.s1 = pq_st[2]; pq_l1.s2 = pq_st[3];
             pq_r0.s1 = pq_st[4]; pq_r0.s2 = pq_st[5]; pq_r1.s1 = pq_st[6]; pq_r1.s2 = pq_st[7];
+            // a partial mix blends the dry pre-pinna bus back in, the kernel only scales the cascade
+            if (!full_wet) {
+                const float dry = trim * (1.0f - lo);
+                for (size_t i = 0; i < 2U * SP1_SPATIAL_BLOCK_FRAMES; i++) dst[i] += dry * lr_buf[i];
+            }
         }
 #endif
         if (!used_asm) {
@@ -501,6 +515,7 @@ static SP1_NOINLINE void process_spatial_engine(sp1_spatial_state_t *s,
                 const float ar = -sd + rs_base * r1r + drs0 * b1r + drs1 * b2r;
                 amb48[2U * i] = al;
                 amb48[2U * i + 1U] = ar;
+#ifndef SP1_SPATIAL_NO_REVERB
                 er_lp_l += SP1_ER_DAMP_B * (al - er_lp_l);
                 er_lp_r += SP1_ER_DAMP_B * (ar - er_lp_r);
                 const float ecl = er_w * (0.65f * er_r[(er_wr - SP1_ER_TAP1) & er_mask] -
@@ -512,14 +527,17 @@ static SP1_NOINLINE void process_spatial_engine(sp1_spatial_state_t *s,
                 er_wr = (er_wr + 1U) & er_mask;
                 lr_buf[2U * i] += ecl;
                 lr_buf[2U * i + 1U] += ecr;
+#endif
             }
             pos += seg;
             ap_p += (uint32_t)seg;
             if (ap_p >= SP1_SPATIAL_AP_LEN) ap_p = 0U;
         }
 
+#ifndef SP1_SPATIAL_NO_REVERB
         const sp1_fdn_cfg_t fcfg = sp1_fdn_cfg(cfg->fdn_g, cfg->fdn_damp_b, 0.5f, fdn_w);
         sp1_fdn_run_frames(&s->fdn, &fcfg, amb48, lr_buf, (uint32_t)n);
+#endif
 
         // b0 == 1.0f pinna cascade (gain factored into trim_p)
         const float trim_p = trim * pinna_g;
@@ -598,9 +616,11 @@ static SP1_NOINLINE void process_spatial_engine(sp1_spatial_state_t *s,
     s->lp0b_l = sp1_sp_flush(lp0b_l); s->lp0b_r = sp1_sp_flush(lp0b_r);
     s->lp1_l = sp1_sp_flush(lp1_l); s->lp1_r = sp1_sp_flush(lp1_r);
     s->lp2_l = sp1_sp_flush(lp2_l); s->lp2_r = sp1_sp_flush(lp2_r);
-    s->er_lp_l = sp1_sp_flush(er_lp_l); s->er_lp_r = sp1_sp_flush(er_lp_r);
     s->ap_p = ap_p;
+#ifndef SP1_SPATIAL_NO_REVERB
+    s->er_lp_l = sp1_sp_flush(er_lp_l); s->er_lp_r = sp1_sp_flush(er_lp_r);
     s->er_wr = er_wr;
+#endif
     pq_l0.s1 = sp1_sp_flush(pq_l0.s1); pq_l0.s2 = sp1_sp_flush(pq_l0.s2);
     pq_l1.s1 = sp1_sp_flush(pq_l1.s1); pq_l1.s2 = sp1_sp_flush(pq_l1.s2);
     pq_r0.s1 = sp1_sp_flush(pq_r0.s1); pq_r0.s2 = sp1_sp_flush(pq_r0.s2);

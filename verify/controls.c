@@ -1,6 +1,7 @@
 #include "../fw/src/headroom.h"
+#include "../dsp/ahead.h"
 #include "spatial.h"
-#include "../dsp/data/presets.h"
+#include "testpresets.h"
 #include <assert.h>
 #include <math.h>
 #include <stdio.h>
@@ -10,17 +11,18 @@ void render(int slot, const float *input, float *output, size_t frames)
 {
     sp1_dsp_pipeline_t p;
     sp1_dsp_init(&p);
-    sp1_peq_profile_t profile = g_sp1_default_presets[slot < 0 ? 0 : slot];
+    const float floor_db = sp1_match_floor_for(g_sp1_test_presets, SP1_NUM_TEST_PRESETS);
+    sp1_peq_profile_t profile = g_sp1_test_presets[slot < 0 ? 0 : slot];
     profile.global_bypass = slot < 0;
     sp1_peq_prepared_t bank;
-    sp1_prepare_profile(&profile, &bank);
+    sp1_prepare_profile_with_floor(&profile, floor_db, &bank);
     sp1_dsp_apply_peq_profile(&p, &bank);
     sp1_spatial_state_t space;
     sp1_loudness_state_t loud;
     sp1_spatial_init(&space);
     sp1_loudness_init(&loud, SP1_LOUDNESS_OFF, 80);
     sp1_input_t gain = {0};
-    sp1_input_update(&gain, &p, &space, &loud);
+    sp1_input_update_with_floor(&gain, floor_db, &p, &space, &loud);
     gain.current = gain.target;
     float zero[128] = {0};
     int32_t pcm[128];
@@ -120,13 +122,14 @@ int main(void)
     // spatial toggling and tone boosts never duck the rest of the track
     sp1_spatial_set_mode(&space, SP1_SPATIAL_DOLBY);
     sp1_input_update(&gain, &p, &space, &loud);
-    assert(fabsf(gain.db - sp1_match_floor()) < 1e-4f && sp1_match_floor() == 4.0f);
+    assert(sp1_match_floor() == 0.0f && fabsf(gain.db - 0.5f) < 1e-4f);
     sp1_spatial_set_mode(&space, SP1_SPATIAL_OFF);
+    const float floor_db = sp1_match_floor_for(g_sp1_test_presets, SP1_NUM_TEST_PRESETS);
     for (int slot = 0; slot < 4; ++slot) {
         sp1_peq_prepared_t bank;
-        sp1_prepare_profile(&g_sp1_default_presets[slot], &bank);
+        sp1_prepare_profile_with_floor(&g_sp1_test_presets[slot], floor_db, &bank);
         sp1_dsp_apply_peq_profile(&p, &bank);
-        sp1_input_update(&gain, &p, &space, &loud);
+        sp1_input_update_with_floor(&gain, floor_db, &p, &space, &loud);
         for (int b = 0; b < 80; ++b) {
             float hz = 20.0f * powf(1000, (float)b / 79);
             for (int j = 0; j < 16; ++j) {
@@ -139,13 +142,13 @@ int main(void)
             }
         }
     }
-    // at 0 dB tone, tightened -4.0 dB headroom keeps all 4 presets under the 0.95 knee
+    // at 0 dB tone, peak-based headroom keeps all 4 presets under the 0.95 knee
     for (uint8_t i = 0; i < 3; ++i) sp1_dsp_set_tone_db(&p, i, 0.0f);
     for (int slot = 0; slot < 4; ++slot) {
         sp1_peq_prepared_t bank;
-        sp1_prepare_profile(&g_sp1_default_presets[slot], &bank);
+        sp1_prepare_profile_with_floor(&g_sp1_test_presets[slot], floor_db, &bank);
         sp1_dsp_apply_peq_profile(&p, &bank);
-        sp1_input_update(&gain, &p, &space, &loud);
+        sp1_input_update_with_floor(&gain, floor_db, &p, &space, &loud);
         gain.current = gain.target;
         float zero[256] = {0};
         sp1_dsp_process_stereo_block(&p, zero, pcm, 128);
@@ -159,6 +162,27 @@ int main(void)
                 for (int i = 0; i < 256; ++i) assert(fabsf((float)pcm[i]) <= 0.95f * 8388607 + 2);
             }
         }
+    }
+    // mixed bank (floor 0): preamp already applied in bank does not get double-attenuated by reserve
+    {
+        sp1_peq_prepared_t bank;
+        sp1_prepare_profile_with_floor(&g_sp1_test_presets[0], 0.0f, &bank);
+        assert(bank.peak_db == 0.0f);
+        assert(fabsf(sp1_input_reserve_with_floor(bank.peak_db, 0.0f, &loud) - 0.5f) < 1e-4f);
+        sp1_peq_profile_t partial = { .preamp_db = -1.0f, .bands = { { SP1_PEQ_PEAKING, 1000.0f, 3.0f, 1.0f, true } } };
+        sp1_prepare_profile_with_floor(&partial, 0.0f, &bank);
+        assert(fabsf(bank.peak_db - 2.0f) < 0.05f);
+        assert(fabsf(sp1_input_reserve_with_floor(bank.peak_db, 0.0f, &loud) - (bank.peak_db + 0.5f)) < 1e-4f);
+        sp1_peq_profile_t bad_slots[4] = {
+            { .preamp_db = -INFINITY }, { .preamp_db = -100.0f },
+            { .preamp_db = NAN }, { .preamp_db = -INFINITY },
+        };
+        assert(sp1_match_floor_for(bad_slots, 4) == 0.0f);
+        sp1_peq_profile_t huge_slots[4] = {
+            { .preamp_db = -99.0f }, { .preamp_db = -99.0f },
+            { .preamp_db = -99.0f }, { .preamp_db = -99.0f },
+        };
+        assert(sp1_match_floor_for(huge_slots, 4) == 24.0f);
     }
     sp1_spatial_state_t s;
     sp1_spatial_init(&s);
@@ -177,6 +201,26 @@ int main(void)
     assert(s.strength == 2.0f);
     sp1_spatial_set_strength(&s, 5.0f);
     assert(s.strength == 2.0f);
+
+    // downward ceiling transition must also limit the already-queued lookahead block
+    sp1_ahead_t ah;
+    sp1_ahead_init(&ah);
+    float ah_out[128];
+    uint32_t dither = 1U;
+    for (unsigned i = 0; i < 128; ++i) ah.mix[ah.now][i] = 0.94f;
+    (void)sp1_ahead_run(&ah, false, &dither, ah_out);
+    ah.ceiling = 0.707946f;
+    memset(ah.mix[ah.now], 0, sizeof(ah.mix[0]));
+    dither = 0U;
+    const float *got = sp1_ahead_run(&ah, false, &dither, ah_out);
+    assert(fabsf(got[0]) <= 0.707946f + 1e-5f);
+    // reset must clear delayed dither flags
+    dither = 1U;
+    (void)sp1_ahead_run(&ah, false, &dither, ah_out);
+    sp1_ahead_reset(&ah);
+    dither = 0U;
+    (void)sp1_ahead_run(&ah, false, &dither, ah_out);
+    assert(dither == 0U);
     puts("tone, headroom and wet/dry: PASS");
     return 0;
 }

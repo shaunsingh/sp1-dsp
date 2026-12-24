@@ -1,4 +1,4 @@
-# SP-1 Firmware First-Principles Hardware & Datasheet Audit
+# SP1 Firmware First-Principles Hardware & Datasheet Audit
 
 Scope: `spfw/fw/`, `proto/cybt.{h,c}`, `verify/cybt.c` (post `2bdd47e`, including `autolith` GPT 6.3 Astra pass `q-4PgRZW`).
 
@@ -32,7 +32,7 @@ Scope: `spfw/fw/`, `proto/cybt.{h,c}`, `verify/cybt.c` (post `2bdd47e`, includin
 - **`fw/src/audio.c` + `main.c` + `cli.c`**: `sp1_audio_update_loudness_vol()` returns `makeup` dB (`<= 0.0f`) applied directly to `sp1_cs42l42_split_volume(target_db + makeup_db, ...)`; `ui_cycle_loudness()` and CLI loudness commands re-apply volume; `sp1_audio_atmos_selftest_cycles()` uses `static` scratch buffers; dead `sp1_audio_usb_rx_8ch_i16()` removed.
 - **`fw/CMakeLists.txt`**: `-O3;-fno-math-errno;-fno-trapping-math;-ffp-contract=off;-fno-tree-loop-distribute-patterns` on all DSP hot units.
 
-## 3. Requires Physical SP-1 Silicon Confirmation
+## 3. Requires Physical SP1 Silicon Confirmation
 
 - Exact `CS42L42` PLL lock latency and `FSYNC` phase against nRF52840 `I2S SWIDTH=24bit` LSB-aligned words (`0x2A02/0x2A05`).
 - `TAS2505` adaptive swap (`P44/R1 = 0x05`) click-freedom under live audio and `+12 dB` Class-D headroom.

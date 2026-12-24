@@ -29,7 +29,7 @@ bool sp1_bed_init(sp1_bed_t *bed, unsigned channels, uint32_t mask, unsigned rat
     bed->channels = channels;
     bed->bytes = bits / 8;
     bed->activity = 0;
-    bed->skip_scan = false;
+    bed->scan = ~0U;
     sp1_atmos_init(&bed->renderer);
     sp1_atmos_set_layout(&bed->renderer, layout);
     sp1_atmos_set_mode(&bed->renderer, mode);
@@ -71,10 +71,11 @@ static inline uint32_t bed_scan_i16(const int16_t *pcm, size_t frames)
 }
 
 // channels with any 24-bit sample beyond +/-265 lsb
-static inline uint32_t bed_scan_i24(const uint8_t *pcm, size_t frames, unsigned channels)
+static inline uint32_t bed_scan_i24(const uint8_t *pcm, size_t frames, unsigned channels, uint32_t scan)
 {
     uint32_t act = 0U;
     for (unsigned ch = 0; ch < channels; ++ch) {
+        if (!(scan & (1U << ch))) continue;
         const uint8_t *p = pcm + 3U * ch;
         for (size_t i = 0; i < frames; ++i, p += 3U * channels) {
             if ((uint32_t)sp1_unpack1(p) + 67840U <= 135680U) continue;
@@ -93,7 +94,7 @@ SP1_RAMFUNC __attribute__((noinline)) size_t sp1_bed_process(sp1_bed_t *bed, con
     size_t frames = bytes / stride;
     if (bytes % stride || frames > capacity) return 0;
     uint32_t act = bed->activity;
-    const bool scan = !bed->skip_scan;
+    const uint32_t scan = bed->scan;
     for (size_t base = 0; base < frames; ) {
         size_t n = frames - base;
         if (n > SP1_ATMOS_BLOCK_FRAMES) n = SP1_ATMOS_BLOCK_FRAMES;
@@ -103,10 +104,10 @@ SP1_RAMFUNC __attribute__((noinline)) size_t sp1_bed_process(sp1_bed_t *bed, con
                 memcpy(bed->pcm16, pcm, n * stride);
                 src16 = bed->pcm16;
             }
-            if (scan) act |= bed_scan_i16(src16, n);
+            if (scan) act |= bed_scan_i16(src16, n) & scan;
             sp1_atmos_process_i16_to_stereo(&bed->renderer, src16, lr + 2U * base, n);
         } else {
-            if (scan) act |= bed_scan_i24(pcm, n, bed->channels);
+            if (scan) act |= bed_scan_i24(pcm, n, bed->channels, scan);
             sp1_atmos_process_i24_to_stereo(&bed->renderer, pcm, bed->channels, lr + 2U * base, n);
         }
         pcm += n * stride;

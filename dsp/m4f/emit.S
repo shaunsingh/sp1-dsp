@@ -13,12 +13,52 @@
     eor     r6, r6, r6, lsr #17
     eor     r6, r6, r6, lsl #5
     lsr     r7, r6, #16
-    vmov    \nl, r6
-    vmov    \nr, r7
+    vmov    \nl, \nr, r6, r7
     vcvt.f32.s16 \nl, \nl, #16
     vcvt.f32.s16 \nr, \nr, #16
     vsub.f32 \dl, \nl, \pl
     vsub.f32 \dr, \nr, \pr
+.endm
+
+// below the knee the group conversion already includes the correct dither
+.macro EMIT_LANE sample, noise, dst
+    vmov    r3, \sample
+    bic     lr, r3, #0x80000000
+    cmp     lr, r11
+    blo     .Lnext\@
+    cmp     lr, r12
+    bhs     .Lcap\@
+    vabs.f32 s12, \sample
+    vmul.f32 s12, s12, s16
+    vsub.f32 s12, s12, s17
+    vmul.f32 s12, s12, s18
+    vmul.f32 s13, s12, s12
+    vmul.f32 s13, s13, s12
+    vmul.f32 s22, s12, s21
+    vsub.f32 s22, s22, s20
+    vmul.f32 s13, s13, s22
+    vadd.f32 s12, s12, s13      // u + u^3 * (0.5 * u - 1)
+    vmul.f32 s12, s12, s19
+    vadd.f32 s12, s12, s17
+    vmul.f32 s12, s12, s1
+.Lsign\@:
+    cmp     r3, #0
+    it      mi
+    vnegmi.f32 s12, s12
+.Lcvt\@:
+    vadd.f32 s12, s12, \noise
+    vcvtr.s32.f32 s12, s12
+    vmov    \dst, s12
+    b       .Lnext\@
+.Lbad\@:
+    vsub.f32 s12, s16, s16
+    b       .Lcvt\@
+.Lcap\@:
+    cmp     lr, #0x7f800000
+    bhs     .Lbad\@
+    vldr    s12, .rail
+    b       .Lsign\@
+.Lnext\@:
 .endm
 
 .section .ramfunc.sp1_emit_i24_stereo,"ax",%progbits
@@ -30,19 +70,16 @@ sp1_emit_i24_stereo:
     cmp     r2, #0
     beq     .em_ret
     push    {r4-r11, lr}
-    vpush   {s16-s22}
-    ldr     r12, =0x4afffffe    // 8388607.0f
-    vmov    s1, r12
+    vldr    s1, .em_scale
     vmul.f32 s0, s0, s1
     cmp     r3, #0
     beq     .em_nloop
-    ldr     r4, [sp, #64]       // rng_io (9*4 + 7*4 = 64)
-    ldr     r5, [sp, #68]       // rng_prev_io
+    ldr     r4, [sp, #36]       // rng_io
+    ldr     r5, [sp, #40]       // rng_prev_io
     ldr     r6, [r4]            // rng
-    ldr     r7, [r5]            // rng_prev (packed lo=prev_rL, hi=prev_rR)
-    vmov    s14, r7
-    lsr     r7, r7, #16
-    vmov    s15, r7
+    ldr     r7, [r5]            // rng_prev
+    lsr     r8, r7, #16
+    vmov    s14, s15, r7, r8
     vcvt.f32.s16 s14, s14, #16
     vcvt.f32.s16 s15, s15, #16
     mov     r11, #0x00790079
@@ -82,76 +119,43 @@ sp1_emit_i24_stereo:
     bhi     .em_dloop
     str     r6, [r4]
     str     r6, [r5]
-    vpop    {s16-s22}
     pop     {r4-r11, pc}
 
+.align 2
+.em_scale:
+    .word   0x4afffffe          // 8388607.0f
+.em_k_inv:
+    .word   0x34000001          // 1/8388607
+.em_k_start:
+    .word   0x3f733333          // 0.95
+.em_k_slope:
+    .word   0x41202900          // 1/0.0999
+.em_k_range:
+    .word   0x3dcc985f          // 0.0999
 .em_knee:
+    vpush   {s16-s22}
     vldr    s16, .em_k_inv
     vldr    s17, .em_k_start
     vldr    s18, .em_k_slope
     vldr    s19, .em_k_range
     vmov.f32 s20, #1.0
     vmov.f32 s21, #0.5
-    vmov.f32 s10, s2
-    vmov.f32 s11, s6
-    bl      .em_soft
-    mov     r7, r3
-    vmov.f32 s10, s3
-    vmov.f32 s11, s7
-    bl      .em_soft
-    mov     r8, r3
-    vmov.f32 s10, s4
-    vmov.f32 s11, s8
-    bl      .em_soft
-    mov     r9, r3
-    vmov.f32 s10, s5
-    vmov.f32 s11, s9
-    bl      .em_soft
-    mov     r10, r3
+    ldr     r11, =.lowval
+    ldr     r12, =.highval
+    EMIT_LANE s2, s6, r7
+    EMIT_LANE s3, s7, r8
+    EMIT_LANE s4, s8, r9
+    EMIT_LANE s5, s9, r10
+    mov     r11, #0x00790079
+    mov     r12, #0x00f100f1
+    vpop    {s16-s22}
     b       .em_store
-
-// quartic knee on |x| > 0.95 (0.99995f cap leaves +/-1 lsb dither headroom)
-// s10=scaled sample, s11=dither, returns r3, clobbers s12/s13
-.em_soft:
-    vmov    r3, s10
-    bic     r3, r3, #0x80000000
-    cmp     r3, #0x7f800000
-    bhs     .em_soft_bad
-    vabs.f32 s12, s10
-    vmul.f32 s12, s12, s16
-    vcmp.f32 s12, s17
-    vmrs    APSR_nzcv, FPSCR
-    bls     .em_soft_cvt
-    vsub.f32 s12, s12, s17
-    vmul.f32 s12, s12, s18
-    vcmp.f32 s12, s20
-    vmrs    APSR_nzcv, FPSCR
-    it      hi
-    vmovhi.f32 s12, s20
-    vmul.f32 s13, s12, s12
-    vmul.f32 s13, s13, s12
-    vmul.f32 s22, s12, s21
-    vsub.f32 s22, s22, s20
-    vmul.f32 s13, s13, s22
-    vadd.f32 s12, s12, s13      // u + u^3 * (0.5 * u - 1)
-    vmul.f32 s12, s12, s19
-    vadd.f32 s12, s12, s17
-    vmul.f32 s12, s12, s1
-    vcmp.f32 s10, #0.0
-    vmrs    APSR_nzcv, FPSCR
-    it      mi
-    vnegmi.f32 s12, s12
-    vmov.f32 s10, s12
-.em_soft_cvt:
-    vadd.f32 s10, s10, s11
-    vcvtr.s32.f32 s10, s10
-    vmov    r3, s10
-    ssat    r3, #24, r3
-    bx      lr
-.em_soft_bad:
-    vsub.f32 s10, s16, s16
-    b       .em_soft_cvt
-
+.align 2
+// first scaled magnitudes for abs(x) > 0.95 and u >= 1 after f32 rounding
+.equ .lowval, 0x4af33332
+.equ .highval, 0x4b06631f
+.rail: .word 0x4afffcb7    // scaled quartic at u = 1
+.ltorg
 .em_nloop:
     vldmia  r0!, {s2, s3}
     vmul.f32 s2, s2, s0
@@ -169,7 +173,6 @@ sp1_emit_i24_stereo:
     subs    r2, r2, #1
     stmia   r1!, {r7, r8}
     bne     .em_nloop
-    vpop    {s16-s22}
     pop     {r4-r11, pc}
 .em_ret:
     bx      lr
@@ -187,14 +190,6 @@ sp1_emit_i24_stereo:
     movhs   r8, #0
     b       .em_nstore
 .align 2
-.em_k_inv:
-    .word   0x34000001          // 1/8388607
-.em_k_start:
-    .word   0x3f733333          // 0.95
-.em_k_slope:
-    .word   0x41202900          // 1/0.0999
-.em_k_range:
-    .word   0x3dcc985f          // 0.0999
 .size sp1_emit_i24_stereo, .-sp1_emit_i24_stereo
 
 // void sp1_scale_stereo_f32(float *lr, size_t frames, float gain)

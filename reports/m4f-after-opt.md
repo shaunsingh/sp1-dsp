@@ -1,4 +1,4 @@
-# SP-1 Cortex-M4F Post-Astra Disassembly & `-ffp-contract` A/B Report
+# SP1 Cortex-M4F Post-Astra Disassembly & `-ffp-contract` A/B Report
 
 Target: `sp1/nrf52840` (64 MHz ARM Cortex-M4F, `fpv4-sp-d16`, `-mfloat-abi=hard`, `FPSCR.FZ=1`)
 Budget: **64,000 cycles / 1 ms** (`48` frames @ 48 kHz; `85,333` cycles / 64-frame block)

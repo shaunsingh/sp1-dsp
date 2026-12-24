@@ -216,17 +216,80 @@ static void test_headroom_and_state_size(void) {
     printf("  [PASS] test_headroom_and_state_size (sizeof=%zu B)\n", sizeof(sp1_loudness_state_t));
 }
 
+static double program_run(sp1_program_t *s, double level_db, double hz, double seconds, double *slew) {
+    double t = 0.0;
+    const double amp = pow(10.0, level_db / 20.0);
+    const double before = (double)s->gain_db;
+    for (unsigned b = 0; b < (unsigned)(seconds * 750.0); ++b) {
+        float lr[2 * 64];
+        for (unsigned i = 0; i < 64u; ++i) {
+            lr[2 * i] = lr[2 * i + 1] = (float)(amp * sin(t));
+            t += 6.283185307179586 * hz / 48000.0;
+        }
+        const float was = s->gain_db;
+        (void)sp1_program_update(s, lr, 1.0f);
+        *slew = fmax(*slew, fabs((double)(s->gain_db - was)) * 750.0 / 16.0);
+    }
+    return (double)s->gain_db - before;
+}
+
+static void test_program_loudness(void) {
+    sp1_program_t s;
+    double slew = 0.0;
+
+    /* a stereo 997 hz sine at -20 dbfs reads -20 lufs per channel pair law: -20 - 3.01 + 3.01 */
+    sp1_program_init(&s);
+    CHECK(!s.on && s.gain == 1.0f, "adaptive loudness must start off");
+    (void)program_run(&s, -20.0, 997.0, 12.0, &slew);
+    CHECK(fabs((double)sp1_program_lufs(&s) + 20.0) < 0.2, "1 kHz calibration off by more than 0.2 LU");
+
+    /* cinema dialogue level: boost settles at target, slower than 1 db/s */
+    sp1_program_init(&s);
+    (void)program_run(&s, -27.0, 997.0, 30.0, &slew);
+    CHECK(fabs((double)s.gain_db - 9.0) < 0.2, "-27 LUFS must settle at +9 dB");
+    CHECK(slew < 1.0, "gain must move slower than 1 dB/s");
+
+    /* silence and a gated whisper freeze it */
+    CHECK(fabs(program_run(&s, -140.0, 997.0, 20.0, &slew)) < 0.021, "gain must freeze on silence");
+    (void)program_run(&s, -27.0, 997.0, 2.0, &slew);
+    CHECK(fabs(program_run(&s, -45.0, 997.0, 5.0, &slew)) < 0.05, "a quiet passage must not raise the gain");
+
+    /* clamps, both ways, and a programme that moves down for good is followed again */
+    (void)program_run(&s, 0.0, 997.0, 60.0, &slew);
+    CHECK(fabs((double)s.gain_db + 10.0) < 1e-3, "loud programme must clamp at -10 dB");
+    (void)program_run(&s, -40.0, 997.0, 90.0, &slew);
+    CHECK(fabs((double)s.gain_db - 10.0) < 1e-3, "quiet programme must clamp at +10 dB");
+    CHECK(slew < 1.0, "gain must move slower than 1 dB/s");
+
+    /* a bad sample only restarts the measurement */
+    float bad[2 * 64] = {0};
+    bad[8] = NAN;
+    for (unsigned b = 0; b < 48u; ++b) {
+        (void)sp1_program_update(&s, bad, 1.0f);
+        bad[8] = 0.0f;
+    }
+    CHECK(isfinite(s.gain) && isfinite(s.slow) && s.z[0][0] == 0.0f, "NaN must not stick");
+
+    /* 12 khz phase-0 sine must not alias to silence */
+    sp1_program_init(&s);
+    (void)program_run(&s, -6.0, 12000.0, 12.0, &slew);
+    CHECK(s.seen > 100u && sp1_program_lufs(&s) > -10.0f && sp1_program_lufs(&s) < 2.0f,
+          "12 kHz sine must be measured without decimation aliasing");
+    printf("  [PASS] test_program_loudness (max slew %.2f dB/s)\n", slew);
+}
+
 int main(void) {
-    printf("SP-1 ISO 226:2023 Dynamic Loudness C11 Unit Suite\n");
+    printf("SP1 ISO 226:2023 Dynamic Loudness C11 Unit Suite\n");
     test_unity_bypass();
     test_nan_inf_subnormal_immunity();
     test_inplace_equals_outofplace();
     test_zipper_free_sweep_and_mode_toggle();
     test_headroom_and_state_size();
+    test_program_loudness();
     if (g_failures != 0) {
         fprintf(stderr, "FAILED: %d assertion(s)\n", g_failures);
         return 1;
     }
-    printf("ALL 5/5 C UNIT TESTS PASSED\n");
+    printf("ALL 6/6 C UNIT TESTS PASSED\n");
     return 0;
 }

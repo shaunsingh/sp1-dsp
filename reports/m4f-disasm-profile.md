@@ -1,4 +1,4 @@
-# SP-1 ARM Cortex-M4F Disassembly & Cycle Hotspot Profile
+# SP1 ARM Cortex-M4F Disassembly & Cycle Hotspot Profile
 
 Target: `sp1/nrf52840` (64 MHz Cortex-M4F, `fpv4-sp-d16`, `-mfloat-abi=hard`, `FPSCR.FZ=1`)
 Artifact: `spfw/dist/zephyr.elf` (Zephyr v4.3.1, SDK 0.17.4 `arm-zephyr-eabi-gcc 12.2.0`)

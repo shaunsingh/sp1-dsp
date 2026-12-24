@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""SP-1 HIL bring-up with pyserial and optional hidapi."""
+"""SP1 HIL bring-up with pyserial and optional hidapi."""
 import argparse
 import glob
 import time
@@ -47,7 +47,7 @@ def run_hid_check():
 
 
 def main():
-    ap = argparse.ArgumentParser(description="SP-1 first-hardware HIL bring-up suite")
+    ap = argparse.ArgumentParser(description="SP1 first-hardware HIL bring-up suite")
     ap.add_argument("--port", help="CDC-ACM serial port (auto-detect if omitted)")
     ap.add_argument("--soak", type=int, default=0, help="UAC2 soak duration in seconds (polls status 1 Hz)")
     ap.add_argument("--pincheck", action="store_true", help="Run interactive LED/ADC pincheck")
@@ -56,7 +56,7 @@ def main():
 
     port = args.port or find_cdc_port()
     if not port:
-        print("No SP-1 CDC-ACM serial port found.")
+        print("No SP1 CDC-ACM serial port found.")
         return 1
 
     try:

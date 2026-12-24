@@ -10,7 +10,9 @@
 
 #define NVS_ID_PREFS     1U
 #define NVS_ID_BT_BOND   2U
-// key range for tagged slot records; prefs and bond keep ids 1..2
+#define NVS_ID_PHONE     3U
+#define NVS_ID_HEADSET   5U
+// key range for tagged slot records
 #define NVS_ID_SLOT_BASE 44U
 
 #define STORAGE_NODE DT_NODELABEL(storage_partition)
@@ -60,7 +62,7 @@ int sp1_nvs_load_slot(uint8_t slot_idx, sp1_peq_profile_t *out)
 			return 0;
 		}
 	}
-	// fresh boot / unprogrammed slot: serve factory dyson zone preset
+	// fresh boot / unprogrammed slot: serve flat default (user presets live in sp.fnl)
 	*out = g_sp1_default_presets[slot_idx];
 	return 0;
 }
@@ -114,4 +116,20 @@ int sp1_nvs_save_bt_bond(const cybt_bond_t *bond)
 	ssize_t n = nvs_write(&g_fs, NVS_ID_BT_BOND, bond, sizeof(*bond));
 
 	return (n >= 0) ? 0 : (int)n;
+}
+
+static uint16_t peer_id(uint8_t slot) { return slot == CYBT_PEER_HEADSET ? NVS_ID_HEADSET : NVS_ID_PHONE; }
+
+int sp1_nvs_load_peer(uint8_t slot, uint8_t rec[CYBT_PEER_LEN])
+{
+	if (!g_ready) return -EINVAL;
+	return nvs_read(&g_fs, peer_id(slot), rec, CYBT_PEER_LEN) == (ssize_t)CYBT_PEER_LEN ? 0 : -ENOENT;
+}
+
+int sp1_nvs_save_peer(uint8_t slot, const uint8_t rec[CYBT_PEER_LEN])
+{
+	if (!g_ready) return -EINVAL;
+	const ssize_t n = nvs_write(&g_fs, peer_id(slot), rec, CYBT_PEER_LEN);
+
+	return n >= 0 ? 0 : (int)n;
 }

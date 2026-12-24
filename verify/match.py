@@ -50,8 +50,9 @@ def reference(seed, kind='pink'):
 def check():
     root = Path(__file__).resolve().parents[1]
     with tempfile.TemporaryDirectory(dir=os.environ.get('TMPDIR')) as tmp:
+        subprocess.run([sys.executable, 'verify/presets.py', str(root / 'sp.fnl'), str(Path(tmp) / 'testpresets.h')], cwd=root, check=True)
         path = Path(tmp) / 'controls.so'
-        subprocess.run([os.environ.get('CC', 'clang'), '-O2', '-ffp-contract=off', '-shared', '-fPIC', '-Idsp', 'verify/controls.c', 'dsp/peq.c', 'dsp/spatial.c', 'dsp/loudness.c', '-lm', '-o', path], cwd=root, check=True)
+        subprocess.run([os.environ.get('CC', 'clang'), '-O2', '-ffp-contract=off', '-shared', '-fPIC', '-Idsp', f'-I{tmp}', 'verify/controls.c', 'dsp/peq.c', 'dsp/ahead.c', 'dsp/spatial.c', 'dsp/loudness.c', '-lm', '-o', path], cwd=root, check=True)
         lib = ct.CDLL(str(path))
     process = lib.render
     process.argtypes = [ct.c_int, ct.c_void_p, ct.c_void_p, ct.c_size_t]

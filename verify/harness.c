@@ -3,7 +3,7 @@
 #include <string.h>
 
 #include "walkplay.h"
-#include "../dsp/data/presets.h"
+#include "testpresets.h"
 
 static int g_commit_count;
 static uint8_t g_last_commit_slot;
@@ -19,8 +19,8 @@ static void on_commit(void *ctx, uint8_t slot, const sp1_peq_profile_t *prof)
 static void on_slot(void *ctx, uint8_t slot)
 {
 	wp_proto_state_t *st = ctx;
-	if (slot < SP1_NUM_DEFAULT_PRESETS) {
-		st->live = g_sp1_default_presets[slot];
+	if (slot < SP1_NUM_TEST_PRESETS) {
+		st->live = g_sp1_test_presets[slot];
 		st->staged = st->live;
 		st->active_slot_idx = slot;
 	}

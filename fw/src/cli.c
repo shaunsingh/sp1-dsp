@@ -1,9 +1,13 @@
 #include "cli.h"
 #include "audio.h"
 #include "avrcp.h"
+#include "btdecode.h"
 #include "cs42l42.h"
 #include "cybt.h"
+#include "hcd.h"
+#include "hciuart.h"
 #include "line.h"
+#include "route.h"
 #include "safety.h"
 #include "tas2505.h"
 #include "ui.h"
@@ -11,6 +15,7 @@
 
 #include <math.h>
 #include <nrfx.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -19,7 +24,7 @@
 #include <zephyr/kernel.h>
 #include <zephyr/sys/ring_buffer.h>
 
-RING_BUF_DECLARE(g_rx_rb, 128);
+RING_BUF_DECLARE(g_rx_rb, 512);
 RING_BUF_DECLARE(g_tx_rb, 1024);
 static struct k_spinlock g_rx_lock;
 static struct k_spinlock g_tx_lock;
@@ -27,9 +32,14 @@ static struct k_spinlock g_tx_lock;
 static const struct device *g_uart;
 static const sp1_cli_ops_t *g_ops;
 static sp1_line_t g_line;
-static bool g_rx_lost;
-static uint32_t g_rx_dropped;
+static bool g_rx_full;
 static uint32_t g_tx_dropped;
+
+static const char *const image_names[] = { "none", "ready", "runs", "failed" };
+static const char *const codec_names[] = { "none", "sbc", "aac" };
+static const char *const codec_modes[] = { "auto", "js51", "xq" };
+static const char *const input_modes[SP1_IN_COUNT] = { "auto", "usb", "bt" };
+static const char *const usb_modes[] = { "2.0", "5.1", "5.1.2", "7.1" };
 
 static void cdc_uart_isr(const struct device *dev, void *user_data)
 {
@@ -38,18 +48,20 @@ static void cdc_uart_isr(const struct device *dev, void *user_data)
 	while (uart_irq_update(dev), uart_irq_is_pending(dev)) {
 		if (uart_irq_rx_ready(dev)) {
 			uint8_t buf[64];
-			int n = uart_fifo_read(dev, buf, sizeof(buf));
+			k_spinlock_key_t key = k_spin_lock(&g_rx_lock);
+			const uint32_t space = ring_buf_space_get(&g_rx_rb);
+
+			// unread packets stay with the class and the host waits
+			if (!space) {
+				g_rx_full = true;
+				uart_irq_rx_disable(dev);
+			}
+			k_spin_unlock(&g_rx_lock, key);
+			const int n = space ? uart_fifo_read(dev, buf, (int)MIN(space, sizeof(buf))) : 0;
 
 			if (n > 0) {
-				k_spinlock_key_t key = k_spin_lock(&g_rx_lock);
-
-				// after a loss drop everything until the poll reaches the gap
-				uint32_t put = g_rx_lost ? 0U : ring_buf_put(&g_rx_rb, buf, (uint32_t)n);
-
-				if (put < (uint32_t)n) {
-					g_rx_lost = true;
-					g_rx_dropped += (uint32_t)n - put;
-				}
+				key = k_spin_lock(&g_rx_lock);
+				(void)ring_buf_put(&g_rx_rb, buf, (uint32_t)n);
 				k_spin_unlock(&g_rx_lock, key);
 			}
 		}
@@ -96,6 +108,17 @@ static void cli_puts(const char *s)
 	uart_irq_tx_enable(g_uart);
 }
 
+static void __printf_like(1, 2) cli_printf(const char *fmt, ...)
+{
+	char text[560];
+	va_list args;
+
+	va_start(args, fmt);
+	(void)vsnprintf(text, sizeof(text), fmt, args);
+	va_end(args);
+	cli_puts(text);
+}
+
 void sp1_cdc_cli_emit(const char *line)
 {
 	cli_puts(line);
@@ -112,9 +135,10 @@ static bool parse_db(const char *s, float *out)
 			dot = true;
 			continue;
 		}
-		if (*s < '0' || *s > '9' || value > 99999999U) return false;
+		if (*s < '0' || *s > '9') return false;
 		digits = true;
 		if (scale == 1000000U) continue;
+		if (value > 99999999U) return false;
 		value = value * 10U + (unsigned)(*s - '0');
 		if (dot) scale *= 10U;
 	}
@@ -144,17 +168,20 @@ static int fmt_stage(char *dst, size_t cap, const char *name, const sp1_stage_cy
 static bool parse_uint_strict(const char *s, int lo, int hi, int *out)
 {
 	if (!s || *s == '\0') return false;
-	char *end = NULL;
-	long v = strtol(s, &end, 10);
+	long v = 0;
 
-	if (end == s || *end != '\0' || v < lo || v > hi) return false;
+	// strtol would take signs and leading spaces
+	for (const char *p = s; *p; ++p) {
+		if (*p < '0' || *p > '9' || v > hi) return false;
+		v = v * 10 + (*p - '0');
+	}
+	if (v < lo || v > hi) return false;
 	*out = (int)v;
 	return true;
 }
 
 static void stream_status(void)
 {
-	char text[200];
 	unsigned ch = sp1_audio_channels();
 	bool bed = ch > 2U;
 	bool active = sp1_usb_is_streaming();
@@ -165,21 +192,512 @@ static void stream_status(void)
 	unsigned msk = ch == 2U ? 3U : (ch == 6U ? 0x060fU :
 		(sp1_audio_get_atmos_layout() == SP1_LAYOUT_7_1 ? 0x063fU : 0x560fU));
 	unsigned bits = ch == 8U ? 16U : 24U;
-	snprintf(text, sizeof(text), "usb_ch=%u mask=0x%04x pcm=48000/%u active=%u render_mode=%s rejected=%u objects=no\r\n",
-		 ch, msk, bits, active, active ? path : "idle", sp1_usb_rx_rejected());
-	cli_puts(text);
+	cli_printf("usb_ch=%u mask=0x%04x pcm=48000/%u active=%u render_mode=%s rejected=%u objects=no\r\n",
+		   ch, msk, bits, active, active ? path : "idle", sp1_usb_rx_rejected());
 	uint32_t mask = active ? sp1_audio_activity() : 0;
-	snprintf(text, sizeof(text), "%s_layout=%s mode=%s target=%s active_ch_mask=0x%02x%s\r\n",
-		 bed ? "bed" : "synthetic", sp1_atmos_layout_name(sp1_audio_get_atmos_layout()),
-		 sp1_atmos_mode_name(sp1_audio_get_atmos_mode()),
-		 sp1_atmos_target_name(sp1_audio_get_atmos_target()), mask,
-		 !bed ? " (not measured)" : (mask && !(mask & ~3U) ? " front-only" : ""));
-	cli_puts(text);
+	cli_printf("%s_layout=%s mode=%s target=%s active_ch_mask=0x%02x%s\r\n",
+		   bed ? "bed" : "synthetic", sp1_atmos_layout_name(sp1_audio_get_atmos_layout()),
+		   sp1_atmos_mode_name(sp1_audio_get_atmos_mode()),
+		   sp1_atmos_target_name(sp1_audio_get_atmos_target()), mask,
+		   !bed ? " (not measured)" : (mask && !(mask & ~3U) ? " front-only" : ""));
+}
+
+static bool parse_hex(const char *s, uint8_t *dst, size_t n)
+{
+	for (size_t i = 0; i < 2U * n; ++i) {
+		const char c = s[i];
+		const int v = c >= '0' && c <= '9' ? c - '0' : (c | 32) >= 'a' && (c | 32) <= 'f' ? (c | 32) - 'a' + 10 : -1;
+
+		if (v < 0) return false;
+		dst[i / 2U] = (uint8_t)(i & 1U ? dst[i / 2U] | v : v << 4);
+	}
+	return true;
+}
+
+static int find_word(const char *word, const char *const *list, size_t n)
+{
+	for (size_t i = 0U; i < n; ++i) {
+		if (strcmp(word, list[i]) == 0) return (int)i;
+	}
+	return -1;
+}
+
+// next word of the line, ended in place
+static char *next_word(char **line)
+{
+	char *word = *line, *end = strchr(word, ' ');
+
+	*line = end ? end + 1 : word + strlen(word);
+	if (end) *end = '\0';
+	return word;
+}
+
+static sp1_hcd_err_t hcd_cmd(char *arg)
+{
+	const char *verb = next_word(&arg);
+	int n = 0;
+
+	if (strcmp(verb, "begin") == 0) {
+		uint8_t crc[4], sha[32];
+		const char *len = next_word(&arg), *crc_s = next_word(&arg), *sha_s = next_word(&arg);
+		int version;
+
+		if (!parse_uint_strict(len, 1, (int)SP1_HCD_MAX, &n) || strlen(crc_s) != 8U || strlen(sha_s) != 64U ||
+		    !parse_hex(crc_s, crc, 4) || !parse_hex(sha_s, sha, 32) ||
+		    !parse_uint_strict(arg, 0, 255, &version)) return SP1_HCD_ARG;
+		return sp1_hcd_begin((uint32_t)n, (uint32_t)crc[0] << 24 | (uint32_t)crc[1] << 16 | (uint32_t)crc[2] << 8 | crc[3],
+				     sha, (uint32_t)version);
+	}
+	if (strcmp(verb, "chunk") == 0) {
+		static uint8_t data[SP1_HCD_CHUNK];
+		const char *off = next_word(&arg);
+		const size_t len = strlen(arg);
+
+		if (!parse_uint_strict(off, 0, (int)SP1_HCD_MAX, &n) || !len || (len & 1U) || len > 2U * sizeof(data) ||
+		    !parse_hex(arg, data, len / 2U)) return SP1_HCD_ARG;
+		return sp1_hcd_chunk((uint32_t)n, data, len / 2U);
+	}
+	if (*arg) return SP1_HCD_ARG;
+	if (strcmp(verb, "abort") == 0) {
+		sp1_hcd_abort();
+		return SP1_HCD_OK;
+	}
+	const bool commit = strcmp(verb, "commit") == 0;
+
+	if (!commit && strcmp(verb, "erase") != 0) return SP1_HCD_ARG;
+	const sp1_hcd_err_t err = commit ? sp1_hcd_commit() : sp1_hcd_erase();
+
+	if (!err) sp1_cybt_image_changed();
+	return err;
+}
+
+// a field that does not fit is left out whole
+static size_t __printf_like(4, 5) add(char *out, size_t cap, size_t at, const char *fmt, ...)
+{
+	va_list args;
+
+	va_start(args, fmt);
+	const int n = vsnprintf(out + at, cap - at, fmt, args);
+
+	va_end(args);
+	if (n >= 0 && (size_t)n < cap - at) return at + (size_t)n;
+	out[at] = '\0';
+	return at;
+}
+
+static size_t boot_status(char *out, size_t cap, size_t at)
+{
+	static const char *const err[] = { "ok", "store", "silent", "rate", "mini", "record", "launch", "banner" };
+	static const char *const step[] = { "store", "reset", "baud", "mini", "write", "launch", "banner", "done" };
+	cybt_boot_diag boot[2];
+
+	sp1_cybt_boot_diag(boot);
+	const cybt_boot_diag *d = &boot[0], *first = &boot[1];
+
+	if (d->err) {
+		at = add(out, cap, at, " boot=%s boot_step=%s boot_baud=%u boot_rec=%u boot_op=0x%04x boot_status=%d boot_rx=%s",
+			 err[d->err], step[d->step], d->baud, d->rec, d->op, d->status, d->rx_len ? "" : "-");
+		for (size_t i = 0U; i < d->rx_len; ++i) at = add(out, cap, at, "%02x", d->rx[i]);
+	} else if (d->step == CYBT_STEP_DONE) {
+		// the port ends up fast, the download itself never is
+		at = add(out, cap, at, " boot=ok boot_dl=%u", CYBT_BOOT_BAUD);
+	} else {
+		at = add(out, cap, at, " boot=none");
+	}
+	if (first->err) at = add(out, cap, at, " boot_first=%s:%s:%u:%u:0x%04x:%d", err[first->err], step[first->step],
+				 first->baud, first->rec, first->op, first->status);
+	return at;
+}
+
+static const char *role_error(int err)
+{
+	return err == -ENOTSUP ? " needs the controller image, see bt load-hcd" :
+	       err == -ENOENT ? " nothing paired yet" : err ? " failed" : "";
+}
+
+static const char *active_sbc_name(const cybt_ctx_t *bt)
+{
+	return !cybt_audio_up(bt->state) ? "none" : !bt->v2 ? "stock" : !sp1_cybt_codec_known() ? "pending" :
+	       sp1_cybt_js51() ? "js51" : "xq";
+}
+
+static void bt_status(const cybt_ctx_t *bt)
+{
+	char out[560];
+	sp1_cybt_diag_t diag;
+	sp1_btinfo_t info;
+
+	sp1_cybt_diag(&diag);
+	sp1_btdecode_info(&info);
+	// one write with room kept for the line end, so a full buffer never splits it
+	const size_t cap = sizeof(out) - 2U;
+	size_t at = add(out, cap, 0U,
+		 "BT state=%s scans=%u bond=%u rx=%u frames=%u hcd=%s sbc=%s phone=%s phone_bond=%u codec=%s rate=%u buffer=%u ppm=%d losses=%u crc=%u rebuffers=%u underruns=%u dropped=%u rest=%u%% spatial_held=%u last_st=%d",
+		 cybt_state_name(bt->state), bt->scan_count, cybt_headset(bt) != NULL,
+		 diag.rx_bytes, diag.frames, image_names[sp1_cybt_image()],
+		 active_sbc_name(bt),
+		 bt->phone.streaming ? "playing" : bt->phone.linked ? "linked" :
+		 sp1_cybt_phone_pairing() ? "pairing" : "none", (bt->peer_ok >> CYBT_PEER_PHONE) & 1U,
+		 codec_names[info.codec % 3U], info.hz, info.buffer_ms, info.ppm, info.losses, info.crc,
+		 info.rebuffers, info.underruns, diag.dropped, info.rest_pct, sp1_audio_spatial_held(), diag.last_status);
+	at = boot_status(out, cap, at);
+	memcpy(out + at, "\r\n", 3U);
+	cli_puts(out);
+}
+
+static void bt_diag(const cybt_ctx_t *bt)
+{
+	sp1_cybt_diag_t diag;
+	sp1_cybt_stats_t mid;
+	sp1_btdiag_t bd;
+
+	sp1_cybt_stats(&mid);
+	if (bt->v2 && bt->state != CYBT_STATE_OFF) {
+		const uint32_t prev = mid.seq;
+
+		if (sp1_cybt_request_stats() == 0) {
+			for (unsigned w = 0U; w < 8U; ++w) {
+				k_msleep(10);
+				sp1_cybt_poll();
+				sp1_cybt_stats(&mid);
+				if (mid.seq != prev) break;
+			}
+		}
+	}
+	sp1_cybt_diag(&diag);
+	sp1_btdecode_diag(&bd);
+	cli_printf("BT DIAG hdr=%u,%u,%u,%u,%u,%u ce=%u ovf=%u gap=%u dec=%u latm=%d aac=%d uerr=%u stg=%u last_st=%d err_op=0x%04x "
+		   "f=%d/%u[%02x%02x%02x%02x%02x%02x%02x%02x] "
+		   "l=%d/%u[%02x%02x%02x%02x%02x%02x%02x%02x] "
+		   "mid=%u/%u/%u/%u/0x%02x\r\n",
+		   bd.hdr_err[0], bd.hdr_err[1], bd.hdr_err[2],
+		   bd.hdr_err[3], bd.hdr_err[4], bd.hdr_err[5],
+		   bd.codec_err, bd.overflows, bd.gaps, bd.undecoded,
+		   bd.latm.err, bd.aac_err, sp1_hciuart_errors(),
+		   diag.last_stage, diag.last_status, diag.last_err_op,
+		   bd.frame.err, bd.frame.len,
+		   bd.frame.head[0], bd.frame.head[1], bd.frame.head[2], bd.frame.head[3],
+		   bd.frame.head[4], bd.frame.head[5], bd.frame.head[6], bd.frame.head[7],
+		   bd.latm.err, bd.latm.len,
+		   bd.latm.head[0], bd.latm.head[1], bd.latm.head[2], bd.latm.head[3],
+		   bd.latm.head[4], bd.latm.head[5], bd.latm.head[6], bd.latm.head[7],
+		   mid.rx_pkts, mid.tx_sent, mid.tx_drops, mid.xoff_hits, mid.flags);
+}
+
+static void bt_caps(void)
+{
+	const struct cybt_caps *caps = sp1_cybt_caps();
+	sp1_cybt_diag_t diag;
+
+	sp1_cybt_diag(&diag);
+	cli_printf("BT CAPS valid=%u rx=%u frames=%u junk=%u last=0x%04x le=%u gatt=%u audio=%u spp=%u hf=%u ct=%u tg=%u ver=%02x%02x%02x%02x%02x%02x%02x%02x%02x groups=",
+		   caps->valid, diag.rx_bytes, diag.frames, diag.junk, diag.last_op,
+		   cybt_caps_has_group(caps, CYBT_GROUP_LE),
+		   cybt_caps_has_group(caps, CYBT_GROUP_GATT),
+		   cybt_caps_has_group(caps, CYBT_GROUP_AUDIO),
+		   cybt_caps_has_group(caps, CYBT_GROUP_SPP),
+		   cybt_caps_has_group(caps, CYBT_GROUP_HF),
+		   cybt_caps_has_group(caps, CYBT_GROUP_AVRC_CONTROLLER),
+		   cybt_caps_has_group(caps, CYBT_GROUP_AVRC_TARGET),
+		   caps->version[0], caps->version[1], caps->version[2],
+		   caps->version[3], caps->version[4], caps->version[5],
+		   caps->version[6], caps->version[7], caps->version[8]);
+	bool any = false;
+
+	for (uint32_t g = 0U; g < 256U; g++) {
+		if (cybt_caps_has_group(caps, (uint8_t)g)) {
+			cli_printf(any ? " %02x" : "%02x", (unsigned)g);
+			any = true;
+		}
+	}
+	cli_puts(any ? "\r\n" : "none\r\n");
+}
+
+static void bt_list(const cybt_ctx_t *bt)
+{
+	cli_printf("BT LIST count=%u\r\n", bt->scan_count);
+	for (uint8_t i = 0U; i < bt->scan_count; i++) {
+		const cybt_device_t *dev = &bt->scan_results[i];
+		uint8_t a[6];
+
+		if (bt->v2) memcpy(a, dev->bda, sizeof(a));
+		else cybt_reverse_bda(a, dev->bda);
+		cli_printf("  [%u] %02x:%02x:%02x:%02x:%02x:%02x rssi=%d %s cod=0x%06x sink=%u zone=%u\r\n",
+			   i, a[0], a[1], a[2], a[3], a[4], a[5],
+			   dev->rssi, dev->name, dev->cod, cybt_device_is_audio_sink(dev), dev->zone);
+	}
+}
+
+static void bt_cmd(char *sub)
+{
+	const cybt_ctx_t *bt = sp1_cybt_ctx();
+
+	if (strcmp(sub, "status") == 0) {
+		bt_status(bt);
+	} else if (strcmp(sub, "diag") == 0) {
+		bt_diag(bt);
+	} else if (strcmp(sub, "on") == 0) {
+		sp1_cybt_set_enabled(true);
+		cli_puts("BT ON\r\n");
+	} else if (strcmp(sub, "probe") == 0) {
+		if (bt->state == CYBT_STATE_OFF) {
+			sp1_cybt_set_enabled(true);
+			for (uint32_t waited = 0U; waited < 600U; waited += 25U) {
+				if (sp1_cybt_ctx()->state == CYBT_STATE_IDLE) {
+					break;
+				}
+				k_msleep(25);
+			}
+			if (sp1_cybt_ctx()->state == CYBT_STATE_IDLE) {
+				k_msleep(50);
+			}
+		}
+		int r = sp1_cybt_probe_caps();
+
+		if (r == 0) {
+			cli_puts("BT PROBE sent\r\n");
+		} else {
+			cli_printf("ERR bt probe %d\r\n", r);
+		}
+	} else if (strcmp(sub, "caps") == 0) {
+		bt_caps();
+	} else if (strcmp(sub, "scan") == 0) {
+		(void)sp1_cybt_scan();
+		cli_puts("BT SCAN started\r\n");
+	} else if (strcmp(sub, "list") == 0) {
+		bt_list(bt);
+	} else if (strcmp(sub, "stream start") == 0) {
+		int r = sp1_cybt_start_stream();
+
+		cli_printf(r == 0 ? "BT STREAM STARTED\r\n" : "BT STREAM ERR %d\r\n", r);
+	} else if (strcmp(sub, "stream stop") == 0) {
+		(void)sp1_cybt_stop_stream();
+		cli_puts("BT STREAM STOPPED\r\n");
+	} else if (strcmp(sub, "pair") == 0) {
+		cli_puts(sp1_cybt_pair_first() == 0 ? "BT PAIR connecting best result\r\n" : "BT PAIR no scan results\r\n");
+	} else if (strcmp(sub, "connect") == 0) {
+		if (cybt_headset(bt)) {
+			sp1_cybt_set_enabled(true);
+			(void)sp1_cybt_connect_headset();
+			cli_puts("BT CONNECT bonded peer\r\n");
+		} else cli_puts("BT CONNECT no bond stored\r\n");
+	} else if (strcmp(sub, "disconnect") == 0) {
+		(void)sp1_cybt_stop_stream();
+		(void)sp1_cybt_disconnect();
+		cli_puts("BT DISCONNECTED\r\n");
+	} else if (strcmp(sub, "off") == 0) {
+		sp1_cybt_set_enabled(false);
+		cli_puts("BT OFF\r\n");
+	} else if ((strncmp(sub, "source ", 7) == 0 || strncmp(sub, "sink ", 5) == 0) && g_ops && g_ops->bt_role) {
+		const bool sink = sub[1] == 'i';
+		const char *verb = sub + (sink ? 5 : 7);
+		const int act = strcmp(verb, "pair") == 0 ? SP1_BT_PAIR : strcmp(verb, "connect") == 0 ? SP1_BT_CONNECT :
+				strcmp(verb, "off") == 0 ? SP1_BT_OFF : -1;
+
+		if (act < 0) {
+			cli_puts("ERR bt source|sink pair|connect|off\r\n");
+			return;
+		}
+		const int err = g_ops->bt_role(sink, (sp1_bt_action_t)act);
+
+		cli_printf("%s bt %s%s\r\n", err ? "ERR" : "OK", sub, role_error(err));
+	} else if (strcmp(sub, "codec") == 0) {
+		const uint8_t m = sp1_cybt_src_codec();
+
+		cli_printf("BT CODEC %s active=%s\r\n", codec_modes[m < ARRAY_SIZE(codec_modes) ? m : 1U],
+			   active_sbc_name(bt));
+	} else if (strncmp(sub, "codec ", 6) == 0) {
+		const char *arg = sub + 6;
+		const int mode = find_word(arg, codec_modes, ARRAY_SIZE(codec_modes));
+
+		if (mode < 0) {
+			cli_puts("ERR bt codec auto|js51|xq\r\n");
+			return;
+		}
+		const int err = sp1_cybt_set_src_codec((uint8_t)mode);
+
+		cli_printf("%s bt codec %s%s\r\n", err ? "ERR" : "OK", arg,
+			   err == -ENODEV ? " controller not ready" : err ? " failed" : "");
+	} else if (strncmp(sub, "input ", 6) == 0 && g_ops && g_ops->set_input) {
+		const char *arg = sub + 6;
+		const int mode = find_word(arg, input_modes, ARRAY_SIZE(input_modes));
+
+		if (mode < 0) {
+			cli_puts("ERR bt input auto|usb|bt\r\n");
+			return;
+		}
+		const int err = g_ops->set_input((uint8_t)mode);
+
+		cli_printf("%s bt input %s%s\r\n", err ? "ERR" : "OK", arg, role_error(err));
+	} else if (strncmp(sub, "load-hcd ", 9) == 0) {
+		const sp1_hcd_err_t err = hcd_cmd(sub + 9);
+
+		cli_printf("%s hcd %s\r\n", err ? "ERR" : "OK", sp1_hcd_error(err));
+	} else if (strcmp(sub, "avrcp caps") == 0) {
+		cli_printf("AVRCP caps_valid=%u ct=%u tg=%u\r\n",
+			   sp1_cybt_avrcp_caps_valid(), sp1_cybt_avrcp_has_ct(), sp1_cybt_avrcp_has_tg());
+	} else if (strcmp(sub, "avrcp play") == 0) {
+		cli_puts(sp1_cybt_avrcp_play() == 0 ? "AVRCP PLAY\r\n" : "AVRCP UNSUPPORTED/OFFLINE\r\n");
+	} else if (strcmp(sub, "avrcp pause") == 0) {
+		cli_puts(sp1_cybt_avrcp_pause() == 0 ? "AVRCP PAUSE\r\n" : "AVRCP UNSUPPORTED/OFFLINE\r\n");
+	} else if (strcmp(sub, "avrcp next") == 0) {
+		cli_puts(sp1_cybt_avrcp_next() == 0 ? "AVRCP NEXT\r\n" : "AVRCP UNSUPPORTED/OFFLINE\r\n");
+	} else if (strcmp(sub, "avrcp prev") == 0) {
+		cli_puts(sp1_cybt_avrcp_prev() == 0 ? "AVRCP PREV\r\n" : "AVRCP UNSUPPORTED/OFFLINE\r\n");
+	} else if (strncmp(sub, "avrcp vol ", 10) == 0) {
+		int pct = 0;
+		int r = parse_uint_strict(sub + 10, 0, 100, &pct) ?
+			sp1_cybt_avrcp_set_vol_pct((uint8_t)pct) : -EINVAL;
+		cli_printf(r == 0 ? "AVRCP VOL %d%%\r\n" : "AVRCP VOL ERR %d\r\n",
+			   r == 0 ? pct : r);
+	} else cli_puts("ERR bt status|on|probe|caps|scan|list|pair|connect|stream start|stop|off|codec|source|sink pair|connect|off|load-hcd ...|avrcp ...\r\n");
+}
+
+static void dyson_cmd(const char *sub)
+{
+	if (strcmp(sub, "status") == 0) {
+		bool ref = g_ops->get_dyson_anc && g_ops->get_dyson_eq && g_ops->get_dyson_fan &&
+			   g_ops->get_dyson_anc() == 0 && g_ops->get_dyson_eq() == 0 &&
+			   g_ops->get_dyson_fan() == 0;
+		cli_printf("DYSON anc=%u eq=%u fan=%u visor=%u eq_locked=%u ref=%u\r\n",
+			   g_ops->get_dyson_anc ? g_ops->get_dyson_anc() : 0U,
+			   g_ops->get_dyson_eq ? g_ops->get_dyson_eq() : 0U,
+			   g_ops->get_dyson_fan ? g_ops->get_dyson_fan() : 0U,
+			   g_ops->get_dyson_visor ? g_ops->get_dyson_visor() : 0U,
+			   g_ops->get_bypass ? !g_ops->get_bypass() : 0U,
+			   ref);
+	} else if (strncmp(sub, "anc ", 4) == 0 && g_ops->set_dyson_anc) {
+		if (strcmp(sub + 4, "nc") == 0) g_ops->set_dyson_anc(0U);
+		else if (strcmp(sub + 4, "trans") == 0) g_ops->set_dyson_anc(2U);
+		else if (strcmp(sub + 4, "off") == 0) g_ops->set_dyson_anc(3U);
+		else { cli_puts("ERR dyson anc nc|trans|off\r\n"); return; }
+	} else if (strncmp(sub, "eq ", 3) == 0 && g_ops->set_dyson_eq) {
+		if (strcmp(sub + 3, "enh") == 0) g_ops->set_dyson_eq(0U);
+		else if (strcmp(sub + 3, "bass") == 0) g_ops->set_dyson_eq(1U);
+		else if (strcmp(sub + 3, "neut") == 0) g_ops->set_dyson_eq(2U);
+		else { cli_puts("ERR dyson eq enh|bass|neut\r\n"); return; }
+	} else if (strncmp(sub, "fan ", 4) == 0 && g_ops->set_dyson_fan) {
+		if (strcmp(sub + 4, "off") == 0) g_ops->set_dyson_fan(0U);
+		else if (strcmp(sub + 4, "rest") == 0) g_ops->set_dyson_fan(1U);
+		else if (strcmp(sub + 4, "light") == 0) g_ops->set_dyson_fan(2U);
+		else if (strcmp(sub + 4, "mod") == 0) g_ops->set_dyson_fan(3U);
+		else { cli_puts("ERR dyson fan off|rest|light|mod\r\n"); return; }
+	} else if (strcmp(sub, "visor 0") == 0 && g_ops->set_dyson_visor) {
+		g_ops->set_dyson_visor(false);
+		cli_puts("DYSON VISOR 0\r\n");
+	} else if (strcmp(sub, "visor 1") == 0 && g_ops->set_dyson_visor) {
+		g_ops->set_dyson_visor(true);
+		cli_puts("DYSON VISOR 1\r\n");
+	} else {
+		cli_puts("ERR dyson status|anc nc|trans|off|eq enh|bass|neut|fan off|rest|light|mod|visor 0|1\r\n");
+	}
+}
+
+static void loudness_cmd(const char *sub)
+{
+	char a[16], bq[16];
+
+	if (strcmp(sub, "off") == 0) { sp1_audio_set_loudness_mode(SP1_LOUDNESS_OFF); cli_puts("LOUDNESS OFF\r\n"); }
+	else if (strcmp(sub, "apple") == 0) { sp1_audio_set_loudness_mode(SP1_LOUDNESS_APPLE); cli_puts("LOUDNESS APPLE\r\n"); }
+	else if (strcmp(sub, "full") == 0) { sp1_audio_set_loudness_mode(SP1_LOUDNESS_FULL); cli_puts("LOUDNESS FULL\r\n"); }
+	else if ((strcmp(sub, "adaptive on") == 0 || strcmp(sub, "adaptive off") == 0) && g_ops && g_ops->set_loudness_adaptive) {
+		const bool on = strcmp(sub, "adaptive on") == 0;
+		g_ops->set_loudness_adaptive(on);
+		cli_puts(on ? "LOUDNESS ADAPTIVE ON\r\n" : "LOUDNESS ADAPTIVE OFF\r\n");
+		return;
+	} else if (strncmp(sub, "ref ", 4) == 0) {
+		float spl;
+		if (!parse_db(sub + 4, &spl)) { cli_puts("ERR loudness ref <spl>\r\n"); return; }
+		if (g_ops && g_ops->set_loudness_ref) g_ops->set_loudness_ref(spl);
+		else sp1_audio_set_loudness_ref_spl(spl);
+		cli_printf("LOUDNESS REF %sdB SPL\r\n", fixed(a, sp1_audio_get_loudness_ref_spl(), 1));
+	} else if (strcmp(sub, "status") == 0) {
+		cli_printf("LOUDNESS mode=%s ref=%sdB adaptive=%s gain=%sdB\r\n",
+			   sp1_loudness_mode_name(sp1_audio_get_loudness_mode()),
+			   fixed(a, sp1_audio_get_loudness_ref_spl(), 1),
+			   sp1_audio_get_adaptive() ? "on" : "off",
+			   fixed(bq, sp1_audio_program_gain_db(), 1));
+	} else { cli_puts("ERR loudness off|apple|full|adaptive on|off|ref <spl>|status\r\n"); return; }
+	if (strcmp(sub, "status") != 0 && g_ops) {
+		if (g_ops->on_gain_changed) g_ops->on_gain_changed();
+		else if (g_ops->get_vol_db && g_ops->set_vol_db) g_ops->set_vol_db(g_ops->get_vol_db());
+	}
+}
+
+static void atmos_cmd(char *sub)
+{
+	static const char *const pair_names[] = {
+		[SP1_ATMOS_PAIR_FRONT] = "front", [SP1_ATMOS_PAIR_SIDE] = "side",
+		[SP1_ATMOS_PAIR_AUX] = "aux", [SP1_ATMOS_PAIR_FC] = "fc",
+	};
+	static const char *const dist_names[] = {
+		[SP1_ATMOS_OFF] = "off", [SP1_ATMOS_NEAR] = "near", [SP1_ATMOS_MID] = "mid", [SP1_ATMOS_FAR] = "far",
+	};
+
+	if (sp1_audio_channels() > 2U && strncmp(sub, "layout ", 7) == 0) {
+		cli_puts("ERR fixed USB bed layout\r\n"); return;
+	}
+	if (strcmp(sub, "off") == 0) { sp1_audio_set_atmos_mode(SP1_ATMOS_OFF); cli_puts("BED DOWNMIX\r\n"); }
+	else if (strcmp(sub, "near") == 0) { sp1_audio_set_atmos_mode(SP1_ATMOS_NEAR); cli_puts("BED NEAR\r\n"); }
+	else if (strcmp(sub, "mid") == 0) { sp1_audio_set_atmos_mode(SP1_ATMOS_MID); cli_puts("BED MID\r\n"); }
+	else if (strcmp(sub, "far") == 0) { sp1_audio_set_atmos_mode(SP1_ATMOS_FAR); cli_puts("BED FAR\r\n"); }
+	else if (strcmp(sub, "layout 51") == 0) { sp1_audio_set_atmos_layout(SP1_LAYOUT_5_1); cli_puts("BED TEST LAYOUT 5.1\r\n"); }
+	else if (strcmp(sub, "layout 71") == 0) { sp1_audio_set_atmos_layout(SP1_LAYOUT_7_1); cli_puts("BED TEST LAYOUT 7.1\r\n"); }
+	else if (strcmp(sub, "layout 512") == 0) { sp1_audio_set_atmos_layout(SP1_LAYOUT_5_1_2); cli_puts("BED TEST LAYOUT 5.1.2\r\n"); }
+	else if (strcmp(sub, "target dolby") == 0) {
+		sp1_audio_set_atmos_target(SP1_ATMOS_TARGET_DOLBY);
+		if (g_ops && g_ops->on_atmos_target) g_ops->on_atmos_target(SP1_ATMOS_TARGET_DOLBY);
+		cli_puts("BED TARGET dolby\r\n");
+	} else if (strcmp(sub, "target apple") == 0) {
+		sp1_audio_set_atmos_target(SP1_ATMOS_TARGET_APPLE);
+		if (g_ops && g_ops->on_atmos_target) g_ops->on_atmos_target(SP1_ATMOS_TARGET_APPLE);
+		cli_puts("BED TARGET apple\r\n");
+	} else if (strncmp(sub, "dist ", 5) == 0) {
+		char *pair_s = sub + 5;
+		char *dist_s = strchr(pair_s, ' ');
+		if (!dist_s) {
+			cli_puts("ERR atmos dist front|side|aux|fc off|near|mid|far\r\n"); return;
+		}
+		*dist_s++ = '\0';
+		while (*dist_s == ' ') ++dist_s;
+		const int pid = find_word(pair_s, pair_names, ARRAY_SIZE(pair_names));
+		const int did = find_word(dist_s, dist_names, ARRAY_SIZE(dist_names));
+
+		if (pid < 0 || did < 0) {
+			cli_puts("ERR atmos dist front|side|aux|fc off|near|mid|far\r\n"); return;
+		}
+		sp1_audio_set_atmos_pair_dist((sp1_atmos_pair_id_t)pid, (sp1_atmos_binaural_mode_t)did);
+		cli_printf("BED DIST %s=%s\r\n", pair_s, dist_s);
+	} else if (strcmp(sub, "selftest") == 0) {
+		uint32_t cyc = sp1_audio_atmos_selftest_cycles();
+		if (!cyc) { cli_puts("ERR needs idle stereo build and cycle counter\r\n"); return; }
+		cli_printf("BED SELFTEST input=synthetic-s16 mode=%s target=%s layout=%s cycles=%u\r\n",
+			   sp1_atmos_mode_name(sp1_audio_get_atmos_mode()),
+			   sp1_atmos_target_name(sp1_audio_get_atmos_target()),
+			   sp1_atmos_layout_name(sp1_audio_get_atmos_layout()), cyc);
+	} else if (strcmp(sub, "status") == 0) {
+		stream_status();
+	} else cli_puts("ERR atmos off|near|mid|far|target dolby|apple|dist <pair> <dist>|layout 51|71|512|selftest|status\r\n");
+}
+
+static void spatial_cmd(const char *sub)
+{
+	if (sp1_audio_channels() > 2U) { cli_puts("ERR stereo spatial disabled for bed\r\n"); return; }
+	if (strcmp(sub, "off") == 0) { sp1_audio_set_spatial_mode(SP1_SPATIAL_OFF); cli_puts("SPATIAL OFF\r\n"); }
+	else if (strcmp(sub, "crossfeed") == 0) { sp1_audio_set_spatial_mode(SP1_SPATIAL_CROSSFEED); cli_puts("SPATIAL CROSSFEED\r\n"); }
+	else if (strcmp(sub, "apple") == 0) { sp1_audio_set_spatial_mode(SP1_SPATIAL_APPLE); cli_puts("SPATIAL APPLE\r\n"); }
+	else if (strcmp(sub, "dolby") == 0) { sp1_audio_set_spatial_mode(SP1_SPATIAL_DOLBY); cli_puts("SPATIAL DOLBY\r\n"); }
+	else if (strcmp(sub, "status") == 0) {
+		cli_printf("SPATIAL mode=%s\r\n",
+			   sp1_spatial_mode_name(sp1_audio_get_spatial_mode()));
+	} else { cli_puts("ERR spatial off|crossfeed|apple|dolby|status\r\n"); return; }
+	if (strcmp(sub, "status") != 0 && g_ops && g_ops->on_gain_changed) {
+		g_ops->on_gain_changed();
+	}
 }
 
 static void handle_cmd(char *cmd)
 {
-	char out[256];
 	char a[16], bq[16];
 
 	if (strcmp(cmd, "status") == 0) {
@@ -187,37 +705,42 @@ static void handle_cmd(char *cmd)
 		sp1_perf_t pf;
 		sp1_audio_get_perf(&pf);
 		uint32_t pct_x10 = (pf.total.ema * 1000U) / SP1_BLOCK_BUDGET_CYC;
+		const uint8_t in = g_ops && g_ops->get_input ? g_ops->get_input() : 0U;
+		sp1_btinfo_t info;
 
-		snprintf(out, sizeof(out),
-			 "sp1-dac fw=1.0 resetreas=0x%08x cs42=%u tas=%u usb_stream=%u pkts=%u "
-			 "fill=%u urun=%u orun=%u slot=%u bypass=%u out=%u spatial=%s "
-			 "loudness=%s vol=%sdB bt=%s cpu=%u.%u%%\r\n",
-			 sp1_safety_reset_reason(),
-			 sp1_cs42l42_is_online(),
-			 sp1_tas2505_is_online(),
-			 sp1_usb_is_streaming(),
-			 sp1_usb_rx_packets(),
-			 sp1_audio_ring_fill(),
-			 sp1_audio_underruns(),
-			 sp1_audio_overruns(),
-			 g_ops ? g_ops->get_slot() : 0U,
-			 g_ops ? g_ops->get_bypass() : 0U,
-			 g_ops ? g_ops->get_output() : 0U,
-			 sp1_spatial_mode_name(sp1_audio_get_spatial_mode()),
-			 sp1_loudness_mode_name(sp1_audio_get_loudness_mode()),
-			 fixed(a, g_ops ? g_ops->get_vol_db() : 0.0f, 2),
-			 cybt_state_name(bt->state),
-			 pct_x10 / 10U, pct_x10 % 10U);
-		cli_puts(out);
+		sp1_btdecode_info(&info);
+		cli_printf("sp1-dac fw=1.0 resetreas=0x%08x cs42=%u tas=%u usb_stream=%u pkts=%u "
+			   "fill=%u urun=%u orun=%u slot=%u bypass=%u out=%u route=%u spatial=%s "
+			   "loudness=%s vol=%sdB bt=%s cpu=%u.%u%% input=%s:%s codec=%s rate=%u buffer=%u ppm=%d losses=%u crc=%u irst=%u hcd=%s\r\n",
+			   sp1_safety_reset_reason(),
+			   sp1_cs42l42_is_online(),
+			   sp1_tas2505_is_online(),
+			   sp1_usb_is_streaming(),
+			   sp1_usb_rx_packets(),
+			   sp1_audio_ring_fill(),
+			   sp1_audio_underruns(),
+			   sp1_audio_overruns(),
+			   g_ops ? g_ops->get_slot() : 0U,
+			   g_ops ? g_ops->get_bypass() : 0U,
+			   g_ops ? g_ops->get_output() : 0U,
+			   (g_ops && g_ops->get_route) ? g_ops->get_route() : 0U,
+			   sp1_spatial_mode_name(sp1_audio_get_spatial_mode()),
+			   sp1_loudness_mode_name(sp1_audio_get_loudness_mode()),
+			   fixed(a, g_ops ? g_ops->get_vol_db() : 0.0f, 2),
+			   cybt_state_name(bt->state),
+			   pct_x10 / 10U, pct_x10 % 10U,
+			   input_modes[(in & 0x7FU) % SP1_IN_COUNT], in & 0x80U ? "bt" : "usb", codec_names[info.codec % 3U], info.hz,
+			   info.buffer_ms, info.ppm, info.losses, info.crc, sp1_audio_i2s_restarts(), image_names[sp1_cybt_image()]);
 	} else if (strcmp(cmd, "perf") == 0) {
 		static char pbuf[640];
 		sp1_perf_t pf;
 		sp1_audio_get_perf(&pf);
 		int off = snprintf(pbuf, sizeof(pbuf),
-				   "PERF blocks=%u budget=%ucyc@64MHz ihit=%u imiss=%u sof_cc=%u i2s_cc=%u\r\n",
+				   "PERF blocks=%u budget=%ucyc@64MHz ihit=%u imiss=%u sof_cc=%u i2s_cc=%u irst=%u\r\n",
 				   pf.blocks, SP1_BLOCK_BUDGET_CYC,
 				   (unsigned)NRF_NVMC->IHIT, (unsigned)NRF_NVMC->IMISS,
-				   (unsigned)NRF_TIMER2->CC[2], (unsigned)NRF_TIMER2->CC[3]);
+				   (unsigned)NRF_TIMER2->CC[2], (unsigned)NRF_TIMER2->CC[3],
+				   sp1_audio_i2s_restarts());
 		const struct { const char *name; const sp1_stage_cyc_t *st; } stages[6] = {
 			{ "asrc", &pf.asrc }, { "atmos", &pf.atmos }, { "spatial", &pf.spatial },
 			{ "loudness", &pf.loudness }, { "peq", &pf.peq }, { "total", &pf.total },
@@ -233,31 +756,24 @@ static void handle_cmd(char *cmd)
 		size_t main_unused = 0U;
 
 		(void)k_thread_stack_space_get(k_current_get(), &main_unused);
-		k_spinlock_key_t key = k_spin_lock(&g_rx_lock);
-		const uint32_t rx_dropped = g_rx_dropped;
-
-		k_spin_unlock(&g_rx_lock, key);
-		key = k_spin_lock(&g_tx_lock);
+		k_spinlock_key_t key = k_spin_lock(&g_tx_lock);
 		const uint32_t tx_dropped = g_tx_dropped;
 
 		k_spin_unlock(&g_tx_lock, key);
-		snprintf(out, sizeof(out), "STACKS main_unused=%u audio_unused=%u rx_drop=%u tx_drop=%u\r\n",
-			 (unsigned)main_unused, (unsigned)sp1_audio_stack_unused(),
-			 rx_dropped, tx_dropped);
-		cli_puts(out);
+		cli_printf("STACKS main_unused=%u audio_unused=%u bt_unused=%u tx_drop=%u\r\n",
+			   (unsigned)main_unused, (unsigned)sp1_audio_stack_unused(),
+			   (unsigned)sp1_cybt_stack_unused(), tx_dropped);
 	} else if (strcmp(cmd, "selftest") == 0) {
-		snprintf(out, sizeof(out),
-			 "SELFTEST cs42=%s tas=%s osc=0x%02x step=%u hp=%u det1=0x%02x i2s_rst=%u icode=%u vbus=%u chg=%u pgood=%u fn=%u iset=%d\r\n",
-			 sp1_cs42l42_is_online() ? "OK" : "OFFLINE",
-			 sp1_tas2505_is_online() ? "OK" : "OFFLINE",
-			 sp1_cs42l42_osc_stat(), sp1_cs42l42_init_step(),
-			 sp1_cs42l42_plug_inserted(), sp1_cs42l42_det_status(),
-			 sp1_audio_i2s_restarts(),
-			 sp1_audio_icode_ok(),
-			 sp1_board_usb_vbus(), sp1_board_charging(),
-			 sp1_board_pgood(), sp1_board_fn_pressed(),
-			 sp1_board_chg_iset_raw());
-		cli_puts(out);
+		cli_printf("SELFTEST cs42=%s tas=%s osc=0x%02x step=%u hp=%u det1=0x%02x i2s_rst=%u icode=%u vbus=%u chg=%u pgood=%u fn=%u iset=%d\r\n",
+			   sp1_cs42l42_is_online() ? "OK" : "OFFLINE",
+			   sp1_tas2505_is_online() ? "OK" : "OFFLINE",
+			   sp1_cs42l42_osc_stat(), sp1_cs42l42_init_step(),
+			   sp1_cs42l42_plug_inserted(), sp1_cs42l42_det_status(),
+			   sp1_audio_i2s_restarts(),
+			   sp1_audio_icode_ok(),
+			   sp1_board_usb_vbus(), sp1_board_charging(),
+			   sp1_board_pgood(), sp1_board_fn_pressed(),
+			   sp1_board_chg_iset_raw());
 	} else if (strcmp(cmd, "pincheck") == 0) {
 		cli_puts("PINCHECK walking LEDs 0..7...\r\n");
 		for (uint8_t i = 0; i < 8U; i++) {
@@ -269,23 +785,19 @@ static void handle_cmd(char *cmd)
 		sp1_leds_clear();
 		int16_t adc[7] = { 0 };
 		if (g_ops && g_ops->get_raw_adc) g_ops->get_raw_adc(adc);
-		snprintf(out, sizeof(out),
-			 "ADC L1=%d L2=%d F1=%d F2=%d F3=%d F4=%d VBATT=%d P0.27=%u P1.00=%d\r\n",
-			 adc[0], adc[1], adc[2], adc[3], adc[4], adc[5], adc[6],
-			 sp1_board_fn_pressed(), sp1_board_chg_iset_raw());
-		cli_puts(out);
+		cli_printf("ADC L1=%d L2=%d F1=%d F2=%d F3=%d F4=%d VBATT=%d P0.27=%u P1.00=%d\r\n",
+			   adc[0], adc[1], adc[2], adc[3], adc[4], adc[5], adc[6],
+			   sp1_board_fn_pressed(), sp1_board_chg_iset_raw());
 	} else if (strcmp(cmd, "peq") == 0) {
 		const wp_proto_state_t *wp = sp1_walkplay_hid_state();
-		snprintf(out, sizeof(out), "PEQ slot=%u wire_id=%u bypass=%u preamp=%sdB\r\n",
-			 wp->active_slot_idx, wp->active_slot_id,
-			 wp->live.global_bypass, fixed(a, wp->live.preamp_db, 1));
-		cli_puts(out);
+		cli_printf("PEQ slot=%u wire_id=%u bypass=%u preamp=%sdB\r\n",
+			   wp->active_slot_idx, wp->active_slot_id,
+			   wp->live.global_bypass, fixed(a, wp->live.preamp_db, 1));
 		for (uint32_t i = 0; i < SP1_PEQ_MAX_BANDS; i++) {
 			const sp1_peq_band_cfg_t *b = &wp->live.bands[i];
-			snprintf(out, sizeof(out), "  B%u en=%u t=%u f=%ld Q=%s g=%s\r\n",
-				 i, b->enabled, (unsigned)b->type, lroundf(b->freq_hz),
-				 fixed(a, b->q, 3), fixed(bq, b->gain_db, 2));
-			cli_puts(out);
+			cli_printf("  B%u en=%u t=%u f=%ld Q=%s g=%s\r\n",
+				   i, b->enabled, (unsigned)b->type, lroundf(b->freq_hz),
+				   fixed(a, b->q, 3), fixed(bq, b->gain_db, 2));
 		}
 	} else if (strncmp(cmd, "vol ", 4) == 0 && g_ops) {
 		float db;
@@ -294,8 +806,7 @@ static void handle_cmd(char *cmd)
 			return;
 		}
 		g_ops->set_vol_db(db);
-		snprintf(out, sizeof(out), "VOL %sdB\r\n", fixed(a, db, 2));
-		cli_puts(out);
+		cli_printf("VOL %sdB\r\n", fixed(a, db, 2));
 	} else if (strcmp(cmd, "bypass on") == 0 && g_ops) {
 		g_ops->set_bypass(true);
 		cli_puts("BYPASS ON\r\n");
@@ -306,8 +817,7 @@ static void handle_cmd(char *cmd)
 		int s = 0;
 		if (parse_uint_strict(cmd + 5, 0, 3, &s)) {
 			g_ops->select_slot((uint8_t)s);
-			snprintf(out, sizeof(out), "SLOT %d\r\n", s);
-			cli_puts(out);
+			cli_printf("SLOT %d\r\n", s);
 		} else {
 			cli_puts("ERR slot must be 0..3\r\n");
 		}
@@ -317,284 +827,51 @@ static void handle_cmd(char *cmd)
 		else if (strcmp(cmd + 4, "spk") == 0) { g_ops->set_output(2); cli_puts("OUT SPK\r\n"); }
 		else if (strcmp(cmd + 4, "bt") == 0) { g_ops->set_output(3); cli_puts("OUT BT-TX\r\n"); }
 		else cli_puts("ERR out auto|hp|spk|bt\r\n");
-	} else if (strncmp(cmd, "bt ", 3) == 0) {
-		const char *sub = cmd + 3;
-		const cybt_ctx_t *bt = sp1_cybt_ctx();
-		if (strcmp(sub, "status") == 0) {
-			uint32_t rx_bytes = 0U;
+	} else if (strncmp(cmd, "route ", 6) == 0 && g_ops && g_ops->set_route_pref) {
+		char *arg = cmd + 6;
+		const char *name = next_word(&arg);
+		const char *slot_s = next_word(&arg);
+		const char *byp_s = next_word(&arg);
+		uint8_t r = strcmp(name, "hp") == 0 ? 1U : strcmp(name, "spk") == 0 ? 2U :
+			    strcmp(name, "bt") == 0 ? 3U : 0U;
+		int slot = 0;
+		float spl = 80.0f;
+		const bool byp_on = strcmp(byp_s, "on") == 0;
+		const bool byp_ok = byp_on || strcmp(byp_s, "off") == 0;
 
-			sp1_cybt_diag(&rx_bytes, NULL);
-			snprintf(out, sizeof(out), "BT state=%s scans=%u bond=%u rx=%u frames=%u\r\n",
-				 cybt_state_name(bt->state), bt->scan_count, bt->bond.valid,
-				 rx_bytes, bt->parser.frames_rx);
-			cli_puts(out);
-		} else if (strcmp(sub, "on") == 0) {
-			sp1_cybt_set_enabled(true);
-			cli_puts("BT ON\r\n");
-		} else if (strcmp(sub, "probe") == 0) {
-			if (bt->state == CYBT_STATE_OFF) {
-				sp1_cybt_set_enabled(true);
-				for (uint32_t waited = 0U; waited < 600U; waited += 25U) {
-					if (sp1_cybt_ctx()->state == CYBT_STATE_IDLE) {
-						break;
-					}
-					k_msleep(25);
-				}
-				if (sp1_cybt_ctx()->state == CYBT_STATE_IDLE) {
-					k_msleep(50);
-				}
-			}
-			int r = sp1_cybt_probe_caps();
-
-			if (r == 0) {
-				cli_puts("BT PROBE sent\r\n");
-			} else {
-				snprintf(out, sizeof(out), "ERR bt probe %d\r\n", r);
-				cli_puts(out);
-			}
-		} else if (strcmp(sub, "caps") == 0) {
-			const struct cybt_caps *caps = sp1_cybt_caps();
-			uint32_t rx_bytes = 0U;
-			uint16_t last_op = 0U;
-
-			sp1_cybt_diag(&rx_bytes, &last_op);
-			snprintf(out, sizeof(out),
-				 "BT CAPS valid=%u rx=%u frames=%u junk=%u last=0x%04x le=%u gatt=%u audio=%u spp=%u hf=%u ct=%u tg=%u ver=%02x%02x%02x%02x%02x%02x%02x%02x%02x groups=",
-				 caps->valid, rx_bytes, bt->parser.frames_rx, bt->parser.junk_bytes, last_op,
-				 cybt_caps_has_group(caps, CYBT_GROUP_LE),
-				 cybt_caps_has_group(caps, CYBT_GROUP_GATT),
-				 cybt_caps_has_group(caps, CYBT_GROUP_AUDIO),
-				 cybt_caps_has_group(caps, CYBT_GROUP_SPP),
-				 cybt_caps_has_group(caps, CYBT_GROUP_HF),
-				 cybt_caps_has_group(caps, CYBT_GROUP_AVRC_CONTROLLER),
-				 cybt_caps_has_group(caps, CYBT_GROUP_AVRC_TARGET),
-				 caps->version[0], caps->version[1], caps->version[2],
-				 caps->version[3], caps->version[4], caps->version[5],
-				 caps->version[6], caps->version[7], caps->version[8]);
-			cli_puts(out);
-			bool any = false;
-
-			for (uint32_t g = 0U; g < 256U; g++) {
-				if (cybt_caps_has_group(caps, (uint8_t)g)) {
-					char gbuf[4];
-
-					snprintf(gbuf, sizeof(gbuf), any ? " %02x" : "%02x", (unsigned)g);
-					cli_puts(gbuf);
-					any = true;
-				}
-			}
-			cli_puts(any ? "\r\n" : "none\r\n");
-		} else if (strcmp(sub, "scan") == 0) {
-			(void)sp1_cybt_scan();
-			cli_puts("BT SCAN started\r\n");
-		} else if (strcmp(sub, "list") == 0) {
-			snprintf(out, sizeof(out), "BT LIST count=%u\r\n", bt->scan_count);
-			cli_puts(out);
-			for (uint8_t i = 0U; i < bt->scan_count; i++) {
-				const uint8_t *a = bt->scan_results[i].bda;
-
-				snprintf(out, sizeof(out),
-					 "  [%u] %02x:%02x:%02x:%02x:%02x:%02x rssi=%d %s\r\n",
-					 i, a[5], a[4], a[3], a[2], a[1], a[0],
-					 bt->scan_results[i].rssi, bt->scan_results[i].name);
-				cli_puts(out);
-			}
-		} else if (strcmp(sub, "stream start") == 0) {
-			int r = sp1_cybt_start_stream();
-
-			snprintf(out, sizeof(out), r == 0 ? "BT STREAM STARTED\r\n" : "BT STREAM ERR %d\r\n", r);
-			cli_puts(out);
-		} else if (strcmp(sub, "stream stop") == 0) {
-			(void)sp1_cybt_stop_stream();
-			cli_puts("BT STREAM STOPPED\r\n");
-		} else if (strcmp(sub, "pair") == 0) {
-			cli_puts(sp1_cybt_pair_first() == 0 ? "BT PAIR connecting first result\r\n" : "BT PAIR no scan results\r\n");
-		} else if (strcmp(sub, "connect") == 0) {
-			if (bt->bond.valid) {
-				(void)sp1_cybt_set_enabled(true);
-				(void)sp1_cybt_connect(bt->bond.bda);
-				cli_puts("BT CONNECT bonded peer\r\n");
-			} else cli_puts("BT CONNECT no bond stored\r\n");
-		} else if (strcmp(sub, "disconnect") == 0) {
-			(void)sp1_cybt_stop_stream();
-			(void)sp1_cybt_disconnect();
-			cli_puts("BT DISCONNECTED\r\n");
-		} else if (strcmp(sub, "off") == 0) {
-			sp1_cybt_set_enabled(false);
-			cli_puts("BT OFF\r\n");
-		} else if (strcmp(sub, "avrcp caps") == 0) {
-			snprintf(out, sizeof(out), "AVRCP caps_valid=%u ct=%u tg=%u\r\n",
-				 sp1_cybt_avrcp_caps_valid(), sp1_cybt_avrcp_has_ct(), sp1_cybt_avrcp_has_tg());
-			cli_puts(out);
-		} else if (strcmp(sub, "avrcp play") == 0) {
-			cli_puts(sp1_cybt_avrcp_play() == 0 ? "AVRCP PLAY\r\n" : "AVRCP UNSUPPORTED/OFFLINE\r\n");
-		} else if (strcmp(sub, "avrcp pause") == 0) {
-			cli_puts(sp1_cybt_avrcp_pause() == 0 ? "AVRCP PAUSE\r\n" : "AVRCP UNSUPPORTED/OFFLINE\r\n");
-		} else if (strcmp(sub, "avrcp next") == 0) {
-			cli_puts(sp1_cybt_avrcp_next() == 0 ? "AVRCP NEXT\r\n" : "AVRCP UNSUPPORTED/OFFLINE\r\n");
-		} else if (strcmp(sub, "avrcp prev") == 0) {
-			cli_puts(sp1_cybt_avrcp_prev() == 0 ? "AVRCP PREV\r\n" : "AVRCP UNSUPPORTED/OFFLINE\r\n");
-		} else if (strncmp(sub, "avrcp vol ", 10) == 0) {
-			int pct = 0;
-			int r = parse_uint_strict(sub + 10, 0, 100, &pct) ?
-				sp1_cybt_avrcp_set_vol_pct((uint8_t)pct) : -EINVAL;
-			snprintf(out, sizeof(out), r == 0 ? "AVRCP VOL %d%%\r\n" : "AVRCP VOL ERR %d\r\n",
-				 r == 0 ? pct : r);
-			cli_puts(out);
-		} else cli_puts("ERR bt status|on|probe|caps|scan|list|pair|connect|stream start|stop|off|avrcp ...\r\n");
-	} else if (strncmp(cmd, "dyson ", 6) == 0 && g_ops) {
-		const char *sub = cmd + 6;
-		if (strcmp(sub, "status") == 0) {
-			bool ref = g_ops->get_dyson_anc && g_ops->get_dyson_eq && g_ops->get_dyson_fan &&
-				   g_ops->get_dyson_anc() == 0 && g_ops->get_dyson_eq() == 0 &&
-				   g_ops->get_dyson_fan() == 0;
-			snprintf(out, sizeof(out), "DYSON anc=%u eq=%u fan=%u visor=%u eq_locked=%u ref=%u\r\n",
-				 g_ops->get_dyson_anc ? g_ops->get_dyson_anc() : 0U,
-				 g_ops->get_dyson_eq ? g_ops->get_dyson_eq() : 0U,
-				 g_ops->get_dyson_fan ? g_ops->get_dyson_fan() : 0U,
-				 g_ops->get_dyson_visor ? g_ops->get_dyson_visor() : 0U,
-				 g_ops->get_bypass ? !g_ops->get_bypass() : 0U,
-				 ref);
-			cli_puts(out);
-		} else if (strncmp(sub, "anc ", 4) == 0 && g_ops->set_dyson_anc) {
-			if (strcmp(sub + 4, "nc") == 0) g_ops->set_dyson_anc(0U);
-			else if (strcmp(sub + 4, "trans") == 0) g_ops->set_dyson_anc(2U);
-			else if (strcmp(sub + 4, "off") == 0) g_ops->set_dyson_anc(3U);
-			else { cli_puts("ERR dyson anc nc|trans|off\r\n"); return; }
-		} else if (strncmp(sub, "eq ", 3) == 0 && g_ops->set_dyson_eq) {
-			if (strcmp(sub + 3, "enh") == 0) g_ops->set_dyson_eq(0U);
-			else if (strcmp(sub + 3, "bass") == 0) g_ops->set_dyson_eq(1U);
-			else if (strcmp(sub + 3, "neut") == 0) g_ops->set_dyson_eq(2U);
-			else { cli_puts("ERR dyson eq enh|bass|neut\r\n"); return; }
-		} else if (strncmp(sub, "fan ", 4) == 0 && g_ops->set_dyson_fan) {
-			if (strcmp(sub + 4, "off") == 0) g_ops->set_dyson_fan(0U);
-			else if (strcmp(sub + 4, "rest") == 0) g_ops->set_dyson_fan(1U);
-			else if (strcmp(sub + 4, "light") == 0) g_ops->set_dyson_fan(2U);
-			else if (strcmp(sub + 4, "mod") == 0) g_ops->set_dyson_fan(3U);
-			else { cli_puts("ERR dyson fan off|rest|light|mod\r\n"); return; }
-		} else if (strcmp(sub, "visor 0") == 0 && g_ops->set_dyson_visor) {
-			g_ops->set_dyson_visor(false);
-			cli_puts("DYSON VISOR 0\r\n");
-		} else if (strcmp(sub, "visor 1") == 0 && g_ops->set_dyson_visor) {
-			g_ops->set_dyson_visor(true);
-			cli_puts("DYSON VISOR 1\r\n");
+		if (!r || !parse_uint_strict(slot_s, 0, 3, &slot) || !byp_ok ||
+		    !parse_db(arg, &spl) || spl < 65.0f || spl > 120.0f) {
+			cli_puts("ERR route hp|spk|bt <0..3> on|off <65..120>\r\n");
 		} else {
-			cli_puts("ERR dyson status|anc nc|trans|off|eq enh|bass|neut|fan off|rest|light|mod|visor 0|1\r\n");
+			g_ops->set_route_pref(r, (uint8_t)slot, byp_on, spl);
+			cli_printf("ROUTE %s slot=%d bypass=%s ref=%s\r\n",
+				   name, slot, byp_on ? "on" : "off", fixed(a, spl, 1));
 		}
+	} else if (strncmp(cmd, "bt ", 3) == 0) {
+		bt_cmd(cmd + 3);
+	} else if (strncmp(cmd, "dyson ", 6) == 0 && g_ops) {
+		dyson_cmd(cmd + 6);
 	} else if (strncmp(cmd, "loudness ", 9) == 0) {
-		const char *sub = cmd + 9;
-		if (strcmp(sub, "off") == 0) { sp1_audio_set_loudness_mode(SP1_LOUDNESS_OFF); cli_puts("LOUDNESS OFF\r\n"); }
-		else if (strcmp(sub, "apple") == 0) { sp1_audio_set_loudness_mode(SP1_LOUDNESS_APPLE); cli_puts("LOUDNESS APPLE\r\n"); }
-		else if (strcmp(sub, "full") == 0) { sp1_audio_set_loudness_mode(SP1_LOUDNESS_FULL); cli_puts("LOUDNESS FULL\r\n"); }
-		else if (strncmp(sub, "ref ", 4) == 0) {
-			float spl;
-			if (!parse_db(sub + 4, &spl)) { cli_puts("ERR loudness ref <spl>\r\n"); return; }
-			sp1_audio_set_loudness_ref_spl(spl);
-			snprintf(out, sizeof(out), "LOUDNESS REF %sdB SPL\r\n", fixed(a, spl, 1));
-			cli_puts(out);
-		} else if (strcmp(sub, "status") == 0) {
-			snprintf(out, sizeof(out), "LOUDNESS mode=%s ref=%sdB\r\n",
-				 sp1_loudness_mode_name(sp1_audio_get_loudness_mode()),
-				 fixed(a, sp1_audio_get_loudness_ref_spl(), 1));
-			cli_puts(out);
-		} else { cli_puts("ERR loudness off|apple|full|ref <spl>|status\r\n"); return; }
-		if (strcmp(sub, "status") != 0 && g_ops) {
-			if (g_ops->on_gain_changed) g_ops->on_gain_changed();
-			else if (g_ops->get_vol_db && g_ops->set_vol_db) g_ops->set_vol_db(g_ops->get_vol_db());
-		}
+		loudness_cmd(cmd + 9);
 	} else if (strncmp(cmd, "atmos ", 6) == 0) {
-		const char *sub = cmd + 6;
-		if (sp1_audio_channels() > 2U && strncmp(sub, "layout ", 7) == 0) {
-			cli_puts("ERR fixed USB bed layout\r\n"); return;
-		}
-		if (strcmp(sub, "off") == 0) { sp1_audio_set_atmos_mode(SP1_ATMOS_OFF); cli_puts("BED DOWNMIX\r\n"); }
-		else if (strcmp(sub, "near") == 0) { sp1_audio_set_atmos_mode(SP1_ATMOS_NEAR); cli_puts("BED NEAR\r\n"); }
-		else if (strcmp(sub, "mid") == 0) { sp1_audio_set_atmos_mode(SP1_ATMOS_MID); cli_puts("BED MID\r\n"); }
-		else if (strcmp(sub, "far") == 0) { sp1_audio_set_atmos_mode(SP1_ATMOS_FAR); cli_puts("BED FAR\r\n"); }
-		else if (strcmp(sub, "layout 51") == 0) { sp1_audio_set_atmos_layout(SP1_LAYOUT_5_1); cli_puts("BED TEST LAYOUT 5.1\r\n"); }
-		else if (strcmp(sub, "layout 71") == 0) { sp1_audio_set_atmos_layout(SP1_LAYOUT_7_1); cli_puts("BED TEST LAYOUT 7.1\r\n"); }
-		else if (strcmp(sub, "layout 512") == 0) { sp1_audio_set_atmos_layout(SP1_LAYOUT_5_1_2); cli_puts("BED TEST LAYOUT 5.1.2\r\n"); }
-		else if (strcmp(sub, "target dolby") == 0) {
-			sp1_audio_set_atmos_target(SP1_ATMOS_TARGET_DOLBY);
-			if (g_ops && g_ops->on_atmos_target) g_ops->on_atmos_target(SP1_ATMOS_TARGET_DOLBY);
-			cli_puts("BED TARGET dolby\r\n");
-		} else if (strcmp(sub, "target apple") == 0) {
-			sp1_audio_set_atmos_target(SP1_ATMOS_TARGET_APPLE);
-			if (g_ops && g_ops->on_atmos_target) g_ops->on_atmos_target(SP1_ATMOS_TARGET_APPLE);
-			cli_puts("BED TARGET apple\r\n");
-		} else if (strncmp(sub, "dist ", 5) == 0) {
-			char *pair_s = cmd + 11;
-			char *dist_s = strchr(pair_s, ' ');
-			if (!dist_s) {
-				cli_puts("ERR atmos dist front|side|aux|fc off|near|mid|far\r\n"); return;
-			}
-			*dist_s++ = '\0';
-			while (*dist_s == ' ') ++dist_s;
-			int pid = strcmp(pair_s, "front") == 0 ? SP1_ATMOS_PAIR_FRONT :
-				  strcmp(pair_s, "side") == 0 ? SP1_ATMOS_PAIR_SIDE :
-				  strcmp(pair_s, "aux") == 0 ? SP1_ATMOS_PAIR_AUX :
-				  strcmp(pair_s, "fc") == 0 ? SP1_ATMOS_PAIR_FC : -1;
-			int did = strcmp(dist_s, "off") == 0 ? SP1_ATMOS_OFF :
-				  strcmp(dist_s, "near") == 0 ? SP1_ATMOS_NEAR :
-				  strcmp(dist_s, "mid") == 0 ? SP1_ATMOS_MID :
-				  strcmp(dist_s, "far") == 0 ? SP1_ATMOS_FAR : -1;
-			if (pid < 0 || did < 0) {
-				cli_puts("ERR atmos dist front|side|aux|fc off|near|mid|far\r\n"); return;
-			}
-			sp1_audio_set_atmos_pair_dist((sp1_atmos_pair_id_t)pid, (sp1_atmos_binaural_mode_t)did);
-			snprintf(out, sizeof(out), "BED DIST %s=%s\r\n", pair_s, dist_s);
-			cli_puts(out);
-		} else if (strcmp(sub, "selftest") == 0) {
-			uint32_t cyc = sp1_audio_atmos_selftest_cycles();
-			if (!cyc) { cli_puts("ERR needs idle stereo build and cycle counter\r\n"); return; }
-			snprintf(out, sizeof(out), "BED SELFTEST input=synthetic-s16 mode=%s target=%s layout=%s cycles=%u\r\n",
-				 sp1_atmos_mode_name(sp1_audio_get_atmos_mode()),
-				 sp1_atmos_target_name(sp1_audio_get_atmos_target()),
-				 sp1_atmos_layout_name(sp1_audio_get_atmos_layout()), cyc);
-			cli_puts(out);
-		} else if (strcmp(sub, "status") == 0) {
-			stream_status();
-		} else cli_puts("ERR atmos off|near|mid|far|target dolby|apple|dist <pair> <dist>|layout 51|71|512|selftest|status\r\n");
+		atmos_cmd(cmd + 6);
 	} else if (strncmp(cmd, "spatial ", 8) == 0) {
-		if (sp1_audio_channels() > 2U) { cli_puts("ERR stereo spatial disabled for bed\r\n"); return; }
-		const char *sub = cmd + 8;
-		if (strcmp(sub, "off") == 0) { sp1_audio_set_spatial_mode(SP1_SPATIAL_OFF); cli_puts("SPATIAL OFF\r\n"); }
-		else if (strcmp(sub, "crossfeed") == 0) { sp1_audio_set_spatial_mode(SP1_SPATIAL_CROSSFEED); cli_puts("SPATIAL CROSSFEED\r\n"); }
-		else if (strcmp(sub, "apple") == 0) { sp1_audio_set_spatial_mode(SP1_SPATIAL_APPLE); cli_puts("SPATIAL APPLE\r\n"); }
-		else if (strcmp(sub, "dolby") == 0) { sp1_audio_set_spatial_mode(SP1_SPATIAL_DOLBY); cli_puts("SPATIAL DOLBY\r\n"); }
-		else if (strcmp(sub, "status") == 0) {
-			snprintf(out, sizeof(out), "SPATIAL mode=%s\r\n",
-				 sp1_spatial_mode_name(sp1_audio_get_spatial_mode()));
-			cli_puts(out);
-		} else { cli_puts("ERR spatial off|crossfeed|apple|dolby|status\r\n"); return; }
-		if (strcmp(sub, "status") != 0 && g_ops && g_ops->on_gain_changed) {
-			g_ops->on_gain_changed();
-		}
+		spatial_cmd(cmd + 8);
 	} else if (strcmp(cmd, "usb mode") == 0 && g_ops && g_ops->get_usb_mode) {
-		static const char *const names[4] = { "2.0", "5.1", "5.1.2", "7.1" };
 		uint8_t m = g_ops->get_usb_mode();
 
-		snprintf(out, sizeof(out), "USB MODE %s\r\n", names[m < 4U ? m : 0U]);
-		cli_puts(out);
+		cli_printf("USB MODE %s\r\n", usb_modes[m < ARRAY_SIZE(usb_modes) ? m : 0U]);
 	} else if (strncmp(cmd, "usb mode ", 9) == 0 && g_ops && g_ops->get_usb_mode && g_ops->set_usb_mode) {
-		static const char *const names[4] = { "2.0", "5.1", "5.1.2", "7.1" };
 		const char *arg = cmd + 9;
-		int target = -1;
+		const int target = find_word(arg, usb_modes, ARRAY_SIZE(usb_modes));
 
-		for (int i = 0; i < 4; i++) {
-			if (strcmp(arg, names[i]) == 0) {
-				target = i;
-				break;
-			}
-		}
 		if (target < 0) {
 			cli_puts("ERR usb mode 2.0|5.1|5.1.2|7.1\r\n");
 		} else {
 			int err = g_ops->set_usb_mode((uint8_t)target);
 
-			if (err) snprintf(out, sizeof(out), "ERR usb mode not saved %d\r\n", err);
-			else snprintf(out, sizeof(out), "USB MODE %s\r\n", names[target]);
-			cli_puts(out);
+			if (err) cli_printf("ERR usb mode not saved %d\r\n", err);
+			else cli_printf("USB MODE %s\r\n", usb_modes[target]);
 		}
 	} else if (strcmp(cmd, "dfu") == 0) {
 		cli_puts("Entering DFU bootloader...\r\n");
@@ -602,7 +879,7 @@ static void handle_cmd(char *cmd)
 		if (g_ops && g_ops->on_dfu) g_ops->on_dfu();
 		else sp1_safety_enter_dfu();
 	} else if (cmd[0] != '\0') {
-		cli_puts("cmds: status perf [reset] stacks selftest pincheck peq vol <dB> bypass on|off slot <0..3> out auto|hp|spk|bt usb mode [2.0|5.1|5.1.2|7.1] bt <cmd> dyson <cmd> spatial <mode> loudness <mode> atmos <cmd> dfu\r\n");
+		cli_puts("cmds: status perf [reset] stacks selftest pincheck peq vol <dB> bypass on|off slot <0..3> out auto|hp|spk|bt route hp|spk|bt <0..3> on|off <spl> usb mode [2.0|5.1|5.1.2|7.1] bt <cmd> dyson <cmd> spatial <mode> loudness <mode> atmos <cmd> dfu\r\n");
 	}
 }
 
@@ -626,20 +903,17 @@ void sp1_cdc_cli_poll(void)
 	for (;;) {
 		k_spinlock_key_t key = k_spin_lock(&g_rx_lock);
 		uint32_t n = ring_buf_get(&g_rx_rb, buf, sizeof(buf));
-		bool lost = n == 0U && g_rx_lost;
+		const bool resume = g_rx_full && n != 0U;
 
-		if (lost) g_rx_lost = false;
+		if (resume) g_rx_full = false;
 		k_spin_unlock(&g_rx_lock, key);
-		if (lost) {
-			sp1_line_lost(&g_line);
-			continue;
-		}
+		if (resume) uart_irq_rx_enable(g_uart);
 		if (n == 0U) break;
 		for (uint32_t i = 0U; i < n; i++) {
 			sp1_line_event_t event = sp1_line_feed(&g_line, (char)buf[i]);
 
 			if (event == SP1_LINE_READY) handle_cmd(g_line.text);
-			else if (event == SP1_LINE_BAD) cli_puts("ERR line too long or input lost\r\n");
+			else if (event == SP1_LINE_BAD) cli_puts("ERR line too long\r\n");
 		}
 	}
 }

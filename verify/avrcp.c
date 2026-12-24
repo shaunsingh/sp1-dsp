@@ -31,6 +31,14 @@ static void test_caps_gating(void)
     assert(cybt_caps_parse_version(&caps, version, sizeof(version)));
     assert(cybt_caps_has_group(&caps, CYBT_GROUP_AVRC_CONTROLLER));
     assert(cybt_caps_has_group(&caps, CYBT_GROUP_AVRC_TARGET));
+
+    // the v2 controller answers with a bitmap at a fixed length
+    uint8_t v2[43] = {2, 2, 0};
+    v2[11 + 0] = 1 | 1 << 5;
+    v2[11 + 2] = 1 << 1;
+    assert(cybt_caps_parse_version(&caps, v2, sizeof(v2)));
+    assert(cybt_caps_has_group(&caps, CYBT_GROUP_AUDIO) && cybt_caps_has_group(&caps, CYBT_GROUP_AVRC_CONTROLLER));
+    assert(!cybt_caps_has_group(&caps, CYBT_GROUP_HF) && !cybt_caps_has_group(&caps, CYBT_GROUP_AVRC_TARGET));
 }
 
 static void test_avrc_encoders(void)
@@ -73,6 +81,10 @@ static void test_avrc_decoder(void)
     assert(ev.kind == CYBT_AVRC_EVT_TG_CONNECTED);
     assert(ev.handle == 4u);
     assert(ev.bd_addr[0] == 0xFF && ev.bd_addr[5] == 0xAA);
+
+    const uint8_t tg_status[] = { 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x00, 0x04, 0x01 };
+    assert(cybt_avrc_decode_event(CYBT_EVT_AVRC_TG_CONNECTED, tg_status, sizeof(tg_status), &ev) == CYBT_OK);
+    assert(ev.handle == 0x0104u && ev.status == 0u);
 
     const uint8_t tg_vol[] = { 0x04, 0x00, 0x55 };
     assert(cybt_avrc_decode_event(CYBT_EVT_AVRC_TG_VOLUME_LEVEL, tg_vol, sizeof(tg_vol), &ev) == CYBT_OK);

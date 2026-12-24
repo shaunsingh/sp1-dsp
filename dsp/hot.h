@@ -41,4 +41,13 @@ static inline __attribute__((always_inline)) void sp1_copy(void *dst, const void
 }
 #define SP1_COPY(dst, src, bytes) sp1_copy(dst, src, bytes)
 
+// word stores, the size-optimized libc memset runs a byte loop at ~9 cycles per byte
+static inline __attribute__((always_inline)) void sp1_zero(void *dst, size_t bytes)
+{
+    typedef uint32_t __attribute__((may_alias)) word_t;
+    SP1_ASSERT((((uintptr_t)dst | bytes) & 3U) == 0U);
+    word_t *w = dst;
+    for (size_t i = 0; i < bytes / 4U; ++i) w[i] = 0U;
+}
+
 #endif

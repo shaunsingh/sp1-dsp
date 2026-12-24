@@ -236,7 +236,7 @@ static void flush_bq(sp1_atmos_bq_state_t *st)
     st->s2 = sp1_at_flush(sp1_at_sanitize(st->s2));
 }
 
-SP1_RAMFUNC SP1_NOINLINE static void flush_pair(sp1_atmos_pair_t *p)
+SP1_NOINLINE static void flush_pair(sp1_atmos_pair_t *p)
 {
     flush_bq(&p->left[0]);
     flush_bq(&p->left[1]);
@@ -246,7 +246,7 @@ SP1_RAMFUNC SP1_NOINLINE static void flush_pair(sp1_atmos_pair_t *p)
     p->lp_r = sp1_at_flush(sp1_at_sanitize(p->lp_r));
 }
 
-SP1_RAMFUNC static void flush_all_states(sp1_atmos_state_t *s)
+static void flush_all_states(sp1_atmos_state_t *s)
 {
     flush_bq(&s->bq_fc[0]);
     flush_bq(&s->bq_fc[1]);
@@ -450,12 +450,35 @@ SP1_NOINLINE static void atmos_downmix(sp1_atmos_state_t *s, const void *in,
     sp1_at_apply_xfade(s, lr, frames);
 }
 
+static inline uint32_t sp1_at_pair24(const uint8_t *p)
+{
+    uint32_t w;
+    uint16_t h;
+    memcpy(&w, p, 4);
+    memcpy(&h, p + 4, 2);
+    return w | h;
+}
+
 // returns pair activity bits (0..2); sets bit 31 if any f32 sample in ch 0..7 is nan/inf
 SP1_NOINLINE static uint32_t scan_pair_activity(const void *in, uint32_t n, uint32_t sl_off,
-                                                uint32_t aux_off, bool has_aux, unsigned fmt)
+                                                uint32_t aux_off, bool has_aux, unsigned fmt,
+                                                unsigned stride_ch)
 {
     uint32_t mask = 0U;
-    if (fmt == 1U) {
+    if (fmt == 2U) {
+        // exact zero, a skipped pair must render the same silence
+        const uint8_t *p = (const uint8_t *)in;
+        const uint32_t step = 3U * stride_ch, so = 3U * sl_off, ao = 3U * aux_off;
+        uint32_t f = 0U, sv = 0U, a = 0U;
+        for (uint32_t i = 0; i < n; i++, p += step) {
+            f |= sp1_at_pair24(p);
+            sv |= sp1_at_pair24(p + so);
+            if (has_aux) a |= sp1_at_pair24(p + ao);
+        }
+        if (f) mask |= 1U;
+        if (sv) mask |= 2U;
+        if (a) mask |= 4U;
+    } else if (fmt == 1U) {
         const uint32_t *w = (const uint32_t *)in;
         uint32_t f = 0U, sv = 0U, a = 0U;
         const uint32_t sw = sl_off >> 1U, aw = aux_off >> 1U;
@@ -602,8 +625,9 @@ static void atmos_render_chunk_int(sp1_atmos_state_t *s, const void *in,
     const bool aligned = (fmt == 2U) || (((uintptr_t)in & 3U) == 0U);
     uint32_t qm = s->quiet_mask;
     // probe every eighth chunk while all pairs play, every chunk once one goes quiet
-    const bool probe = fmt == 1U && aligned && (qm != 0U || (++s->quiet_probe & 7U) == 0U);
-    const uint32_t act = probe ? scan_pair_activity(in, n, sl_off, aux_off, has_aux, 1U) : (has_aux ? 7U : 3U);
+    const bool probe = aligned && (qm != 0U || (++s->quiet_probe & 7U) == 0U);
+    const uint32_t act = probe ? scan_pair_activity(in, n, sl_off, aux_off, has_aux, fmt, stride_ch) :
+                                 (has_aux ? 7U : 3U);
 
     const bool skip_fl = !(act & 1U) && ((qm & 0x0FU) == 0x0FU) && pair_state_zero(&s->front);
     const bool skip_sl = !(act & 2U) && (((qm >> 4) & 0x0FU) == 0x0FU) && pair_state_zero(&s->side);
@@ -621,15 +645,18 @@ static void atmos_render_chunk_int(sp1_atmos_state_t *s, const void *in,
         const uint32_t byte_stride = stride_ch * 3U;
         const uint32_t ch_bytes = (fmt == 1U) ? 2U : 3U;
         const uint8_t *p = (const uint8_t *)in;
-        typedef void (*hrtf_fn_t)(sp1_atmos_pair_t *, const sp1_hrtf_cfg_t *, const void *, const sp1_at_bin_t *);
-        const hrtf_fn_t hrtf_fn = (fmt == 1U) ?
-            (hrtf_fn_t)(void *)SP1_ICODE(sp1_hrtf_pair_i16_asm) :
-            (hrtf_fn_t)(void *)SP1_ICODE(sp1_hrtf_pair_i24_asm);
         const sp1_at_bin_t bin = { lr, send, wr, n, byte_stride };
-        if (skip_fl) sp1_at_clear(lr, send, n);
-        else hrtf_fn(&s->front, &s->fl_cfg, p, &bin);
-        if (!skip_sl) hrtf_fn(&s->side, &s->sl_cfg, p + sl_off * ch_bytes, &bin);
-        if (!skip_ax) hrtf_fn(&s->aux, &s->ax_cfg, p + aux_off * ch_bytes, &bin);
+        if (fmt == 1U) {
+            if (skip_fl) sp1_at_clear(lr, send, n);
+            else SP1_ICODE(sp1_hrtf_pair_i16_asm)(&s->front, &s->fl_cfg, (const int16_t *)p, &bin);
+            if (!skip_sl) SP1_ICODE(sp1_hrtf_pair_i16_asm)(&s->side, &s->sl_cfg, (const int16_t *)(p + sl_off * ch_bytes), &bin);
+            if (!skip_ax) SP1_ICODE(sp1_hrtf_pair_i16_asm)(&s->aux, &s->ax_cfg, (const int16_t *)(p + aux_off * ch_bytes), &bin);
+        } else {
+            if (skip_fl) sp1_at_clear(lr, send, n);
+            else SP1_ICODE(sp1_hrtf_pair_i24_asm)(&s->front, &s->fl_cfg, p, &bin);
+            if (!skip_sl) SP1_ICODE(sp1_hrtf_pair_i24_asm)(&s->side, &s->sl_cfg, p + sl_off * ch_bytes, &bin);
+            if (!skip_ax) SP1_ICODE(sp1_hrtf_pair_i24_asm)(&s->aux, &s->ax_cfg, p + aux_off * ch_bytes, &bin);
+        }
         s->itd_wr = (wr + n) & (SP1_ATMOS_ITD_LEN - 1U);
         if (fmt == 1U) {
             SP1_ICODE(sp1_atmos_clfe_i16_asm)(&s->bq_lfe, &s->fc_k, &K_ATMOS_LFE_150, (const int16_t *)in,
@@ -660,7 +687,7 @@ static void atmos_render_chunk(sp1_atmos_state_t *s, const void *in,
     const bool back = s->layout == SP1_LAYOUT_7_1;
     const uint32_t sl_off = back ? 6U : 4U, aux_off = back ? 4U : 6U;
     const bool aligned = ((uintptr_t)in & 3U) == 0U;
-    const uint32_t act = aligned ? scan_pair_activity(in, n, sl_off, aux_off, has_aux, 0U) : 7U;
+    const uint32_t act = aligned ? scan_pair_activity(in, n, sl_off, aux_off, has_aux, 0U, stride_ch) : 7U;
     uint32_t qm = s->quiet_mask;
     const bool skip_fl = !(act & 1U) && ((qm & 0x0FU) == 0x0FU) && pair_state_zero(&s->front);
     const bool skip_sl = !(act & 2U) && (((qm >> 4) & 0x0FU) == 0x0FU) && pair_state_zero(&s->side);

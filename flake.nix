@@ -14,10 +14,8 @@
           fileset = pkgs.lib.fileset.unions [
             ./cli/Cargo.toml
             ./cli/Cargo.lock
-            ./cli/build.rs
             ./cli/src
             ./cli/lua
-            ./dsp/data/presets.def
             ./sp.fnl
           ];
         };

@@ -102,50 +102,16 @@ impl Profile {
     }
 }
 
-pub fn auto_preamp(profile: &Profile, target_ceiling_db: f64) -> i8 {
-    (target_ceiling_db - profile.peak()).floor().clamp(-24.0, 12.0) as i8
+pub fn auto_preamp(profile: &Profile, target_ceiling_db: f64) -> Result<i8, &'static str> {
+    let raw = (target_ceiling_db - profile.peak()).floor();
+    if !(-24.0..=12.0).contains(&raw) {
+        return Err("auto-preamp outside -24..12 dB range");
+    }
+    Ok(raw as i8)
 }
 
 pub fn tilt(db: f64) -> [Band; 2] {
     [Band::new(Kind::Lsq, 150, -db/2.0, 0.71), Band::new(Kind::Hsq, 3000, db/2.0, 0.71)]
-}
-
-include!(concat!(env!("OUT_DIR"), "/presets.rs"));
-
-#[cfg(test)]
-mod def {
-    include!("def.rs");
-
-    const GOOD: &str = "SP1_PRESET_BEGIN(\"a\", \"A one\", -4) // note\n\nSP1_PRESET_BAND(LOW_SHELF, 104, -7.5, 0.7) /* note */\nSP1_PRESET_BAND(PEAKING, 155, 1.0, 2.5)\nSP1_PRESET_END()\n";
-
-    #[test]
-    fn kinds_come_from_the_c_token() {
-        let p = parse_def(GOOD).unwrap();
-        assert_eq!(p, [DefPreset { key: "a".into(), preamp: -4,
-            bands: vec![("Lsq", 104, -7.5, 0.7), ("Pk", 155, 1.0, 2.5)] }]);
-        let shipped = parse_def(include_str!("../../dsp/data/presets.def")).unwrap();
-        assert_eq!(shipped.iter().map(|p| p.bands.len()).collect::<Vec<_>>(), [9, 6, 9, 6]);
-    }
-
-    #[test]
-    fn malformed_definitions_fail() {
-        for (from, to) in [
-            ("LOW_SHELF, 104", "LOW_SHELF, Pk, 104"), ("LOW_SHELF", "NOTCH"), ("LOW_SHELF, ", ""),
-            ("0.7)", "0.7"), ("0.7)", "0.7) junk"), ("104", "104.5"), ("104", "99999"), ("-7.5", "-7"),
-            ("-7.5", "nan"), ("-7.5", "1.0e3"), ("0.7", ""), ("-4)", "-400)"), ("-4)", "-010)"), ("-4)", "010)"), ("104", "0104"), ("-7.5", "-07.5"),
-            ("// note", "// note \\"), ("// note", "// note \\ "), ("/* note */", "/* note */ \\"), ("\"a\"", "a"),
-            ("SP1_PRESET_END()\n", ""), ("SP1_PRESET_END()", "SP1_PRESET_END(1)"), ("SP1_PRESET_BAND(P", "PRESET_BAND(P"),
-            ("SP1_PRESET_BEGIN(\"a\", \"A one\", -4) // note\n", ""),
-        ] {
-            let bad = GOOD.replacen(from, to, 1);
-            assert_ne!(bad, GOOD, "{from}");
-            assert!(parse_def(&bad).is_err(), "accepted {to:?} for {from:?}");
-        }
-        assert!(parse_def(&format!("{GOOD}{GOOD}")).is_err());
-        let band = "SP1_PRESET_BAND(PEAKING, 155, 1.0, 2.5)\n";
-        assert!(parse_def(&GOOD.replace(band, &band.repeat(10))).is_err());
-        assert!(parse_def(&GOOD.replace(band, "").replace("SP1_PRESET_BAND(LOW_SHELF, 104, -7.5, 0.7) /* note */\n", "")).is_err());
-    }
 }
 
 #[cfg(test)]
@@ -165,14 +131,12 @@ mod tests {
     }
 
     #[test]
-    fn dyson_headroom() {
-        for (name, profile) in presets() {
-            assert!(profile.bands.len() <= COUNT);
-            let peak = profile.peak();
-            let firmware_reserve = 4.0;
-            let local_preamp = (profile.preamp_db as f64 + firmware_reserve).min(0.0);
-            assert!(peak + local_preamp - firmware_reserve <= -0.5, "{name} peak {peak}");
-            assert!(peak + auto_preamp(&profile, -0.5) as f64 <= -0.5);
-        }
+    fn auto_preamp_bounds() {
+        let p = Profile { preamp_db: 0, bands: vec![Band::new(Kind::Pk, 1000, 6.0, 1.0)] };
+        let pre = auto_preamp(&p, -0.5).unwrap();
+        assert!(p.peak() + pre as f64 <= -0.5);
+        assert!((-24..=12).contains(&pre));
+        let extreme = Profile { preamp_db: 0, bands: vec![Band::new(Kind::Pk, 1000, 10.0, 1.0); 3] };
+        assert!(auto_preamp(&extreme, -0.5).is_err());
     }
 }

@@ -1,12 +1,12 @@
-use crate::Result;
+use crate::{Result, mask};
 use serialport::SerialPortType;
 #[cfg(any(target_os = "macos", test))]
 use serde_json::Value;
 
 const TARGETS: [(u16, u16, &str); 3] = [
-    (0x2367, 0x1701, "stock SP-1"),
-    (0x3302, 0x43cc, "WalkPlay SP-1"),
-    (0x1209, 0x5350, "community SP-1"),
+    (0x2367, 0x1701, "stock SP1"),
+    (0x3302, 0x43cc, "WalkPlay SP1"),
+    (0x1209, 0x5350, "community SP1"),
 ];
 
 #[cfg(target_os = "macos")]
@@ -55,27 +55,28 @@ pub fn probe() -> Result<()> {
                 let mut found = vec![];
                 descriptors(&data, &mut found);
                 println!("USB descriptors: {} matches", found.len());
-                for descriptor in found { println!("{descriptor:#}"); }
+                for descriptor in found { println!("{}", mask(&format!("{descriptor:#}"))); }
             }
-            Err(err) => eprintln!("USB descriptors unavailable: {err}"),
+            Err(err) => eprintln!("USB descriptors unavailable: {}", mask(&err.to_string())),
         }
     }
 
     let hid = hidapi::HidApi::new();
     let ports = serialport::available_ports();
-    if let Err(err) = &hid { eprintln!("HID enumeration unavailable: {err}"); }
-    if let Err(err) = &ports { eprintln!("serial enumeration unavailable: {err}"); }
+    if let Err(err) = &hid { eprintln!("HID enumeration unavailable: {}", mask(&err.to_string())); }
+    if let Err(err) = &ports { eprintln!("serial enumeration unavailable: {}", mask(&err.to_string())); }
     for (vid, pid, label) in TARGETS {
         println!("{label} ({vid:04X}:{pid:04X})");
         if let Ok(api) = &hid {
             let mut found = false;
             for d in api.device_list().filter(|d| (d.vendor_id(), d.product_id()) == (vid, pid)) {
-                println!(
+                let descriptor = format!(
                     "  HID {} interface={} usage={:04X}:{:04X} manufacturer={} product={} serial={}",
                     d.path().to_string_lossy(), d.interface_number(), d.usage_page(), d.usage(),
                     d.manufacturer_string().unwrap_or("?"), d.product_string().unwrap_or("?"),
                     d.serial_number().unwrap_or("?")
                 );
+                println!("{}", mask(&descriptor));
                 found = true;
             }
             if !found { println!("  HID: none listed"); }
@@ -84,7 +85,7 @@ pub fn probe() -> Result<()> {
             let mut found = false;
             for port in list {
                 if let SerialPortType::UsbPort(info) = &port.port_type && (info.vid, info.pid) == (vid, pid) {
-                    println!("  serial {} {info:?}", port.port_name);
+                    println!("{}", mask(&format!("  serial {} {info:?}", port.port_name)));
                     found = true;
                 }
             }

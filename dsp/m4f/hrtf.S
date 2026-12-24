@@ -36,22 +36,20 @@
 // fmt: 0=f32, 1=i16, 2=i24 (byte stride in r12)
 .macro LOAD_PAIR fmt
 .if \fmt == 1
-    ldr     r11, [r4], #16
-    lsr     r3,  r11, #16
-    vmov    s24, r11
-    vmov    s25, r3
+    ldr     r1, [r4], #16
+    lsrs    r3, r1, #16
+    vmov    s24, s25, r1, r3
     vcvt.f32.s16 s24, s24, #15
     vcvt.f32.s16 s25, s25, #15
 .elseif \fmt == 2
-    ldr     r11, [r4]
-    lsl     r11, r11, #8
-    vmov    s24, r11
-    ldr     r11, [r4, #2]
-    bic     r11, r11, #0xff
-    vmov    s25, r11
+    ldr     r1, [r4]
+    ldr     r3, [r4, #2]
+    lsls    r1, r1, #8
+    bic     r3, r3, #0xff
+    vmov    s24, s25, r1, r3
     vcvt.f32.s32 s24, s24, #31
     vcvt.f32.s32 s25, s25, #31
-    add     r4, r4, r12
+    add.w   r4, r4, r12
 .else
     vldmia  r4, {s24, s25}
     add     r4, r4, #32
@@ -75,13 +73,13 @@
 .if \has_hf
     vadd.f32 s26, s22, s30
     vadd.f32 s27, s23, s31
-    vstmia   r5!, {s26, s27}
+    vstmia  r5!, {s26, s27}
 .else
-    vstmia   r5!, {s22, s23}
+    vstmia  r5!, {s22, s23}
 .endif
     BQ1_STEREO       s24, s25, s26, s27, s14, s15, s18, s19, s0, s1, s2, s3, s4, s28, s29, s30, s31
     BQ1_B0ONE_STEREO s26, s27, s24, s25, s16, s17, s20, s21, s6, s7, s8, s9, s28, s29, s30, s31
-    vldmia   r6!, {s30, s31}
+    vldmia  r6!, {s30, s31}
     vadd.f32 s24, s24, s31
     vadd.f32 s25, s25, s30
 .endm
@@ -112,46 +110,48 @@
     and     r6, r6, #63
     add     r6, lr, r6, lsl #3
     add     r10, lr, #ITD_BYTES
-    mov     r9, r11
+    .balign 4
 10: // frames until either itd cursor wraps
-    cmp     r9, #0
+    cmp     r11, #0
     beq.w   99f
     sub     r2, r10, r5
     sub     r3, r10, r6
     cmp     r2, r3
     it      hi
     movhi   r2, r3
-    lsr     r2, r2, #3
-    cmp     r2, r9
+    lsrs    r2, r2, #3
+    cmp     r2, r11
     it      hi
-    movhi   r2, r9
-    sub     r9, r9, r2
+    movhi   r2, r11
+    sub     r11, r11, r2
     vcmp.f32 s12, #0.0
     vmrs    APSR_nzcv, fpscr
     beq     30f
+    .balign 4
 20:
     HRTF_FRAME_48 \fmt, 1
     vmul.f32 s28, s24, s13
     vmul.f32 s29, s25, s13
-    vstmia   r7!, {s24, s25}
-    subs     r2, r2, #1
-    vstmia   r8!, {s28, s29}
-    bne.w    20b
-    b        40f
+    vstmia  r7!, {s24, s25}
+    subs    r2, r2, #1
+    vstmia  r8!, {s28, s29}
+    bne.w   20b
+    b       40f
+    .balign 4
 30:
     HRTF_FRAME_48 \fmt, 0
-    vldmia   r7, {s26, s27}
+    vldmia  r7, {s26, s27}
     vmul.f32 s28, s24, s13
     vmul.f32 s29, s25, s13
-    vldmia   r8, {s30, s31}
+    vldmia  r8, {s30, s31}
     vadd.f32 s26, s26, s24
     vadd.f32 s27, s27, s25
     vadd.f32 s30, s30, s28
     vadd.f32 s31, s31, s29
-    vstmia   r7!, {s26, s27}
-    subs     r2, r2, #1
-    vstmia   r8!, {s30, s31}
-    bne.w    30b
+    vstmia  r7!, {s26, s27}
+    subs    r2, r2, #1
+    vstmia  r8!, {s30, s31}
+    bne.w   30b
 40:
     cmp     r5, r10
     it      eq
@@ -195,7 +195,7 @@
     vmul.f32 s28, s28, s23      // lf *= lfe_cur
     vadd.f32 s20, s12, s30      // fc0: s2'
     vmul.f32 s29, s26, s6       // fc1: b1*y0
-    vstmia   r7!, {s28}         // lf_buf[i]
+    vstmia  r7!, {s28}         // lf_buf[i]
     vmul.f32 s30, s21, s9       // fc1: a2*s1
     vmul.f32 s21, s21, s8       // fc1: a1*s1
     vmul.f32 s11, s26, s7       // fc1: b2*y0
@@ -203,14 +203,14 @@
     vmul.f32 s28, s27, s31      // fc_send = fc * send_fc (interleaved before s21/s22!)
     vadd.f32 s21, s21, s22      // fc1: s1' (reads old s22)
     vadd.f32 s22, s30, s11      // fc1: s2'
-    vldmia   r5, {s29, s30}
-    vldmia   r6, {s15, s16}
+    vldmia  r5, {s29, s30}
+    vldmia  r6, {s15, s16}
     vadd.f32 s29, s29, s27
     vadd.f32 s30, s30, s27
     vadd.f32 s15, s15, s28
     vadd.f32 s16, s16, s28
-    vstmia   r5!, {s29, s30}
-    vstmia   r6!, {s15, s16}
+    vstmia  r5!, {s29, s30}
+    vstmia  r6!, {s15, s16}
 .endm
 
 .macro CLFE_FUNC name, fmt, is_ram
@@ -246,6 +246,7 @@
     vldmia  r1, {s0-s9}
     vldmia  r2, {s10-s14}
     vldmia  r0, {s17-s22}
+    .balign 4
 1:
     CLFE_FRAME_48 \fmt
     subs    r8, r8, #1
@@ -280,6 +281,7 @@ sp1_atmos_post_asm:
     vldmia  r0, {s10-s17}
     lsrs    r12, r4, #1
     beq     .Lpost_tail
+    .balign 4
 .Lpost_loop2:
     vldmia  r2, {s18, s19, s20, s21}
     vldmia  r3!, {s22, s23}

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-SP-1 Spatial Upmixer — Float64 Psychoacoustic Oracle & Hypothesis Suite
+SP1 Spatial Upmixer — Float64 Psychoacoustic Oracle & Hypothesis Suite
 """
 import tempfile
 import ctypes
@@ -34,6 +34,8 @@ def build_shared_lib():
     cmd = [
         os.environ.get("CC", "clang"), "-std=c11", "-ffp-contract=off", "-Wall", "-Wextra", "-Werror", "-Wpedantic",
         "-Wconversion", "-O2", "-fPIC", "-shared",
+        # same as the firmware, the 2.0 room is compiled out
+        "-DSP1_SPATIAL_NO_REVERB",
         os.path.join(ROOT, "dsp", "spatial.c"),
         "-lm", "-o", LIB_PATH,
     ]
@@ -155,7 +157,7 @@ def estimate_rt60(ir_mono):
 def main():
     build_shared_lib()
     lib = load_lib()
-    print("=== SP-1 Spatial Upmixer Psychoacoustic Verification ===")
+    print("=== SP1 Spatial Upmixer Psychoacoustic Verification ===")
 
     results = {"loudness_db": {}, "sub_iacc": {}, "mono_ripple_db": {}, "mono_fr": {}, "binaural": {}, "diffuse_iacc": {}, "rt60_s": {}}
     failures = []

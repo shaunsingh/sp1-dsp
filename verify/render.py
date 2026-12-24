@@ -125,7 +125,7 @@ with tempfile.TemporaryDirectory(dir=os.environ['TMPDIR']) as work:
     beds = {}
     for mask, delays in [(0x60f, [11, 11, 0, 0, 27, 27]),
                          (0x63f, [11, 11, 0, 0, 12, 12, 27, 27]),
-                         (0x560f, [11, 11, 0, 0, 27, 27, 21, 21])]:
+                         (0x560f, [11, 11, 0, 0, 27, 27, 12, 12])]:
         channels = len(delays)
         check_routes(lib, path, mask, delays)
         check_levels(lib, path, mask, channels)

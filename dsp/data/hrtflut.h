@@ -26,7 +26,8 @@ static const sp1_atmos_hrtf_core_t K_ATMOS_HRTF_CORE = {
     .sl_c  = { 0.7483330f, 0.0791678f, 0.0000000f },
     .bl_c  = { 0.5092159f, 0.1774235f, 0.0000000f },
     .tfl_c = { 0.5431712f, 0.2458469f, 0.0000000f },
-    .itd_fl = 11U, .itd_sl = 27U, .itd_bl = 12U, .itd_tfl = 21U,
+    // tfl at 45 deg azimuth and 45 deg elevation sits 30 deg off the median plane, woodworth gives 261 us
+    .itd_fl = 11U, .itd_sl = 27U, .itd_bl = 12U, .itd_tfl = 12U,
     .base_send_fl = 0.35f, .base_send_fc = 0.18f, .base_send_sl = 1.00f, .base_send_aux = 1.15f,
 };
 
@@ -42,14 +43,15 @@ static const sp1_atmos_prof_cfg_t K_ATMOS_PROF_DOLBY = {
     .lfe_default_db = 3.5f,
 };
 
+// same cascade as the 2.0 apple pinna: q 2 air lift at 12.5 khz, pink-noise power within 0.002 db of the old 13.96 khz spike
 static const sp1_atmos_prof_cfg_t K_ATMOS_PROF_APPLE = {
     .pres  = { { 1.0000000f, -1.4908250f, 0.9216000f, 1.5209768f, -0.9146117f },
-               { 1.0000000f,  0.5084000f, 0.6618087f, -0.4917308f, -0.9215993f } },
-    .g_fl = 0.70795f * 0.9049468f,
-    .g_fc = 0.70795f * 0.9049468f,
-    .g_sl = 0.70795f * 0.9049468f,
-    .g_bl = 0.70795f * 0.9049468f,
-    .g_tfl = 0.70795f * 0.9049468f,
+               { 1.0000000f,  0.1001597f, 0.5314205f, -0.1086982f, -0.6619717f } },
+    .g_fl = 0.70795f * 0.9402278f,
+    .g_fc = 0.70795f * 0.9402278f,
+    .g_sl = 0.70795f * 0.9402278f,
+    .g_bl = 0.70795f * 0.9402278f,
+    .g_tfl = 0.70795f * 0.9402278f,
     .lfe_default_db = 0.0f,
 };
 

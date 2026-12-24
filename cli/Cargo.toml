@@ -2,7 +2,7 @@
 name = "spcli"
 version = "0.1.0"
 edition = "2024"
-description = "host cli and programmable fennel config for sp-1 dac"
+description = "host cli and programmable fennel config for sp1 dac"
 
 [dependencies]
 clap = { version = "4.6.10", features = ["derive"] }
