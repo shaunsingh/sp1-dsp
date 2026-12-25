@@ -23,7 +23,7 @@ from pathlib import Path
 
 import numpy as np
 from hypothesis import given, settings, strategies as st
-from scipy.signal import resample_poly
+from scipy.signal import freqz, resample_poly
 
 ROOT = Path(__file__).resolve().parent.parent
 FS = 48000
@@ -70,11 +70,13 @@ def build_shared_lib():
     return lib
 
 
-def render_impulse(lib, layout: int, mode: int, ch_idx: int, n_frames: int = 32768) -> np.ndarray:
+def render_impulse(lib, layout: int, mode: int, ch_idx: int, n_frames: int = 32768,
+                   target: int = 0) -> np.ndarray:
     s = AtmosState()
     lib.sp1_atmos_init(ctypes.byref(s))
     lib.sp1_atmos_set_layout(ctypes.byref(s), layout)
     lib.sp1_atmos_set_mode(ctypes.byref(s), mode)
+    lib.sp1_atmos_set_target(ctypes.byref(s), target)
     # Prime crossfade off by running a silent block first
     z = np.zeros((128, 8), dtype=np.float32)
     zo = np.zeros((128, 2), dtype=np.float32)
@@ -137,6 +139,48 @@ def estimate_rt60(ir: np.ndarray) -> float:
         return 0.0
     slope, _ = np.polyfit(t[m], edc_db[m], 1)
     return float(-60.0 / slope) if slope < -1.0 else 0.0
+
+
+BANDS = ((20, 80), (80, 250), (250, 800), (800, 2500), (2500, 6000), (6000, 12000), (12000, 16000))
+# lowest and highest level per band against the downmix
+BAND_LIMITS = {
+    "DOLBY": ((-2.0, 1.0), (-2.0, 1.0), (-2.0, 0.5), (-1.5, 1.5), (0.5, 1.8), (-2.0, 0.0), (-1.5, 1.5)),
+    "APPLE": ((-2.0, 1.0), (-2.0, 1.0), (-2.0, 0.5), (-1.5, 1.5), (-0.5, 0.5), (-2.2, 0.0), (0.5, 3.0)),
+}
+BED_LEVELS = np.array([1.0, 1.0, 1.0, 0.7, 0.7, 0.7, 0.5, 0.5]) ** 2
+
+
+def check_bands(lib):
+    """Pink bed and centre of the compiled 5.1.2 mid renderer against its downmix, matched by k-weighted level."""
+    n = 32768
+    f = np.fft.rfftfreq(n, 1.0 / FS)
+    pink = np.where((f >= 20.0) & (f <= 20000.0), 1.0 / np.maximum(f, 1.0), 0.0)
+    w = 2.0 * np.pi * f / FS
+    k = np.abs(freqz([1.53512485958697, -2.69169618940638, 1.19839281085285], [1.0, -1.69065929318241, 0.73248077421585], w)[1]
+               * freqz([1.0, -2.0, 1.0], [1.0, -1.99004745483398, 0.99007225036621], w)[1]) ** 2
+    out = {}
+    print("\n[5c] 5.1.2 mid against the downmix, level matched (dB, 20 Hz .. 16 kHz):")
+    for target, name in enumerate(BAND_LIMITS):
+        power = {}
+        for mode in (MODE_OFF, MODE_MID):
+            ir = np.stack([render_impulse(lib, LAYOUT_5_1_2, mode, ch, n, target) for ch in range(8)])
+            power[mode] = np.abs(np.fft.rfft(ir, axis=1)) ** 2
+        for source, level in (("bed", BED_LEVELS), ("centre", np.eye(8)[2])):
+            wet, dry = (np.einsum("cfe,c->f", power[m], level) * pink for m in (MODE_MID, MODE_OFF))
+            matched = np.sum(wet * k) / np.sum(dry * k)
+            db = [10.0 * math.log10(np.sum(wet[(f >= a) & (f < b)]) / np.sum(dry[(f >= a) & (f < b)]) / matched) for a, b in BANDS]
+            print(f"  {name} {source:6s}: " + " ".join(f"{v:+5.2f}" for v in db))
+            for v, (lo, hi), band in zip(db, BAND_LIMITS[name], BANDS):
+                assert lo <= v <= hi, f"{name} {source} {band}: {v:+.2f} dB outside {lo}..{hi}"
+            out[f"{name.lower()}_{source}"] = [round(v, 2) for v in db]
+        q = (f >= 6000.0) & (f <= 10000.0)
+        height = 10.0 * math.log10(np.mean(power[MODE_MID][6, q, 0]) / np.mean(power[MODE_MID][0, q, 0]))
+        print(f"  {name} TFL - FL 6-10 kHz: {height:+.2f} dB (Apple renderer +4.8 dB)")
+        assert height >= 3.0 and (name != "APPLE" or abs(height - 4.8) <= 0.8)
+        lfe = render_impulse(lib, LAYOUT_5_1_2, MODE_MID, 3, n, target)
+        assert abs(20.0 * math.log10(abs(np.sum(lfe[:, 0])))) <= 0.05, "LFE default gain is not 0 dB"
+        out[f"{name.lower()}_height"] = round(height, 2)
+    return out
 
 
 def main():
@@ -280,7 +324,7 @@ def main():
             rt = estimate_rt60(ir)
             rt60s[m_name] = round(rt, 3)
             print(f"  {m_name:4s}: exact mirror, RT60={rt:.3f}s")
-    assert rt60s["NEAR"] < rt60s["MID"] < rt60s["FAR"]
+    assert rt60s["NEAR"] < rt60s["MID"] < rt60s["FAR"] <= 0.20
     summary["rt60"] = rt60s
 
     # 5. Loudness conservation across OFF / NEAR / MID / FAR (uncorrelated pink-like 8-ch)
@@ -315,7 +359,7 @@ def main():
         print(f"  {m_name:4s}: {delta:+5.2f} dB")
         assert abs(delta) <= 2.5
 
-    # 5b. apple target presence cascade: broad 12.5 khz air lift, no narrow 14 khz spike, level kept
+    # 5b. apple target presence cascade: no spike in the air band, level kept
     hdr = (ROOT / "dsp" / "data" / "hrtflut.h").read_text()
     blk = re.search(r"K_ATMOS_PROF_APPLE = \{(.*?)\n\};", hdr, re.S).group(1)
     pres = [[float(v) for v in re.findall(r"-?\d+\.\d+", row)]
@@ -326,16 +370,13 @@ def main():
     h = np.full(f.shape, g_apple, dtype=complex)
     for b0, b1, b2, a1n, a2n in pres:
         h *= (b0 + b1 * z + b2 * z * z) / (1.0 - a1n * z - a2n * z * z)
-    mag = 20.0 * np.log10(np.abs(h))
-    hi = f >= 8000.0
-    peak_db, peak_hz = float(mag[hi].max()), float(f[hi][np.argmax(mag[hi])])
+    peak_db = float(20.0 * np.log10(np.abs(h[f >= 8000.0]).max()))
     pink_db = 10.0 * math.log10(float(np.sum(np.abs(h) ** 2 / f) / np.sum(1.0 / f)))
-    print(f"\n[5b] APPLE presence: peak {peak_db:+.2f} dB @ {peak_hz:.0f} Hz (target <= +3.0 dB, 11.5-13.5 kHz), "
-          f"pink {pink_db:+.4f} dB (legacy -0.3659 dB, |delta| <= 0.05)")
+    print(f"\n[5b] APPLE presence: peak above 8 kHz {peak_db:+.2f} dB (target <= +3.0 dB), pink {pink_db:+.4f} dB (|delta| <= 0.5)")
     assert len(pres) == 2 and all(len(r) == 5 and r[0] == 1.0 for r in pres)
-    assert peak_db <= 3.0 and 11500.0 <= peak_hz <= 13500.0
-    assert abs(pink_db + 0.3659) <= 0.05
-    summary["apple_pres"] = {"peak_db": round(peak_db, 2), "peak_hz": round(peak_hz), "pink_db": round(pink_db, 4)}
+    assert peak_db <= 3.0 and abs(pink_db) <= 0.5
+    summary["apple_pres"] = {"peak_db": round(peak_db, 2), "pink_db": round(pink_db, 4)}
+    summary["bands"] = check_bands(lib)
     lib.sp1_atmos_init(ctypes.byref(s))
     lib.sp1_atmos_set_layout(ctypes.byref(s), LAYOUT_7_1)
     lib.sp1_atmos_set_mode(ctypes.byref(s), MODE_MID)

@@ -65,6 +65,27 @@ void sp1_safety_boot(void)
 
 uint32_t sp1_safety_reset_reason(void) { return g_reset_reason; }
 
+bool sp1_random(uint8_t *dst, size_t n)
+{
+	NRF_RNG->CONFIG = RNG_CONFIG_DERCEN_Msk;
+	NRF_RNG->EVENTS_VALRDY = 0;
+	NRF_RNG->TASKS_START = 1;
+	const uint32_t from = k_uptime_get_32();
+
+	size_t i = 0U;
+
+	while (i < n) {
+		if (NRF_RNG->EVENTS_VALRDY) {
+			NRF_RNG->EVENTS_VALRDY = 0;
+			dst[i++] = (uint8_t)NRF_RNG->VALUE;
+		} else if (k_uptime_get_32() - from > 50U) {
+			break;
+		}
+	}
+	NRF_RNG->TASKS_STOP = 1;
+	return i == n;
+}
+
 FUNC_NORETURN void sp1_safety_enter_dfu(void)
 {
 	sp1_audio_stop();

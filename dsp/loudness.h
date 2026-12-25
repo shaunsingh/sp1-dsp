@@ -52,6 +52,8 @@ float sp1_loudness_get_current_att_db(const sp1_loudness_state_t *s);
 float sp1_loudness_get_makeup_preamp_db(const sp1_loudness_state_t *s);
 void sp1_loudness_process_f32(sp1_loudness_state_t *s, const float *in, float *out, size_t num_frames);
 void sp1_loudness_step_block(sp1_loudness_state_t *s);
+// the block after a ramp to unity, only sp1_loudness_process_f32 fades it into the bypass
+bool sp1_loudness_landing(const sp1_loudness_state_t *s);
 void sp1_loudness_get_coeffs(const sp1_loudness_state_t *s,
                              sp1_loudness_biquad_t *out_ls,
                              sp1_loudness_biquad_t *out_hs);

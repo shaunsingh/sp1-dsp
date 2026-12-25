@@ -19,7 +19,8 @@ typedef struct {
 	sp1_loudness_state_t loud;
 	float reserve_db, input_gain, trim, strength, ceiling;
 	sp1_spatial_mode_t spatial;
-	sp1_atmos_binaural_mode_t mode, dist[SP1_ATMOS_PAIR_COUNT];
+	sp1_atmos_binaural_mode_t mode;
+	sp1_atmos_room_t room;
 	sp1_atmos_target_t target;
 	uint8_t route;
 	bool adaptive;
@@ -68,7 +69,10 @@ static inline void sp1_apply_tone(sp1_dsp_pipeline_t *p, const sp1_controls_t *c
 
 static inline void sp1_apply_loudness(sp1_loudness_state_t *s, const sp1_loudness_state_t *c)
 {
-	if (s->target_att_db != c->target_att_db || s->mode != c->mode) {
+	const bool flat = c->mode == SP1_LOUDNESS_OFF || c->target_att_db <= 0.0f;
+
+	// a bypass that stays one has nothing to glide
+	if ((s->target_att_db != c->target_att_db || s->mode != c->mode) && !(s->bypass_active && flat)) {
 		s->ramping = 1;
 		s->bypass_active = 0;
 	}

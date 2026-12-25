@@ -4,6 +4,7 @@
 #include "btasrc.h"
 #include "btrate.h"
 #include "bytes.h"
+#include "hot.h"
 
 #include <stdbool.h>
 #include <stdint.h>
@@ -15,20 +16,21 @@
 #define SP1_BT_UNLOCK(key) ((void)(key))
 #endif
 
-#define SP1_BT_JITTER   12288U
-#define SP1_BT_XOFF     7168U
-#define SP1_BT_XON      4096U
+// at 328 kbit/s sbc the ring holds 9.7 KB of the target and 60 ms of phone wander 2.5 KB more, so only half a second of backlog holds the controller
+#define SP1_BT_JITTER   24576U
+#define SP1_BT_XOFF     20480U
+#define SP1_BT_XON      14336U
 #define SP1_BT_FIFO     4096U
 #define SP1_BT_FILL     3072U
 #define SP1_BT_STEP     1024U
-#define SP1_BT_TARGET   8820U
+#define SP1_BT_TARGET   BTRATE_TARGET
 #define SP1_BT_LOW      960U
-#define SP1_BT_LATE     1536U
 #define SP1_BT_FADE     240U
 #define SP1_BT_TAIL     1440U
 #define SP1_BT_MIRROR   480U
-#define SP1_BT_REBUFFER 9600U
 #define SP1_BT_LONGEST  3072U
+// the most that can be missing while the queue and its tail still play
+#define SP1_BT_REBUFFER (SP1_BT_TARGET + SP1_BT_TAIL + SP1_BT_LONGEST)
 
 typedef struct {
 	uint32_t ts;
@@ -51,6 +53,7 @@ typedef struct {
 
 typedef struct {
 	uint32_t losses, gaps, concealed, rebuffers, underruns, overflows;
+	uint32_t late, trim; // bridges begun, frames a burst at the start had too many
 } sp1_btcount_t;
 
 typedef struct {
@@ -63,6 +66,7 @@ typedef struct {
 	volatile bool play;
 	bool primed, finish, ending, held;
 	uint32_t lost;
+	uint32_t bridge; // frames played in place of a packet that is late
 	uint32_t anchor, mirror, fade;
 	sp1_bttime_t time;
 	sp1_btcount_t count;
@@ -268,12 +272,6 @@ static inline void sp1_bt_flush(sp1_btstream_t *s)
 	sp1_bt_end(s);
 }
 
-// packets are waiting, yet the decoded queue ran low: the processor is the bottleneck, not the radio
-static inline bool sp1_bt_late(const sp1_btstream_t *s)
-{
-	return s->play && !s->ending && !s->finish && !s->lost && s->jitter.used && s->fifo.level < SP1_BT_LATE;
-}
-
 // packets make the queue a sawtooth, sample it evenly and steer on the mean
 static inline void sp1_bt_sample(sp1_btstream_t *s)
 {
@@ -283,7 +281,7 @@ static inline void sp1_bt_sample(sp1_btstream_t *s)
 
 static inline void sp1_bt_tick(sp1_btstream_t *s)
 {
-	const bool hold = !s->play || s->ending || s->lost;
+	const bool hold = !s->play || s->ending || s->lost || s->bridge;
 	const uint32_t level = s->samples ? s->sum / s->samples : sp1_bt_buffered(s);
 	const uint64_t step = btrate_tick(&s->rate, s->hz, level, hold);
 
@@ -300,7 +298,9 @@ static inline bool sp1_bt_step(sp1_btstream_t *s, uint8_t *packet, sp1_btdecode_
 	if (s->ending) {
 		if (s->play) return false;
 		s->ending = s->finish = s->primed = s->held = false;
-		s->lost = 0U;
+		s->lost = s->bridge = 0U;
+		// whatever was missed is over, the next packet starts a timeline of its own
+		s->time.have = false;
 		s->fifo.level = 0U;
 		memset(s->fifo.history, 0, sizeof(s->fifo.history));
 		s->mirror = SP1_BT_TAIL;
@@ -313,6 +313,7 @@ static inline bool sp1_bt_step(sp1_btstream_t *s, uint8_t *packet, sp1_btdecode_
 
 		// a burst at the start would stay as extra delay for minutes
 		while (sp1_jitter_peek(&s->jitter, &rec) && s->jitter.frames - rec.frames >= SP1_BT_TARGET) {
+			s->count.trim += rec.frames;
 			sp1_jitter_take(&s->jitter, NULL);
 			s->time.have = false;
 		}
@@ -333,12 +334,17 @@ static inline bool sp1_bt_step(sp1_btstream_t *s, uint8_t *packet, sp1_btdecode_
 	}
 	if (!s->held) {
 		if (!sp1_jitter_peek(&s->jitter, &s->rec)) {
-			if (s->play && s->fifo.level < SP1_BT_LOW) {
+			if (!s->play || s->fifo.level >= SP1_BT_LOW) return false;
+			// a late burst joins the fading tail, only a tail that ran out makes it a stall
+			if (s->bridge < SP1_BT_TAIL) {
+				if (!s->bridge) ++s->count.late;
+				sp1_bt_conceal(s, SP1_BT_FADE, !s->bridge);
+				s->bridge += SP1_BT_FADE;
+			} else {
 				++s->count.rebuffers;
-				sp1_bt_end(s);
-				return true;
+				s->ending = true;
 			}
-			return false;
+			return true;
 		}
 		const uint32_t hz = s->rec.rate == 1U ? 44100U : 48000U;
 
@@ -354,8 +360,10 @@ static inline bool sp1_bt_step(sp1_btstream_t *s, uint8_t *packet, sp1_btdecode_
 		}
 		sp1_jitter_take(&s->jitter, packet);
 		s->held = true;
-		const uint32_t gap = sp1_bt_gap(&s->time, &s->rec, (s->rec.flags & 1U) != 0U);
+		uint32_t gap = sp1_bt_gap(&s->time, &s->rec, (s->rec.flags & 1U) != 0U);
 
+		gap = gap > s->bridge ? gap - s->bridge : 0U;
+		s->bridge = 0U;
 		if (gap) {
 			++s->count.losses;
 			++s->count.gaps;
@@ -392,7 +400,7 @@ static inline void sp1_bt_pcm(sp1_btstream_t *s, const int16_t *pcm, size_t n, u
 static inline size_t sp1_bt_pull(sp1_btstream_t *s, float *dst, size_t n)
 {
 	if (!s->play) return 0U;
-	const size_t got = btasrc_pull(&s->fifo, s->step, dst, n);
+	const size_t got = SP1_ICODE(btasrc_pull)(&s->fifo, s->step, dst, n);
 
 	if (got < n) {
 		if (!s->ending) {

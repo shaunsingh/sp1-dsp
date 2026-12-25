@@ -1,72 +1,72 @@
 ;; sp1 user configuration and peq presets
 ;; validate: spcli eval sp.fnl | apply: spcli apply sp.fnl
 
-(local {: pk : ls : hs : peq : compose : auto-preamp : flat} sp1)
+(local {: pk : ls : hs : peq} sp1)
 
+;; targets below 6 khz follow one gras rig (crinacle), see verify/fit.py
+;; the broad -4.3 db shelf eases what 5128 and gras rigs agree on, a light layer of tape takes the rest
+;; their 7..10 khz peaks move from head to head, so nothing narrow is fitted there
+;; at most 6 of 10 bands are used, the rest are yours
 (local presets
   {:dyson-neutral
-   (peq -4 [(ls 104 -7.16796875 0.70703125)
-            (pk 155 0.43359375 2.5)
-            (pk 288 1.23046875 2.5)
-            (pk 1009 0.9296875 1.52734375)
-            (pk 418 -1.19140625 2.5)
-            (pk 3162 3.12109375 2.5)
-            (pk 2342 1.81640625 2.42578125)
-            (pk 4440 1.78125 2.5)
-            (hs 1099 -1.5234375 0.70703125)])
+   (peq -4 [(ls 99 -7.33984375 0.703125)
+            (pk 443 -0.46484375 2.19140625)
+            (pk 2461 1.4609375 2.19921875)
+            (pk 3255 2.7109375 2.19921875)
+            (pk 3985 0.56640625 2.19921875)
+            (hs 6400 -4.30078125 0.70703125)])
 
    :dyson-harman
-   (peq -4 [(ls 124 -1.80078125 0.65234375)
-            (pk 1000 0.4765625 1.71875)
-            (pk 1822 -1.3671875 1.76953125)
-            (pk 3612 1.5703125 1.65625)
-            (pk 4482 1.9765625 2.30859375)
-            (hs 4967 -1.1953125 0.703125)])
+   (peq -4 [(ls 123 -1.96484375 0.703125)
+            (pk 242 -0.69140625 1.58984375)
+            (pk 1806 -1.06640625 2.19921875)
+            (pk 3395 2.21484375 2.19921875)
+            (pk 4622 1.3125 2.19921875)
+            (hs 7350 -4.30078125 0.70703125)])
 
    :dyson-jm1
-   (peq -4 [(ls 117 -4.640625 0.70703125)
-            (pk 157 0.66015625 2.5)
-            (pk 276 0.6640625 2.5)
-            (pk 872 0.5703125 1.21484375)
-            (pk 428 -0.8125 2.5)
-            (pk 2379 1.390625 2.27734375)
-            (pk 3149 3.265625 2.46875)
-            (pk 4346 1.03125 2.5)
-            (hs 1286 -1.3828125 0.70703125)])
+   (peq -4 [(ls 83 -3.24609375 0.703125)
+            (pk 65 -1.80078125 0.55078125)
+            (pk 799 0.921875 2.19921875)
+            (pk 2534 1.203125 2.19921875)
+            (pk 3223 3.01171875 2.19921875)
+            (hs 6070 -4.30078125 0.70703125)])
 
    :dyson-preference
-   (peq -4 [(ls 73 1.2734375 0.62890625)
-            (pk 98 -2.58203125 1.3125)
-            (pk 263 0.39453125 1.609375)
-            (pk 810 -0.1796875 1.4921875)
-            (pk 3215 2.3984375 1.76953125)
-            (hs 4600 -1.6171875 0.703125)])})
+   (peq -4 [(ls 75 1.17578125 0.54296875)
+            (pk 303 -0.83984375 1.9140625)
+            (pk 815 0.828125 2.19921875)
+            (pk 3106 2.62890625 2.19921875)
+            (hs 5618 -4.30078125 0.70703125)])})
 
-(local jm1-warm
-  (-> presets.dyson-jm1
-      (compose [(ls 105 1.5 0.71)])
-      (auto-preamp -0.5)))
-
-(local harman-safe
-  (auto-preamp presets.dyson-harman -0.5))
+;; personal sine sweep example, steps in guide.md
+;; use your own peak frequencies, then put tuned in :slots, e.g. :0 tuned
+;; (local tuned
+;;   (sp1.compose presets.dyson-neutral
+;;     [(pk 7400 -2.5 3)
+;;      (pk 9100 -2 4)]))
 
 {:slot 0
- :output :auto
- :gain :low
+ :gain :high
  :class-h :auto
  :bypass false
- :spatial :crossfeed
- :loudness {:mode :apple :ref-spl 80 :adaptive false}
- :atmos {:mode :off
-         :target :dolby
-         :layout :5.1.2
-         :dist {:front :mid :side :mid :aux :mid :fc :mid}}
+ :spatial :dolby
+ :loudness {:mode :full :ref-spl 80 :adaptive false}
+ :atmos {:mode :mid}
+ ;; the slot fn+t1 returns to, only slot 4 takes these distances, the first fader moves the others
+ :surround {:slot 2
+            :custom {:front :near :fc :near :side :mid :aux :mid}}
+ :visualizer true
  :bt {:input :auto}
+ :dyson {:eq-lock false}
  :routes {:hp  {:slot 0 :bypass true  :ref-spl 80}
           :spk {:slot 3 :bypass true  :ref-spl 80}
-          :bt  {:slot 0 :bypass false :ref-spl 80}}
+          :bt  {:slot 0 :bypass false :ref-spl 98}}
  :hil {:soak-secs 30 :max-underruns 0 :max-overruns 0}
- :slots {:0 jm1-warm
-         :1 harman-safe
-         :2 presets.dyson-neutral
-         :3 flat}}
+ ;; 0 ief neutral 2023 | 1 harman oe 2018
+ ;; 2 over-ear -1 db/oct reference
+ ;; 3 over-ear crinacle meta preference: -1 db/oct, +5.5 db below 105 hz, softer 3 khz
+ :slots {:0 presets.dyson-neutral
+         :1 presets.dyson-harman
+         :2 presets.dyson-jm1
+         :3 presets.dyson-preference}}

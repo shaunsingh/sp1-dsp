@@ -79,7 +79,7 @@ static unsigned run(unsigned packets, uint8_t codec, uint8_t rate, unsigned fram
 		const size_t len = frame(codec, rate, i ? 0 : BTV2_FLAG_START, body, n);
 
 		if (hurt && i % 40 == 39) wire[(unsigned)rand() % len] ^= 0x20;
-		sp1_btdecode_packet(wire, len);
+		sp1_btdecode_packet(wire, len, now);
 		ts += frames;
 		due += frames / hz;
 		for (; played < due; played += 64 / 48000.0) {
@@ -96,6 +96,73 @@ static unsigned run(unsigned packets, uint8_t codec, uint8_t rate, unsigned fram
 		}
 	}
 	return got;
+}
+
+// what bt diag shows as stall, loop, late and trim
+static void waits(size_t (*make)(uint8_t *))
+{
+	uint8_t body[1536];
+	float block[128];
+	sp1_btdiag_t d, was;
+	const uint32_t burst = now;
+	unsigned i = 0;
+
+	sp1_btdecode_diag(&was);
+	// thirty packets at once are more than a start keeps
+	for (; i < 30; ++i) {
+		sp1_btdecode_packet(wire, frame(BTV2_CODEC_SBC, BTV2_RATE_48000, i ? 0 : BTV2_FLAG_START, body, make(body)), now);
+		ts += 640;
+	}
+	sp1_btdecode_diag(&d);
+	assert(!d.stall_ms && !d.loop_ms);
+	now += 5000;
+	while (sp1_btdecode_work(now)) {}
+	sp1_btdecode_diag(&d);
+	// the first packets still fade out the stream before, so the call may come back to an idle queue
+	assert(!d.loop_ms);
+	while (sp1_btdecode_pull(block, 64) == 64) {}
+	while (sp1_btdecode_work(++now)) {}
+	sp1_btdecode_diag(&d);
+	assert(d.trim - was.trim == 9 * 640 && d.late == was.late && d.loop_ms <= 1);
+	// the wait since the burst, then 320 ms without a packet and 40 of them without a call
+	while (sp1_btdecode_work(now)) {}
+	sp1_btdecode_packet(wire, frame(BTV2_CODEC_SBC, BTV2_RATE_48000, 0, body, make(body)), now);
+	const uint32_t stall = now - burst;
+
+	ts += 640;
+	now += 40;
+	(void)sp1_btdecode_work(now);
+	now += 280;
+	sp1_btdecode_packet(wire, frame(BTV2_CODEC_SBC, BTV2_RATE_48000, 0, body, make(body)), now);
+	ts += 640;
+	sp1_btdecode_diag(&d);
+	assert(d.loop_ms == 40 && d.stall_ms == stall);
+	// a damaged packet is no arrival
+	const size_t n = frame(BTV2_CODEC_SBC, BTV2_RATE_48000, 0, body, make(body));
+
+	wire[n - 1] ^= 1;
+	sp1_btdecode_packet(wire, n, now + 9000);
+	sp1_btdecode_diag(&d);
+	assert(d.stall_ms == stall);
+	// the sound runs dry behind one bridge, and a call that comes too late to save it counts too
+	while (sp1_btdecode_pull(block, 64) == 64) {
+		while (sp1_btdecode_work(now)) {}
+	}
+	now += 700;
+	(void)sp1_btdecode_work(now);
+	sp1_btdecode_diag(&d);
+	assert(d.late == was.late + 1 && d.loop_ms == 700);
+	// silence is no starvation
+	now += 3000;
+	(void)sp1_btdecode_work(now);
+	sp1_btdecode_diag(&d);
+	assert(d.loop_ms == 700);
+	// a new stream starts both waits from zero and keeps the counts
+	sp1_btdecode_packet(wire, frame(BTV2_CODEC_SBC, BTV2_RATE_48000, BTV2_FLAG_START, body, make(body)), now);
+	was = d;
+	sp1_btdecode_diag(&d);
+	assert(!d.stall_ms && !d.loop_ms && d.late == was.late && d.trim == was.trim);
+	printf("  bt diag: %u late, %u frames trimmed\n", d.late, d.trim);
 }
 
 static sbc_t g_enc;
@@ -144,7 +211,7 @@ int main(int argc, char **argv)
 	(void)argc, (void)argv;
 	sp1_btdecode_reset();
 	// nothing is stored while the phone is not the input
-	sp1_btdecode_packet(wire, 100);
+	sp1_btdecode_packet(wire, 100, now);
 	sp1_btdecode_info(&info);
 	assert(!info.crc && !info.codec);
 	sp1_btdecode_select(true);
@@ -170,47 +237,15 @@ int main(int argc, char **argv)
 	assert(info.crc >= 9 && info.losses >= 9 && !info.underruns);
 	printf("  damaged packets: %u rejected, %u gaps concealed\n", info.crc, info.losses);
 
-	// a thread with a tenth of its time to spare is too busy, one with 45 percent is not
+	// the spare time only informs, the lowest and a healthy figure both keep the sound running
 	g_hz = SBC_FREQ_48K;
-	rest_us = 133;
-	(void)run(300, BTV2_CODEC_SBC, BTV2_RATE_48000, 640, make_sbc, 0);
-	sp1_btdecode_info(&info);
-	assert(sp1_btdecode_heavy() && info.rest_pct >= 9 && info.rest_pct <= 11);
-	sp1_btdecode_retry();
-	rest_us = 600;
-	(void)run(300, BTV2_CODEC_SBC, BTV2_RATE_48000, 640, make_sbc, 0);
-	sp1_btdecode_info(&info);
-	assert(!sp1_btdecode_heavy() && info.rest_pct >= 43 && info.rest_pct <= 46);
-	// a healthy decoder is never called slow, one that runs at nine tenths of real time is caught before the sound stops
-	(void)run(100, BTV2_CODEC_SBC, BTV2_RATE_48000, 640, make_sbc, 0);
-	assert(!sp1_btdecode_heavy());
-	unsigned blocks = 0;
-	sp1_btdecode_info(&info);
-	const uint32_t dry = info.underruns + info.rebuffers;
-	while (!sp1_btdecode_heavy()) {
-		if (++blocks % 10 == 0) {
-			uint8_t body[1536];
-
-			sp1_btdecode_packet(wire, frame(BTV2_CODEC_SBC, BTV2_RATE_48000, 0, body, make_sbc(body)));
-			ts += 640;
-		}
-		now += blocks % 3 ? 1 : 2;
-		if (blocks % 11 == 0) (void)sp1_btdecode_work(now);
-		sp1_btdecode_rested(rest_us);
-		float block[128];
-		(void)sp1_btdecode_pull(block, 64);
-		assert(blocks < 2000);
+	for (unsigned k = 0; k < 2; ++k) {
+		rest_us = k ? 600 : 133;
+		(void)run(300, BTV2_CODEC_SBC, BTV2_RATE_48000, 640, make_sbc, 0);
+		sp1_btdecode_info(&info);
+		assert(info.rest_pct >= (k ? 43 : 9) && info.rest_pct <= (k ? 46 : 11) && !info.underruns);
 	}
-	sp1_btdecode_info(&info);
-	assert(info.underruns + info.rebuffers == dry);
-	printf("  slow decoder noticed after %u ms\n", blocks * 4 / 3);
-	// the verdict outlives an input change, a retry clears it
-	sp1_btdecode_select(false);
-	sp1_btdecode_select(true);
-	assert(sp1_btdecode_heavy());
-	sp1_btdecode_retry();
-	(void)run(100, BTV2_CODEC_SBC, BTV2_RATE_48000, 640, make_sbc, 0);
-	assert(!sp1_btdecode_heavy());
+	waits(make_sbc);
 
 #if defined(CONFIG_SP1_BT_AAC)
 	uint8_t *file = NULL;
@@ -231,7 +266,7 @@ int main(int argc, char **argv)
 	const unsigned n = run(150, BTV2_CODEC_AAC_LATM, g_rate, 1024, make_aac, 0);
 
 	sp1_btdecode_info(&info);
-	assert(info.codec == 2 && !sp1_btdecode_heavy() && info.losses == before && !info.underruns && n > 48000);
+	assert(info.codec == 2 && info.losses == before && !info.underruns && n > 48000);
 	printf("  aac %u hz: %u frames, power %.1f db\n", info.hz, n, 10 * log10(power(out + 2 * (n - 48000), 48000) + 1e-12));
 	free(file);
 #endif

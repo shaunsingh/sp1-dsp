@@ -87,7 +87,7 @@ def check_levels(lib, path, mask, channels):
         lr = render(lib, path, mode)
         assert np.array_equal(lr[:, 0], lr[:, 1])
         gain = 20 * np.log10(lr[-512:, 0].mean() / .25)
-        assert abs(gain - 3.5) < .02, (mode, gain)
+        assert abs(gain) < .02, (mode, gain)
     # Correlated full-scale bass across all channels must survive float export.
     x[:] = np.sin(2 * np.pi * 50 * np.arange(len(x))[:, None] / 48000)
     path.write_bytes(fixture(channels, mask, audio=x))

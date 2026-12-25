@@ -29,21 +29,8 @@ modes!(ClassHMode, Auto => "auto", Fixed => "fixed");
 modes!(SpatialMode, Off => "off", Crossfeed => "crossfeed", Apple => "apple", Dolby => "dolby");
 modes!(LoudnessMode, Off => "off", Apple => "apple", Full => "full");
 modes!(AtmosMode, Off => "off", Near => "near", Mid => "mid", Far => "far");
-modes!(AtmosTarget, Dolby => "dolby", Apple => "apple");
 modes!(UsbMode, Stereo => "2.0", Five => "5.1", Height => "5.1.2", Seven => "7.1");
-modes!(Layout, Height => "5.1.2", Five => "5.1", Seven => "7.1");
 modes!(InputMode, Auto => "auto", Usb => "usb", Bt => "bt");
-
-impl std::str::FromStr for UsbMode {
-    type Err = String;
-
-    fn from_str(reply: &str) -> Result<Self, String> {
-        let word = reply.trim().strip_prefix("USB MODE ");
-        [Self::Stereo, Self::Five, Self::Height, Self::Seven].into_iter()
-            .find(|m| word == Some(m.to_string().as_str()))
-            .ok_or_else(|| format!("unexpected usb mode reply {reply:?}"))
-    }
-}
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
@@ -59,7 +46,7 @@ impl Default for LoudnessCfg {
 
 #[derive(Default, Debug, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
-struct AtmosDistCfg {
+struct PairsCfg {
     front: Option<AtmosMode>,
     side: Option<AtmosMode>,
     aux: Option<AtmosMode>,
@@ -69,10 +56,14 @@ struct AtmosDistCfg {
 #[derive(Default, Debug, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 struct AtmosCfg {
-    mode: AtmosMode,
-    target: AtmosTarget,
-    layout: Layout,
-    dist: AtmosDistCfg,
+    mode: Option<AtmosMode>,
+}
+
+#[derive(Default, Debug, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+struct SurroundCfg {
+    slot: Option<u8>,
+    custom: PairsCfg,
 }
 
 #[derive(Default, Debug, Deserialize, Serialize)]
@@ -80,6 +71,12 @@ struct AtmosCfg {
 pub struct BtCfg {
     input: Option<InputMode>,
     pub hcd: Option<PathBuf>,
+}
+
+#[derive(Default, Debug, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+struct DysonCfg {
+    eq_lock: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -125,14 +122,17 @@ impl Default for HilCfg {
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct Config {
     pub slot: u8,
-    output: OutputMode,
+    output: Option<OutputMode>,
     pub gain: GainMode,
     pub class_h: ClassHMode,
     pub bypass: bool,
     spatial: SpatialMode,
     loudness: LoudnessCfg,
     atmos: AtmosCfg,
+    surround: SurroundCfg,
+    visualizer: Option<bool>,
     pub bt: BtCfg,
+    dyson: DysonCfg,
     routes: RoutesCfg,
     pub hil: HilCfg,
     pub slots: BTreeMap<String, Profile>,
@@ -165,6 +165,7 @@ impl Config {
     fn validate(&self) -> crate::Result<()> {
         if self.slot > 3 { return Err("slot must be 0..3".into()); }
         if !(65..=120).contains(&self.loudness.ref_spl) { return Err("ref-spl must be 65..120".into()); }
+        if self.surround.slot.is_some_and(|s| !(1..=4).contains(&s)) { return Err("surround slot must be 1..4".into()); }
         for (name, route) in self.routes.configured() { check_route(name, route)?; }
         for (slot, profile) in &self.slots {
             if !matches!(slot.as_str(), "0" | "1" | "2" | "3") {
@@ -185,32 +186,36 @@ impl Config {
         route.map_or((self.slot, self.bypass), |r| (r.slot, r.bypass))
     }
 
-    pub fn commands(&self, usb: UsbMode) -> Vec<String> {
-        let mut out = vec![
-            format!("out {}", self.output),
+    // the device takes every one of them in any usb mode
+    pub fn commands(&self) -> Vec<String> {
+        // an output nobody named stays, the headset in use would drop otherwise
+        let mut out: Vec<String> = self.output.iter().map(|o| format!("out {o}")).collect();
+        out.extend([
             format!("loudness ref {}", self.loudness.ref_spl),
             format!("loudness {}", self.loudness.mode),
             format!("loudness adaptive {}", if self.loudness.adaptive { "on" } else { "off" }),
-        ];
-        if usb == UsbMode::Stereo {
-            out.push(format!("spatial {}", self.spatial));
-            out.push(format!("atmos layout {}", self.atmos.layout.to_string().replace('.', "")));
+            format!("spatial {}", self.spatial),
+            format!("atmos {}", self.atmos.mode.unwrap_or(AtmosMode::Mid)),
+        ]);
+        let custom = &self.surround.custom;
+        for (pair, dist) in [("front", custom.front), ("side", custom.side), ("aux", custom.aux), ("fc", custom.fc)] {
+            if let Some(d) = dist { out.push(format!("atmos dist {pair} {d}")); }
         }
-        out.push(format!("atmos target {}", self.atmos.target));
-        for (group, dist) in [("front", self.atmos.dist.front), ("side", self.atmos.dist.side),
-            ("aux", self.atmos.dist.aux), ("fc", self.atmos.dist.fc)] {
-            if let Some(d) = dist { out.push(format!("atmos dist {group} {d}")); }
-        }
-        out.push(format!("atmos {}", self.atmos.mode));
+        if let Some(on) = self.visualizer { out.push(format!("visualizer {}", if on { "on" } else { "off" })); }
         if let Some(input) = self.bt.input {
             out.push(format!("bt input {input}"));
         }
+        // ahead of the routes, a lock on its way out must not reset the eq when one of them turns the peq on
+        if let Some(on) = self.dyson.eq_lock { out.push(crate::cdc::dyson_eq_lock(on).to_owned()); }
         for (name, route) in self.routes.configured() {
             let bypass = if route.bypass { "on" } else { "off" };
             out.push(format!("route {name} {} {bypass} {}", route.slot, route.ref_spl));
         }
         out
     }
+
+    // on its own because another layout takes the port off the bus right after the reply
+    pub fn slot_command(&self) -> Option<String> { self.surround.slot.map(|s| format!("atmos slot {s}")) }
 }
 
 fn profile(lua: &Lua, value: Value) -> mlua::Result<Profile> {
@@ -316,29 +321,90 @@ mod tests {
     fn example() {
         let config = load(Path::new("../sp.fnl")).unwrap();
         assert_eq!(config.slots.len(), 4);
-        let warm = &config.slots["0"];
-        assert_eq!(warm.bands.len(), 10);
-        assert_eq!(warm.bands[9], Band::new(Kind::Lsq, 105, 1.5, 0.71));
-        assert!(warm.peak() + warm.preamp_db as f64 <= -0.5);
-        assert!(config.commands(UsbMode::Stereo).contains(&"atmos layout 512".to_owned()));
-        assert!(config.commands(UsbMode::Stereo).contains(&"loudness adaptive off".to_owned()));
-        assert!(config.commands(UsbMode::Stereo).contains(&"bt input auto".to_owned()));
-        assert!(config.commands(UsbMode::Stereo).contains(&"route hp 0 on 80".to_owned()));
-        assert!(config.commands(UsbMode::Stereo).contains(&"route bt 0 off 80".to_owned()));
+        for (slot, count, first, last) in [
+            ("0", 6, Band::new(Kind::Lsq, 99, -7.33984375, 0.703125), Band::new(Kind::Hsq, 6400, -4.30078125, 0.70703125)),
+            ("1", 6, Band::new(Kind::Lsq, 123, -1.96484375, 0.703125), Band::new(Kind::Hsq, 7350, -4.30078125, 0.70703125)),
+            ("2", 6, Band::new(Kind::Lsq, 83, -3.24609375, 0.703125), Band::new(Kind::Hsq, 6070, -4.30078125, 0.70703125)),
+            ("3", 5, Band::new(Kind::Lsq, 75, 1.17578125, 0.54296875), Band::new(Kind::Hsq, 5618, -4.30078125, 0.70703125)),
+        ] {
+            let p = &config.slots[slot];
+            assert_eq!((p.preamp_db, p.bands.len()), (-4, count), "slot {slot}");
+            assert_eq!((p.bands[0], p.bands[count - 1]), (first, last), "slot {slot}");
+            assert!(p.bands[1..count - 1].iter().all(|b| b.kind == Kind::Pk), "slot {slot}");
+        }
+        assert_eq!(config.commands(), [
+            "loudness ref 80", "loudness full", "loudness adaptive off",
+            "spatial dolby", "atmos mid",
+            "atmos dist front near", "atmos dist side mid", "atmos dist aux mid", "atmos dist fc near", "visualizer on",
+            "bt input auto", "dyson eq-lock off", "route hp 0 on 80", "route spk 3 on 80", "route bt 0 off 98",
+        ]);
+        assert_eq!(config.slot_command().as_deref(), Some("atmos slot 2"));
     }
 
     #[test]
-    fn usb_modes() {
-        let config = load(Path::new("../sp.fnl")).unwrap();
-        for (reply, mode, count) in [("USB MODE 2.0\r\n", UsbMode::Stereo, 16), ("USB MODE 5.1", UsbMode::Five, 14),
-            ("USB MODE 5.1.2", UsbMode::Height, 14), ("USB MODE 7.1", UsbMode::Seven, 14)] {
-            assert_eq!(reply.parse(), Ok(mode));
-            let sent = config.commands(mode);
-            assert_eq!(sent.len(), count);
-            assert_eq!(sent.iter().any(|c| c.starts_with("spatial ") || c.starts_with("atmos layout ")), mode == UsbMode::Stereo);
+    fn output_is_optional() {
+        for src in ["{}", "{:slot 1 :bt {:input :auto}}"] {
+            assert!(!eval(src).unwrap().commands().iter().any(|c| c.starts_with("out ")), "{src}");
         }
-        for bad in ["", "2.0", "USB MODE", "USB MODE ", "USB MODE 9.1", "USB MODE 5.1.2.0", "USB MODE 2.0 x", "ERR"] {
-            assert!(bad.parse::<UsbMode>().is_err(), "accepted {bad:?}");
+        for mode in ["auto", "hp", "spk", "bt"] {
+            let sent = eval(&format!("{{:output :{mode}}}")).unwrap().commands();
+            assert_eq!(sent[0], format!("out {mode}"));
+            assert_eq!(sent.iter().filter(|c| c.starts_with("out ")).count(), 1);
+        }
+        assert!(eval("{:output :tape}").is_err());
+    }
+
+    #[test]
+    fn dyson_eq_lock_is_optional() {
+        for src in ["{}", "{:dyson {}}"] {
+            assert!(!eval(src).unwrap().commands().iter().any(|c| c.starts_with("dyson ")), "{src}");
+        }
+        for (value, wire) in [("false", "dyson eq-lock off"), ("true", "dyson eq-lock on")] {
+            let sent = eval(&format!("{{:dyson {{:eq-lock {value}}}}}")).unwrap().commands();
+            assert_eq!(sent.iter().filter(|c| c.starts_with("dyson ")).collect::<Vec<_>>(), [wire]);
+            crate::cdc::validate(wire).unwrap();
+        }
+        for value in [":off", "0", "1", "{}", "\"true\""] {
+            assert!(eval(&format!("{{:dyson {{:eq-lock {value}}}}}")).is_err(), "accepted {value}");
+        }
+        for src in ["{:dyson true}", "{:dyson {:eq-lok false}}"] { assert!(eval(src).is_err(), "accepted {src}"); }
+    }
+
+    #[test]
+    fn spatial_and_bed_mode_always_go_out() {
+        for spatial in ["off", "crossfeed", "apple", "dolby"] {
+            for (atmos, mode) in [("", "mid"), (":atmos {:mode :far}", "far"), (":atmos {:mode :off}", "off")] {
+                let sent = eval(&format!("{{:spatial :{spatial} {atmos}}}")).unwrap().commands();
+                let at = |c: String| sent.iter().position(|s| *s == c).unwrap_or_else(|| panic!("no {c}"));
+                assert!(at(format!("spatial {spatial}")) < at(format!("atmos {mode}")));
+                // the bus mode decides the layout and :spatial the target
+                assert!(!sent.iter().any(|c| c.starts_with("atmos layout") || c.starts_with("atmos target") || c.starts_with("atmos slot")));
+                for cmd in sent { crate::cdc::validate(&cmd).unwrap(); }
+            }
+        }
+    }
+
+    #[test]
+    fn surround_and_visualizer_are_optional() {
+        for src in ["{}", "{:surround {}}", "{:surround {:custom {}}}"] {
+            let config = eval(src).unwrap();
+            assert!(config.slot_command().is_none(), "{src}");
+            assert!(!config.commands().iter().any(|c| c.starts_with("atmos dist") || c.starts_with("visualizer")), "{src}");
+        }
+        for slot in 1..=4 {
+            let wire = eval(&format!("{{:surround {{:slot {slot}}}}}")).unwrap().slot_command().unwrap();
+            assert_eq!(wire, format!("atmos slot {slot}"));
+            crate::cdc::validate(&wire).unwrap();
+        }
+        let sent = eval("{:surround {:custom {:fc :far :aux :off}}}").unwrap().commands();
+        assert_eq!(sent.iter().filter(|c| c.starts_with("atmos dist")).collect::<Vec<_>>(), ["atmos dist aux off", "atmos dist fc far"]);
+        for (value, wire) in [("true", "visualizer on"), ("false", "visualizer off")] {
+            assert!(eval(&format!("{{:visualizer {value}}}")).unwrap().commands().contains(&wire.to_owned()));
+            crate::cdc::validate(wire).unwrap();
+        }
+        for src in ["{:surround {:slot 0}}", "{:surround {:slot 5}}", "{:surround {:custom {:lfe :mid}}}", "{:surround {:custom {:front :close}}}",
+            "{:visualizer :on}", "{:atmos {:layout :5.1.2}}", "{:atmos {:target :dolby}}", "{:atmos {:dist {:front :mid}}}"] {
+            assert!(eval(src).is_err(), "accepted {src}");
         }
     }
 

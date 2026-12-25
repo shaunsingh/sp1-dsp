@@ -51,6 +51,26 @@ fn plain_db(s: &str) -> bool {
     digits
 }
 
+// secrets must not reach an error text
+fn shown(cmd: &str) -> &str {
+    ["dyson ltk", "dyson account"].into_iter()
+        .find(|name| cmd.strip_prefix(name).is_some_and(|rest| !matches!(rest, " clear" | " status")))
+        .unwrap_or(cmd)
+}
+
+// 16 bytes as hex digits, dashes as in a guid are skipped
+pub(crate) fn secret(text: &str) -> Result<String> {
+    let digits: String = text.trim().chars().filter(|c| *c != '-').collect();
+    if digits.len() != 32 || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("expected 32 hex digits".into());
+    }
+    Ok(digits)
+}
+
+pub(crate) fn dyson_eq_lock(on: bool) -> &'static str {
+    if on { "dyson eq-lock on" } else { "dyson eq-lock off" }
+}
+
 pub(crate) fn validate(cmd: &str) -> Result<()> {
     let hex = |s: &str| s.bytes().all(|b| b.is_ascii_hexdigit());
     let spl = |s: &str| plain_db(s) && s.parse::<f64>().is_ok_and(|v| (65.0..=120.0).contains(&v));
@@ -61,7 +81,9 @@ pub(crate) fn validate(cmd: &str) -> Result<()> {
         | ["out", "auto" | "hp" | "spk" | "bt"]
         | ["usb", "mode"]
         | ["usb", "mode", "2.0" | "5.1" | "5.1.2" | "7.1"]
-        | ["dyson", "status"]
+        | ["dyson", "status" | "connect" | "disconnect"]
+        | ["dyson", "eq-lock", "on" | "off"]
+        | ["dyson", "ltk" | "account", "clear" | "status"]
         | ["bt", "status" | "caps" | "codec"]
         | ["bt", "codec", "auto" | "js51" | "xq"]
         | ["bt", "input", "auto" | "usb" | "bt"]
@@ -73,10 +95,13 @@ pub(crate) fn validate(cmd: &str) -> Result<()> {
         | ["atmos", "target", "dolby" | "apple"]
         | ["atmos", "dist", "front" | "side" | "aux" | "fc", "off" | "near" | "mid" | "far"]
         | ["atmos", "layout", "51" | "71" | "512"]
+        | ["atmos", "slot", "1" | "2" | "3" | "4"]
+        | ["visualizer", "on" | "off" | "status"]
         | ["spatial", "off" | "crossfeed" | "apple" | "dolby" | "status"] => true,
         ["vol", db] => plain_db(db) && db.parse::<f32>().is_ok_and(f32::is_finite),
         ["loudness", "ref", level]
         | ["route", "hp" | "spk" | "bt", "0" | "1" | "2" | "3", "on" | "off", level] => spl(level),
+        ["dyson", "ltk" | "account", digits] => digits.len() == 32 && hex(digits),
         ["bt", "load-hcd", "begin", len, crc, sha, ver] => {
             decimal(len).is_some_and(|n| (1..=hcd::MAX_LEN).contains(&(n as usize)))
                 && crc.len() == 8 && hex(crc) && sha.len() == 64 && hex(sha)
@@ -90,13 +115,13 @@ pub(crate) fn validate(cmd: &str) -> Result<()> {
     };
     let limit = if cmd.starts_with("bt load-hcd ") { 544 } else { 96 };
     if !valid || cmd.len() >= limit {
-        return Err(format!("invalid CDC command: {cmd:?}").into());
+        return Err(format!("invalid CDC command: {:?}", shown(cmd)).into());
     }
     Ok(())
 }
 
 fn response(cmd: &str, input: impl Read) -> Result<String> {
-    let cmd = if cmd.starts_with("bt load-hcd chunk ") { "bt load-hcd chunk" } else { cmd };
+    let cmd = if cmd.starts_with("bt load-hcd chunk ") { "bt load-hcd chunk" } else { shown(cmd) };
     let mut remaining = match cmd {
         "pincheck" | "atmos status" => 2,
         "peq" => 11,
@@ -337,7 +362,8 @@ mod tests {
     fn validate_commands() {
         for cmd in [
             "vol -3.5", "slot 3", "out bt", "usb mode", "usb mode 5.1", "usb mode 5.1.2",
-            "dyson status", "atmos layout 512", "atmos target apple", "atmos dist side far",
+            "dyson status", "dyson connect", "dyson disconnect", "atmos layout 512", "atmos target apple", "atmos dist side far",
+            "atmos slot 1", "atmos slot 4", "visualizer on", "visualizer off", "visualizer status",
             "loudness ref 65", "loudness ref 82.5", "loudness ref 120", "spatial apple", "spatial dolby",
             "loudness adaptive on", "loudness adaptive off", "bt status", "bt caps",
             "bt source pair", "bt source connect", "bt source off", "bt sink pair", "bt sink connect",
@@ -348,11 +374,50 @@ mod tests {
         for cmd in [
             "slot 4", "status\ndfu", "vol NaN", "loudness ref 40", "loudness ref 121",
             "out speaker", "usb mode 9.1", "spatial studio", "atmos target sony",
-            "atmos dist lfe far", "bt source", "bt source on", "bt sink scan", "bt caps extra",
+            "atmos dist lfe far", "atmos slot 0", "atmos slot 5", "visualizer", "visualizer yes", "bt source", "bt source on", "bt sink scan", "bt caps extra",
             "bt status\nbt off", "bt load-hcd erase now", "bt load-hcd", "loudness adaptive yes",
+            "dyson eq-lock", "dyson eq-lock yes", "dyson eq-lock on off",
             "loudness ref 64.99", "loudness ref 120.01", "loudness ref 1e2", "loudness ref NaN",
         ] {
             assert!(validate(cmd).is_err());
+        }
+    }
+
+    #[test]
+    fn dyson_eq_lock_reply() {
+        for (on, said) in [(true, "DYSON EQ-LOCK ON"), (false, "DYSON EQ-LOCK OFF")] {
+            let cmd = dyson_eq_lock(on);
+            validate(cmd).unwrap();
+            // the lock may turn the headset back before it answers
+            let reply = format!("DYSON CMD eq=0\r\nDYSON EQ LOCKED (peq active)\r\n{said}\r\n");
+            assert_eq!(response(cmd, reply.as_bytes()).unwrap(), said);
+        }
+        assert!(response(dyson_eq_lock(true), b"ERR dyson status|connect\r\n".as_slice()).is_err());
+    }
+
+    #[test]
+    fn dyson_secrets() {
+        let guid = "00112233-4455-6677-8899-AABBccddeeff";
+        let digits = secret(guid).unwrap();
+        assert_eq!(digits, "00112233445566778899AABBccddeeff");
+        for bad in ["", "0011", &digits[1..], &format!("{digits}0"), &digits.replace('f', "g"), &format!("{digits}\n00")] {
+            let err = secret(bad).unwrap_err().to_string();
+            assert_eq!(err, "expected 32 hex digits");
+        }
+        for name in ["ltk", "account"] {
+            for arg in [&digits, "clear", "status"] { validate(&format!("dyson {name} {arg}")).unwrap(); }
+            for bad in [guid, &digits[2..], "", "wipe"] {
+                let err = validate(&format!("dyson {name} {bad}")).unwrap_err().to_string();
+                assert_eq!(err, format!("invalid CDC command: \"dyson {name}\""));
+            }
+            // no failure repeats the secret, whatever the firmware says
+            let cmd = format!("dyson {name} {digits}");
+            for reply in ["ERR dyson not saved\r\n", "", "OK"] {
+                let err = response(&cmd, reply.as_bytes()).unwrap_err().to_string();
+                assert!(!err.contains(&digits[..8]) && err.contains(name), "{err}");
+            }
+            let ok = format!("DYSON EQ LOCKED\r\nOK dyson {name} saved\r\n");
+            assert_eq!(response(&cmd, ok.as_bytes()).unwrap(), format!("OK dyson {name} saved"));
         }
     }
 

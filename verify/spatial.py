@@ -62,7 +62,7 @@ def load_lib():
 
 
 def new_state(lib, mode, width=0.8, room_mix=0.35, crossfeed_db=-6.5):
-    # 32 KB buffer safely covers sp1_spatial_state_t (11,876 B)
+    # 32 KB buffer safely covers sp1_spatial_state_t (11 KB)
     buf = ctypes.create_string_buffer(32768)
     lib.sp1_spatial_init(buf)
     lib.sp1_spatial_set_params(buf, ctypes.c_float(width), ctypes.c_float(room_mix), ctypes.c_float(crossfeed_db))
@@ -190,14 +190,13 @@ def main():
                 failures.append(f"Loudness {name}/{sname}: {d:+.3f} dB exceeds ±{lim:.1f} dB")
         print(f"  {name:9s}: " + "  ".join(row))
 
-    # 2. Sub-bass phase coherence (20-150 Hz crossfeed, 20-100 Hz 1st-order 250 Hz split)
+    # 2. Sub-bass phase coherence (20-150 Hz crossfeed, 20-100 Hz 1st-order 250 Hz split, 20-120 Hz monitor)
     print("\n[2] Sub-Bass Phase Coherence:")
     for m in [MODE_CROSSFEED, MODE_APPLE, MODE_DOLBY]:
         name = MODE_NAMES[m]
         buf = new_state(lib, m)
         out = process_signal(lib, buf, signals["uncorr_pink"])
-        fhi = 150.0 if m == MODE_CROSSFEED else 100.0
-        lim = 0.95 if m == MODE_CROSSFEED else 0.85
+        fhi, lim = {MODE_CROSSFEED: (150.0, 0.95), MODE_APPLE: (100.0, 0.85), MODE_DOLBY: (120.0, 0.90)}[m]
         iacc = band_iacc(out, 20.0, fhi)
         results["sub_iacc"][name] = round(iacc, 5)
         print(f"  {name:9s}: IACC(20-{fhi:.0f} Hz) = {iacc:.5f} (target >= {lim:.2f})")
@@ -217,7 +216,7 @@ def main():
         prime = np.stack([mp, mp], axis=1)
         process_signal(lib, buf, prime, skip_xfade=True)
         # Drain FDN & ITD delay lines with silence while coherence stays locked
-        process_signal(lib, buf, np.zeros((1024, 2), dtype=np.float32), skip_xfade=False)
+        process_signal(lib, buf, np.zeros((2048, 2), dtype=np.float32), skip_xfade=False)
         # Now send mono impulse on top of zero (coherence remains near 1.0)
         imp = np.zeros((n_ir, 2), dtype=np.float32)
         imp[0, 0] = 0.5
@@ -232,7 +231,7 @@ def main():
         # Store subsampled curve for plotting
         mag_interp = np.interp(freqs_plot, f, mag_db)
         results["mono_fr"][name] = [round(float(v), 4) for v in mag_interp]
-        lim = 1.5 if m in (MODE_OFF, MODE_CROSSFEED) else 10.5
+        lim = {MODE_OFF: 1.5, MODE_CROSSFEED: 1.5, MODE_APPLE: 10.5, MODE_DOLBY: 2.0}[m]
         print(f"  {name:9s}: max ripple (200-4k) = {ripple:.4f} dB (limit <= {lim:.1f} dB)")
         if ripple > lim:
             failures.append(f"Mono ripple {name}: {ripple:.4f} dB > {lim:.1f} dB")
@@ -263,8 +262,8 @@ def main():
         hp_prime = np.zeros((2048, 2), dtype=np.float32)
         hp_prime[:, 0] = 0.2 * np.sin(2 * np.pi * 1000.0 * np.arange(2048) / FS).astype(np.float32)
         process_signal(lib, imp_buf, hp_prime, skip_xfade=True)
-        # Drain delay lines with 128 zeros (pan_abs stays ~1.0 because ratio is preserved!)
-        drain = np.zeros((128, 2), dtype=np.float32)
+        # Drain delay lines with zeros (pan_abs stays ~1.0 because ratio is preserved!), the monitor also has a room
+        drain = np.zeros((2048 if m == MODE_DOLBY else 128, 2), dtype=np.float32)
         process_signal(lib, imp_buf, drain, skip_xfade=False)
         # Send hard-left unit impulse
         imp = np.zeros((n_bin, 2), dtype=np.float32)
@@ -318,8 +317,8 @@ def main():
             f"ILD(200-500Hz) = {f_ild_low:+5.2f} dB, ILD(3-10kHz) = {f_ild_hi:+5.2f} dB, "
             f"RT60 = {rt60:.3f} s"
         )
-        # Crossfeed uses Woodworth ITD (180..320 us); allpass upmix preserves matched delay (0 us)
-        if m == MODE_CROSSFEED:
+        # Crossfeed and the monitor use Woodworth ITD (180..320 us); allpass upmix preserves matched delay (0 us)
+        if m in (MODE_CROSSFEED, MODE_DOLBY):
             if not (180.0 <= itd_us <= 320.0):
                 failures.append(f"ITD {name}: {itd_us:.1f} us outside [180, 320] us")
             if f_ild_hi <= f_ild_low + 3.0:
@@ -329,6 +328,24 @@ def main():
                 failures.append(f"ITD {name}: {itd_us:.1f} us not matched-delay")
             if f_ild_hi < 6.0:
                 failures.append(f"ILD {name}: HF separation too weak ({f_ild_hi:.2f} dB)")
+
+    # Early reflections of the monitor: 5-25 ms against the direct 0-2 ms, both ears, nothing after them
+    print("\n[4b] Monitor Early Reflections (5-25 ms vs 0-2 ms):")
+    for sname, pair in {"hard_left": (0.9, 0.0), "hard_right": (0.0, 0.9)}.items():
+        buf = new_state(lib, MODE_DOLBY)
+        imp = np.zeros((4096, 2), dtype=np.float32)
+        imp[0] = pair
+        e = process_signal(lib, buf, imp).astype(np.float64) ** 2
+        direct = e[:96].sum()
+        er_db = 10.0 * np.log10(e[240:1200].sum() / direct + 1e-24)
+        gap_db = 10.0 * np.log10(e[96:240].sum() / direct + 1e-24)
+        tail_db = 10.0 * np.log10(e[1300:].sum() / direct + 1e-24)
+        results["binaural"][MODE_NAMES[MODE_DOLBY]][f"er_{sname}_db"] = round(float(er_db), 2)
+        print(f"  {sname:10s}: {er_db:+.2f} dB (target -26..-20), before them {gap_db:+.1f} dB, after them {tail_db:+.1f} dB")
+        if not -26.0 <= er_db <= -20.0:
+            failures.append(f"Reflections {sname}: {er_db:.2f} dB outside [-26, -20] dB")
+        if gap_db > -35.0 or tail_db > -60.0:
+            failures.append(f"Reflections {sname}: energy outside 5-25 ms ({gap_db:.1f}, {tail_db:.1f} dB)")
 
     # 5. Diffuse-field decorrelation (500 Hz - 4 kHz)
     print("\n[5] Externalization / Diffuse-Field Decorrelation (500 Hz - 4 kHz):")

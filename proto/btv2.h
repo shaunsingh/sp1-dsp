@@ -17,7 +17,7 @@
 #define BTV2_MAX_FRAME_LEN          (BTV2_HDR_LEN + BTV2_MAX_PAYLOAD)
 #define BTV2_MAX_WIRE_LEN           (BTV2_WICED_HDR_LEN + BTV2_MAX_FRAME_LEN)
 #define BTV2_TX_POOL_SLOT_SIZE      1600U
-#define BTV2_TX_POOL_SLOTS          8U
+#define BTV2_TX_POOL_SLOTS          12U
 
 #define BTV2_CODEC_SBC              1U
 #define BTV2_CODEC_AAC_LATM         2U
@@ -46,18 +46,21 @@
 #define SP1_CMD_BLE_SCAN            0x0201U
 #define SP1_CMD_BLE_CONNECT         0x0202U
 #define SP1_CMD_BLE_DISCONNECT      0x0203U
-#define SP1_CMD_BLE_WRITE           0x0204U
+#define SP1_CMD_BLE_WRITE           0x0204U /* handle16, data, the verdict is ble written */
+#define SP1_CMD_BLE_DISCOVER        0x0205U
+#define SP1_CMD_BLE_WRITE_CMD       0x0206U /* the same without an answer of the peer */
 #define SP1_CMD_SRC_CONNECT         0x0501U
 #define SP1_CMD_SRC_DISCONNECT      0x0502U
 #define SP1_CMD_SRC_START           0x0503U
 #define SP1_CMD_SRC_STOP            0x0504U
 #define SP1_CMD_SNK_CONNECT         0x0511U
 #define SP1_CMD_SNK_DISCONNECT      0x0512U
-#define SP1_CMD_SRC_SET_CODEC       0x0513U
+#define SP1_CMD_SRC_SET_CODEC       0x0513U /* 0 auto (xq, or js35 next to a phone stream), 1 js51, 2 xq only */
 #define SP1_CMD_GET_STATS           0x0514U
 #define SP1_CMD_SNK_DELAY_REPORT    0x0516U /* le16 in 0.1 ms */
 #define SP1_CMD_AVRC_TG_CONNECT     0x0701U
 #define SP1_CMD_AVRC_TG_DISCONNECT  0x0702U
+#define SP1_CMD_AVRC_TG_VOL_LEVEL   0x070CU /* handle16, percent for the slider of the phone, its channel */
 #define SP1_CMD_AVRC_CT_CONNECT     0x1101U
 #define SP1_CMD_AVRC_CT_DISCONNECT  0x1102U
 #define SP1_CMD_AVRC_CT_PLAY        0x1103U
@@ -67,7 +70,7 @@
 #define SP1_CMD_AVRC_CT_PREV        0x110BU
 #define SP1_CMD_AVRC_CT_VOL_UP      0x110CU
 #define SP1_CMD_AVRC_CT_VOL_DOWN    0x110DU
-#define SP1_CMD_AVRC_CT_VOL_LEVEL   0x1113U
+#define SP1_CMD_AVRC_CT_VOL_LEVEL   0x1113U /* handle16, percent, tag the verdict brings back */
 #define SP1_CMD_FLOW_CTRL           0x140EU
 #define SP1_CMD_MISC_GET_VERSION    0xFF02U
 
@@ -77,6 +80,12 @@
 #define SP1_EVT_INQUIRY_RESULT      0x0006U
 #define SP1_EVT_INQUIRY_COMPLETE    0x0007U
 #define SP1_EVT_PAIRING_COMPLETE    0x0008U
+#define SP1_EVT_BLE_FOUND           0x0201U /* bda6, address type, rssi of a headset with the control service */
+#define SP1_EVT_BLE_LINK            0x0202U /* up, reason */
+#define SP1_EVT_BLE_ATTR            0x0203U /* handle16, id16, properties, in no order */
+#define SP1_EVT_BLE_DISCOVERED      0x0204U /* status */
+#define SP1_EVT_BLE_NOTIFY          0x0205U /* handle16, data */
+#define SP1_EVT_BLE_WRITTEN         0x0206U /* status */
 #define SP1_EVT_AUDIO_STATUS        0x0501U
 #define SP1_EVT_AUDIO_CONNECTED     0x0502U
 #define SP1_EVT_AUDIO_NO_SERVICE    0x0503U
@@ -94,24 +103,52 @@
 #define SP1_EVT_AVRC_TG_NEXT        0x0706U
 #define SP1_EVT_AVRC_TG_PREV        0x0707U
 #define SP1_EVT_AVRC_TG_VOL_LEVEL   0x070CU
+#define SP1_EVT_AVRC_TG_STATUS      0x07FFU /* status(0=ok), percent the phone took */
 #define SP1_EVT_AVRC_CT_CONNECTED   0x1101U
 #define SP1_EVT_AVRC_CT_DISCONN     0x1102U
-#define SP1_EVT_AVRC_CT_STATUS      0x11FFU /* status(0=ok), volume verdict */
+#define SP1_EVT_AVRC_CT_VOL_LEVEL   0x1113U /* handle16, percent the headset set itself, 1 for its command or 0 for a notice */
+#define SP1_EVT_AVRC_CT_STATUS      0x11FFU /* status(0=ok), tag of the volume command */
 #define SP1_EVT_AUDIO_DATA          0x140AU
 #define SP1_EVT_BACKPRESSURE        0x140EU
 #define SP1_EVT_MISC_VERSION        0xFF02U
 
 /* event payload sizes */
+#define BTV2_EVT_BLE_FOUND_LEN      8U
+#define BTV2_EVT_BLE_LINK_LEN       2U
+#define BTV2_EVT_BLE_ATTR_LEN       5U
+#define BTV2_BLE_ID_NONE            0x0000U /* a characteristic that is not ours, it still ends the one before */
+#define BTV2_BLE_ID_CCCD            0x2902U
 #define BTV2_EVT_AUDIO_CONN_LEN     10U /* bda6, handle16, status(0=ok), codec */
 #define BTV2_EVT_AUDIO_END_LEN      3U  /* handle16, reason */
 #define BTV2_EVT_AVRC_OP_LEN        2U  /* handle16 */
 #define BTV2_EVT_AVRC_VOL_LEN       3U  /* handle16, percent */
+#define BTV2_EVT_AVRC_CT_VOL_LEN    4U  /* handle16, percent, command */
+#define BTV2_EVT_AVRC_TG_STATUS_LEN 2U  /* status, percent */
+#define BTV2_EVT_AVRC_CT_STATUS_LEN 2U  /* status, tag */
+#define BTV2_VOL_REFUSED            7U    /* turned down, replaced or never sent */
+#define BTV2_VOL_SILENT             0xFEU /* sent, and the headset never answered */
 #define BTV2_EVT_AVRC_CONN_LEN      9U  /* bda6, status, handle16 */
+#define BTV2_EVT_AVRC_TG_CONN_LEN   10U /* the same and the channel, never zero, every phone gets another one */
 #define BTV2_EVT_AVRC_DISC_LEN      3U  /* handle16, reason */
-#define BTV2_EVT_STATS_LEN          36U /* 8 x u32, codec, rate, flags(1=src on, 2=xq, 4=snk on, 8=xoff), bp */
+#define BTV2_EVT_STATS_LEN          36U /* 4 x u32, 4 role bytes, phone gap16, zero16, 2 x u32, codec, rate, flags(1=src on, 2=xq, 4=snk on, 8=xoff), bp */
 #define BTV2_EVT_PEER_CAP_LEN       19U /* err, seid, psc16, ncodec, fb, tlen, trunc, rlen, raw10 */
 #define BTV2_EVT_VERSION_LEN        43U /* ver, maj, min, pused, pmax, maxpay16, flags, rsv, grp32 */
+#define BTV2_CMD_AVRC_VOL_LEN       4U  /* handle16, percent, tag or channel */
 #define BTV2_CMD_PUSH_BOND_MIN_LEN  23U /* slot, bda6, key16 [, key_type] */
+
+/* our role on the headset and the phone link, each with the result of the last switch
+ * these bytes were zero before, so an older image reads as no link
+ */
+#define BTV2_STATS_ROLES            16U
+/* le16, longest wait between two packets of the running phone stream in ms, capped at 65535, zero from an older image */
+#define BTV2_STATS_SNK_GAP          20U
+#define BTV2_ROLE_NONE              0U
+#define BTV2_ROLE_CENTRAL           1U
+#define BTV2_ROLE_PERIPHERAL        2U
+/* any other result is the hci status */
+#define BTV2_SWITCH_OK              0x00U
+#define BTV2_SWITCH_SILENT          0xFEU
+#define BTV2_SWITCH_REFUSED         0xFFU /* the stack never sent it */
 
 /* header field offsets */
 #define BTV2_OFF_VERSION            0U
@@ -148,6 +185,17 @@ _Static_assert(BTV2_HDR_LEN == 14U, "btv2 header must be 14 bytes");
 _Static_assert(BTV2_MAX_WIRE_LEN == 1555U, "btv2 max wire frame must be 1555 bytes");
 _Static_assert(BTV2_TX_POOL_SLOT_SIZE >= BTV2_MAX_FRAME_LEN, "tx pool slot must hold max v2 frame");
 _Static_assert(BTV2_EVT_PEER_CAP_LEN == 19U, "peer cap event must be 19 bytes");
+
+/* avrcp counts volume from 0 to 127, rounding makes every percent survive the way there and back */
+static inline uint8_t btv2_vol_to_pct(uint8_t vol)
+{
+    return (uint8_t)(((uint32_t)(vol & 0x7FU) * 100U + 63U) / 127U);
+}
+
+static inline uint8_t btv2_pct_to_vol(uint8_t pct)
+{
+    return (uint8_t)(((uint32_t)(pct > 100U ? 100U : pct) * 127U + 50U) / 100U);
+}
 
 static inline void btv2_wr_le16(uint8_t *p, uint16_t v)
 {

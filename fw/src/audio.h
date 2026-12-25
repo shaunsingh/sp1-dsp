@@ -27,6 +27,11 @@ typedef struct {
 
 int sp1_audio_init(unsigned mode);
 void sp1_audio_stop(void);
+// main thread, while usb is detached and under a hold: a bed runs at an eighth of the stereo scale,
+// so sound must not come back before the volume was applied again
+void sp1_audio_set_usb_mode(unsigned mode);
+// fades the input out and keeps it silent, the clocks and the outputs run on
+void sp1_audio_set_hold(bool on);
 bool sp1_audio_streaming(void);
 void sp1_audio_set_streaming(bool on);
 typedef enum { SP1_RX_IDLE, SP1_RX_ACCEPTED, SP1_RX_REJECTED } sp1_rx_result_t;
@@ -39,10 +44,10 @@ void sp1_audio_set_input(bool bt);
 
 // sp1_output_mode_t of the live output, speaker and bt change the chain
 void sp1_audio_set_route(uint8_t route);
+// stereo input only, that is the computer in 2.0 and the phone in every usb mode
 void sp1_audio_set_spatial_mode(sp1_spatial_mode_t mode);
-// drops the room while a phone codec needs the time, the chosen mode comes back by itself
-void sp1_audio_hold_spatial(bool hold);
-bool sp1_audio_spatial_held(void);
+// strength of the stereo monitors, or the distance of the bed from close (0) over mid (1) to far (2)
+// each keeps its own, this sets the one the current input is heard through
 void sp1_audio_set_spatial_strength(float strength);
 sp1_spatial_mode_t sp1_audio_get_spatial_mode(void);
 const char *sp1_spatial_mode_name(sp1_spatial_mode_t mode);
@@ -51,7 +56,8 @@ void sp1_audio_set_loudness_mode(sp1_loudness_mode_t mode);
 sp1_loudness_mode_t sp1_audio_get_loudness_mode(void);
 void sp1_audio_set_loudness_ref_spl(float ref_spl_db);
 float sp1_audio_get_loudness_ref_spl(void);
-float sp1_audio_update_loudness_vol(float target_db);
+// returns the makeup, over bt loudness goes by the level on the slider of the headset
+float sp1_audio_update_loudness_vol(float target_db, bool bt);
 // pair a successful begin with end on main thread
 bool sp1_audio_begin_reinit(void);
 void sp1_audio_end_reinit(void);
@@ -61,14 +67,18 @@ void sp1_audio_set_atmos_mode(sp1_atmos_binaural_mode_t mode);
 sp1_atmos_binaural_mode_t sp1_audio_get_atmos_mode(void);
 void sp1_audio_set_atmos_target(sp1_atmos_target_t target);
 sp1_atmos_target_t sp1_audio_get_atmos_target(void);
-void sp1_audio_set_atmos_pair_dist(sp1_atmos_pair_id_t pair, sp1_atmos_binaural_mode_t dist);
-sp1_atmos_binaural_mode_t sp1_audio_get_atmos_pair_dist(sp1_atmos_pair_id_t pair);
+// distance of each pair at a bed fixed to mid, null gives them all back to the fader
+void sp1_audio_set_atmos_custom(const sp1_atmos_binaural_mode_t dist[SP1_ATMOS_PAIR_COUNT]);
 void sp1_audio_set_atmos_layout(sp1_atmos_layout_t layout);
 sp1_atmos_layout_t sp1_audio_get_atmos_layout(void);
 const char *sp1_atmos_mode_name(sp1_atmos_binaural_mode_t mode);
 const char *sp1_atmos_target_name(sp1_atmos_target_t target);
 const char *sp1_atmos_layout_name(sp1_atmos_layout_t layout);
 uint32_t sp1_audio_atmos_selftest_cycles(void);
+
+// band levels for the leds, see visual.h, taking them starts over
+void sp1_audio_set_visual(bool on);
+uint32_t sp1_audio_take_visual(void);
 
 void sp1_audio_get_perf(sp1_perf_t *out);
 void sp1_audio_reset_perf(void);

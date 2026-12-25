@@ -59,15 +59,42 @@ for name in loudness spatial; do
   echo "== $name c unit (asan/ubsan) =="
   unit "$name" "$ROOT"/{dsp,verify}/"$name.c"
 done
-echo "== spatial c unit, firmware build without the 2.0 room (asan/ubsan) =="
+echo "== spatial c unit, firmware build without the 2.0 apple room (asan/ubsan) =="
 unit dryspatial -DSP1_SPATIAL_NO_REVERB "$ROOT"/{dsp,verify}/spatial.c
 
 echo "== cybt hci c unit (asan/ubsan) =="
 unit cybt "$ROOT/proto/wiced.c" "$ROOT/verify/cybt.c"
 echo "== headset search in the bt driver (asan/ubsan) =="
-mkdir -p "$TMP/kernel/zephyr/sys"
-touch "$TMP"/kernel/zephyr/{kernel,sys/atomic,sys/ring_buffer}.h
+mkdir -p "$TMP"/kernel/zephyr/{sys,drivers,kvss,storage}
+touch "$TMP"/kernel/zephyr/{kernel,sys/atomic,sys/ring_buffer,drivers/flash,kvss/nvs,storage/flash_map}.h
 unit cybtfind -I"$TMP/kernel" -I"$ROOT/fw/drivers" -I"$ROOT/fw/src" "$ROOT"/proto/{avrcp,wiced}.c "$ROOT/verify/cybtfind.c"
+echo "== settings store (asan/ubsan) =="
+unit keepbt -I"$TMP/kernel" -I"$ROOT/fw/src" "$ROOT/verify/keepbt.c"
+echo "== phone input, its level and the usb swap in the real main loop and audio thread (asan/ubsan) =="
+mkdir -p "$TMP"/board/zephyr/{sys,drivers}
+touch "$TMP"/board/{cmsis_core,nrfx,zephyr/{kernel,device,toolchain,sys/atomic,drivers/i2s}}.h
+unit btinput -I"$TMP/board" -I"$ROOT/fw/drivers" -I"$ROOT/fw/src" "$ROOT"/dsp/{ahead,asrc,atmos,bed,codec,loudness,peq,spatial}.c \
+  "$ROOT/proto/wiced.c" "$ROOT/verify/btinput.c"
+echo "== light saver and speaker pll on fake registers (asan/ubsan) =="
+mkdir -p "$TMP"/chip/zephyr/drivers "$TMP"/chip/{hal,lib}
+touch "$TMP"/chip/{nrfx,soc_nrf_common,hal/nrf_gpio,lib/nrfx_coredep,zephyr/{device,init,kernel,toolchain,drivers/{gpio,pwm,i2c}}}.h
+port power -Wno-unused-function -Wno-pointer-to-int-cast -I"$TMP/chip" -I"$ROOT/fw/drivers" -I"$ROOT/fw/src" "$ROOT"/dsp/{peq,ahead,loudness,codec}.c "$ROOT/verify/power.c"
+"$TMP/power"
+echo "== dyson crypto, framing and session (asan/ubsan) =="
+unit dysongatt -I"$TMP/board" -I"$ROOT/fw/drivers" -I"$ROOT/fw/src" "$ROOT"/proto/{dysongatt,sha256}.c "$ROOT/verify/dysongatt.c"
+echo "== controller roles, volume, codec and control link (asan/ubsan) =="
+# the vendor headers and their build flags stay outside this tree
+if [[ -n ${BTSDK_ROOT:-} ]]; then
+  sdk="$BTSDK_ROOT/20706A2/COMPONENT_20706A2"
+  "${CC:-clang}" -std=gnu11 -O2 -w -funsigned-char -fsanitize=address,undefined -fno-sanitize-recover=all \
+    -DCYW20706A2 -DCOMPONENT_20706A2 -DCOMPONENT_btstack_v1 -DSPAR_APP_SETUP=spar_app_setup \
+    "@$sdk/internal/20706A2/BLD_ROM/A_20703A2/A_20703A2.cflag" -I"$sdk"/include{,/hal,/internal,/stack} \
+    -I"$sdk/WICED/common" -I"$BTSDK_ROOT/TARGET_CYBT-353027-EVAL" -I"$ROOT/proto" \
+    "$ROOT/verify/mid.c" "$ROOT/cybt/sp1-mid-cfg.c" -o "$TMP/mid"
+  "$TMP/mid"
+else
+  echo 'SKIP controller logic (set BTSDK_ROOT as for cybt/build-direct.sh)'
+fi
 echo "== avrcp c unit (asan/ubsan) =="
 unit avrcp "$ROOT"/proto/{avrcp,wiced}.c "$ROOT/verify/avrcp.c"
 echo "== bt media parsers, loader and store c units (asan/ubsan) =="
@@ -118,6 +145,14 @@ echo "== closed-loop full chain (asan/ubsan) =="
 unit chain "$ROOT/verify/chain.c" "$ROOT"/dsp/{peq,ahead,asrc,atmos,bed,loudness,spatial}.c
 echo "== preset loudness and shape match =="
 python3 "$ROOT/verify/match.py"
+echo "== loudness, spatial and atmos oracles =="
+if python3 -c 'import numpy, scipy, hypothesis' 2>/dev/null; then
+  python3 "$ROOT/verify/loudness.py"
+  python3 "$ROOT/verify/spatial.py"
+  python3 "$ROOT/verify/atmos.py"
+else
+  echo 'SKIP loudness.py, spatial.py and atmos.py (they need numpy, scipy and hypothesis)'
+fi
 echo "== bed route isolation =="
 python3 "$ROOT/verify/render.py"
 echo "== walkplay js diff harness (asan/ubsan) =="

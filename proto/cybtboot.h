@@ -7,11 +7,14 @@
 
 // loads a checked image into controller ram, the serial flash is never addressed
 #define CYBT_BOOT_BAUD 115200u
-#define CYBT_FAST_BAUD 1000000u
+// the rom finds the rate by itself up to 750 kbaud and our port has an exact setting for this one
+#define CYBT_BOOT_FAST_BAUD 460800u
+// what the image opens its own port at
+#define CYBT_RUN_BAUD 1000000u
 #define CYBT_BOOT_RX_CAP 24u
 
 typedef struct {
-	// hold reset with rts low, release, then let the rom start
+	// hold reset with rts low, release, then let the rom start, the port keeps the rate it was given
 	int (*reset)(void);
 	// reopen the port, bytes received earlier are gone
 	int (*baud)(uint32_t baud);
@@ -51,10 +54,11 @@ typedef struct {
 	int16_t status;    // of the last command, -1 no answer, -2 bad answer, -3 our port failed
 	uint16_t op, rec;
 	uint32_t baud;
+	uint32_t load_baud; // of the download, zero before it starts
 	uint8_t rx[CYBT_BOOT_RX_CAP]; // first bytes since the last command or the start of the banner wait
 } cybt_boot_diag;
 
-// fast downloads at 1 mbaud, otherwise the port changes over once the image runs
+// fast talks at the higher rate from the first command on and gives up early, the port always changes over once the image runs
 // returns right after the version frame, everything later belongs to the caller, diag may be null
 cybt_boot_err cybt_boot(const cybt_link *link, const uint8_t *store, size_t n, bool fast, cybt_boot_diag *diag);
 

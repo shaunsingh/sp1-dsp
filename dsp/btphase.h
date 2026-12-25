@@ -25,7 +25,8 @@ uint32_t sp1_asrc_bt28_q31(const int32_t bank[][28][2], const int32_t *lr,
 
 // kaiser beta 8, cutoff 0.88 of input nyquist, q15 gain 0.8
 // the guard row lets phase 127 interpolate without a cursor adjustment
-static const int16_t sp1_btasrc_q15[SP1_BTASRC_PHASES + 1][SP1_BTASRC_TAPS]
+// writable on purpose, that puts it in ram where the kernel reads it without flash wait states
+static int16_t sp1_btasrc_q15[SP1_BTASRC_PHASES + 1][SP1_BTASRC_TAPS]
     __attribute__((aligned(4))) = {
 #if SP1_BTASRC_TAPS == 16
     {14, -89, 312, -768, 1460, -2253, 2897, 23069, 2897, -2253, 1460, -768, 312, -89, 14, 0},

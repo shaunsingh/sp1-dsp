@@ -12,16 +12,26 @@ static inline float btrate_limit(float x)
     return x > 500 ? 500 : x < -500 ? -500 : x;
 }
 
-/* one tick per 250 ms, hold during concealment, rebuffer or pause */
+/* frames held back, 300 ms at 44.1 khz */
+#define BTRATE_TARGET 13230U
+
+/* 5 ms either way is where packets land anyway */
+#define BTRATE_QUIET 220.0f
+
+/* one tick per 250 ms, hold during concealment, rebuffer or pause
+ * 25 ms of slow jitter asks for 130 ppm, a clock 200 ppm off is met with 25 ms less or more in the queue
+ * the integral takes over from there in a few minutes, damping 0.86
+ */
 static inline uint64_t btrate_tick(btrate *s, uint32_t hz, uint32_t level, bool hold)
 {
     if (hz != 44100 && hz != 48000) return 0;
     if (!hold) {
         /* alpha = 1 - exp(-0.25 / 2) */
-        s->ema += 0.1175030974f * ((float)level - 8820 - s->ema);
-        float i = btrate_limit(s->integral + 0.045f * s->ema);
-        float u = 2 * s->ema + i;
-        if ((u <= 500 || s->ema < 0) && (u >= -500 || s->ema > 0))
+        s->ema += 0.1175030974f * ((float)level - BTRATE_TARGET - s->ema);
+        float e = s->ema > BTRATE_QUIET ? s->ema - BTRATE_QUIET : s->ema < -BTRATE_QUIET ? s->ema + BTRATE_QUIET : 0;
+        float i = btrate_limit(s->integral + 0.00015f * e);
+        float u = 0.2f * e + i;
+        if ((u <= 500 || e < 0) && (u >= -500 || e > 0))
             s->integral = i;
         s->ppm = btrate_limit(u);
     }

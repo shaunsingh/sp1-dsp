@@ -27,6 +27,8 @@ static inline uint8_t sp1_cc_pop(sp1_consumer_t *s)
 
 #define SP1_CC_FF  0x08U
 #define SP1_CC_REW 0x10U
+#define SP1_CC_VOL_UP   0x20U
+#define SP1_CC_VOL_DOWN 0x40U
 
 typedef struct {
 	uint8_t held;

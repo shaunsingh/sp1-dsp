@@ -24,9 +24,17 @@
 // about three minutes of looking for a lost headset
 #define CYBT_RETRIES            18U
 #define CYBT_HEADSET_FIRST_MS   8000U
-#define CYBT_PAIR_SECONDS       120U
+#define CYBT_PAIR_SECONDS       45U
 #define CYBT_FIND_MS            30000U
 #define CYBT_STOP_SCAN_MS       500U
+// how long a loaded controller may take to say that it runs before a pairing gives up on it
+#define CYBT_STARTED_MS         5000U
+// how long a level we sent may come back as if somebody had set it
+#define CYBT_ECHO_MS            350U
+// the controller gives a level half a second and one behind it another, with room for a busy link
+#define CYBT_VOL_WAIT_MS        1200U
+// a level may wait half a second for the one before it and another for its own answer, long after that its tag is free
+#define CYBT_TAG_MS             5000U
 
 /* the link thread owns the port, the parser and the audio frames
  * it outranks main and stays under the usb work, everything else waits in a ring for sp1_cybt_poll
@@ -34,6 +42,7 @@
 #define LINK_PRIO  K_PRIO_PREEMPT(3)
 #define LINK_BUSY_MS 100U
 #define LINK_REST_MS 2
+#define LINK_DRAIN   4096U  // as much as the port holds
 K_THREAD_STACK_DEFINE(g_link_stack, 3072);
 static struct k_thread g_link_thread;
 RING_BUF_DECLARE(g_ctl_rb, 1024);
@@ -54,14 +63,34 @@ static bool g_ct_requested;
 
 static bool g_tg_connected;
 static uint16_t g_tg_handle;
+static uint32_t g_tg_link;        // counts phone channels, a new one may reuse the handle
+static uint8_t g_tg_gen;          // what the controller calls this channel
 static bool g_vol_cmd_pending;
+static uint8_t g_vol_seq;         // tag of the last volume command, one that failed may still have gone out
+static uint8_t g_vol_tag;         // and of the one whose verdict counts, zero once it came
+static uint8_t g_vol_sent_pct = 0xFFU; // its level, a turn that crosses it moves only g_headset_pct
 static uint32_t g_vol_sent_ms;
+static uint32_t g_vol_live[8];    // tags the controller may still answer
+static uint32_t g_vol_tag_ms;     // when the last one was given out
+// what the headset works on, the controller holds back anything later until its verdict
+static struct { uint8_t tag, pct; bool commanded; } g_vol_run;
+static uint32_t g_headset_epoch;
 static bool g_abs_vol_acked;
 static bool g_vol_sync_dirty;
 static void (*g_on_tg_media)(uint16_t opcode);
 static void (*g_on_tg_vol_pct)(uint8_t pct);
 static void (*g_on_phone_vol)(uint8_t was, uint8_t pct);
-static uint8_t g_phone_vol = 0xFFU;
+static void (*g_on_dial)(uint8_t pct, bool command);
+static void (*g_on_taken)(uint8_t pct);
+// the last level the other side got from us
+struct echo {
+	bool armed;
+	uint8_t pct;
+	uint32_t at;
+};
+static struct echo g_headset_echo, g_phone_echo;
+static uint8_t g_phone_vol = 0xFFU;   // where its slider stands as far as we know
+static uint8_t g_headset_pct = 0xFFU;
 
 static bool g_auto_stream;
 static bool g_start_armed;
@@ -69,6 +98,7 @@ static uint8_t g_start_tries;
 static uint32_t g_start_due_ms;
 static bool g_ready;              // the controller has its bonds and takes commands
 static uint32_t g_ready_ms;
+static uint32_t g_started_ms;     // since when a pairing waits for a loaded controller
 static bool g_pending_scan, g_pending_connect;
 static bool g_find, g_find_bonded, g_find_bonded_page;
 static uint32_t g_find_deadline_ms;
@@ -86,6 +116,8 @@ static bool g_src_cancelled;          // a page went out that nobody waits for a
 static uint16_t g_last_err_op;
 static int16_t g_last_status = -1;
 static uint8_t g_last_stage;
+static uint32_t g_vol_tx, g_vol_rx;
+static int16_t g_vol_status = -1;
 static sp1_cybt_stats_t g_stats;
 static uint8_t g_retries;
 static uint32_t g_retry_ms;
@@ -95,8 +127,9 @@ static bool g_control_armed;
 static uint32_t g_control_due_ms;
 // what the controller reported for this headset link, the counters in g_stats outlive it
 static enum { CODEC_UNKNOWN, CODEC_JS51, CODEC_XQ } g_codec;
-static uint8_t g_src_codec = 1U;  // matches controller default js51
-static uint16_t g_delay = 4040U;  // tenths of a millisecond
+static uint8_t g_src_codec = 0U;  // auto, the controller runs xq while the headset has the radio alone and js35 next to a phone
+static void (*g_on_ble)(uint16_t op, const uint8_t *data, uint16_t n);
+static uint16_t g_delay = 5040U;  // tenths of a millisecond
 static bool g_phone_page, g_phone_pair;
 static uint32_t g_phone_pair_ms;
 static bool g_auto_phone_disc;
@@ -129,13 +162,16 @@ static int link_delay(uint32_t ms)
 
 static uint32_t link_now_ms(void) { return (uint32_t)k_uptime_get(); }
 
+static uint32_t g_link_baud = CYBT_BOOT_BAUD;  // what the port opens at after a reset
+
 static int link_baud(uint32_t baud)
 {
 	if (!live()) return -ECANCELED;
+	g_link_baud = baud;
 	const int err = sp1_hciuart_open(baud);
 
-	// the controller answers first and changes its own rate after that
-	return err || baud == CYBT_BOOT_BAUD ? err : link_delay(30U);
+	// the controller answers the launch first and changes its own rate after that
+	return err || baud != CYBT_RUN_BAUD ? err : link_delay(30U);
 }
 
 // main lets go of the pin with every power change, a cancelled load must not drive it again
@@ -172,7 +208,8 @@ static int reset_pulse(bool recovery)
 	if (!err) err = release_reset();
 	if (!err) err = link_delay(40U);
 	sp1_board_bt_csn(false);
-	if (!err) err = link_baud(CYBT_BOOT_BAUD);
+	// the straps took the port down, it comes back at the rate the load picked
+	if (!err) err = link_baud(g_link_baud);
 	if (err) (void)sp1_hciuart_rts_strap(false, NULL);
 	return err;
 }
@@ -201,7 +238,7 @@ static int link_recv(uint8_t *dst, size_t n, uint32_t timeout_ms)
 	}
 }
 
-// our image first, twice at the reset rate because the recovery rom never answers a rate change
+// our image first, a rom that stays silent at the quick rate gets a fresh reset and the slow download
 // the controller's own firmware from its flash whenever that does not come up
 static void power_up(void)
 {
@@ -211,7 +248,7 @@ static void power_up(void)
 
 	for (unsigned i = 0U; store && i < 2U && live(); ++i) {
 		cybt_boot_diag diag;
-		const cybt_boot_err err = cybt_boot(&link, store, n, false, &diag);
+		const cybt_boot_err err = cybt_boot(&link, store, n, i == 0U, &diag);
 		const unsigned key = irq_lock();
 
 		// a load that was cut short says nothing about the image
@@ -236,7 +273,7 @@ static void on_link_frame(void *ctx, const cybt_frame_t *frame)
 	ARG_UNUSED(ctx);
 	if (frame->truncated) return;
 	if (frame->opcode == SP1_EVT_AUDIO_DATA) {
-		sp1_btdecode_packet(frame->payload, frame->stored);
+		sp1_btdecode_packet(frame->payload, frame->stored, k_uptime_get_32());
 		return;
 	}
 	const uint16_t head[2] = { frame->opcode, frame->stored };
@@ -262,9 +299,23 @@ static void flow_control(void)
 	if (sp1_hciuart_send(tx, n, CYBT_SEND_MS) == 0) g_xoff = full;
 }
 
+// a unit of decoding takes longer than one read lasts at full rate, so everything that waits goes to the jitter buffer first
+// a full one only gets one read per unit, the rest stays in the port, which holds the controller back
+static size_t drain_port(void)
+{
+	static uint8_t rx[512];
+	size_t n = 0U, got;
+
+	do {
+		got = sp1_hciuart_read(rx, sizeof(rx));
+		if (got) cybt_parser_feed(&g_parser, rx, got, on_link_frame, NULL);
+		n += got;
+	} while (got == sizeof(rx) && n < LINK_DRAIN && !sp1_btdecode_full(false));
+	return n;
+}
+
 static void link_thread(void *a, void *b, void *c)
 {
-	static uint8_t rx[256];
 	uint32_t rested = 0U;
 
 	ARG_UNUSED(a); ARG_UNUSED(b); ARG_UNUSED(c);
@@ -285,9 +336,7 @@ static void link_thread(void *a, void *b, void *c)
 			sp1_hciuart_wait(1000U);
 			continue;
 		}
-		const size_t n = sp1_hciuart_read(rx, sizeof(rx));
-
-		if (n) cybt_parser_feed(&g_parser, rx, n, on_link_frame, NULL);
+		const size_t n = drain_port();
 		// one unit of decoding between reads keeps the receive ring shallow
 		const bool more = g_v2 && sp1_btdecode_work(k_uptime_get_32());
 
@@ -306,11 +355,78 @@ static void link_thread(void *a, void *b, void *c)
 	}
 }
 
+static void echo_arm(struct echo *e, uint8_t pct)
+{
+	*e = (struct echo){ .armed = true, .pct = pct, .at = k_uptime_get_32() };
+}
+
+// only the newest level can be an echo, any other one is a real turn and ends the wait
+// every percent survives the way through 0..127, so it has to match exactly
+// the phone is armed once it took the level, the headset as we send because it may report before its verdict
+static bool echo_heard(struct echo *e, uint8_t pct)
+{
+	e->armed = e->armed && e->pct == pct && k_uptime_get_32() - e->at < CYBT_ECHO_MS;
+	return e->armed;
+}
+
+static void forget_phone(void)
+{
+	g_phone_vol = 0xFFU;
+	g_phone_echo.armed = false;
+}
+
+static void volume_reply(bool acked)
+{
+	if (g_vol_cmd_pending || acked != g_abs_vol_acked) g_vol_sync_dirty = true;
+	g_vol_cmd_pending = false;
+	g_abs_vol_acked = acked;
+}
+
+// the live tags stay, a level on its way to the controller may still be answered on the next channel
 static void drop_volume(void)
 {
-	if (g_abs_vol_acked) g_vol_sync_dirty = true;
-	g_vol_cmd_pending = false;
-	g_abs_vol_acked = false;
+	volume_reply(false);
+	g_vol_tag = g_vol_run.tag = 0U;
+	g_headset_pct = g_vol_sent_pct = 0xFFU;
+	g_headset_echo.armed = false;
+	++g_headset_epoch;
+}
+
+// zero while the controller may still answer every one of them
+static uint8_t new_tag(void)
+{
+	const uint32_t now = k_uptime_get_32();
+
+	// a verdict that got lost must not hold its tag for ever
+	if (now - g_vol_tag_ms >= CYBT_TAG_MS) memset(g_vol_live, 0, sizeof(g_vol_live));
+	for (unsigned i = 0U; i < 255U; ++i) {
+		if (!++g_vol_seq) ++g_vol_seq;
+		if (g_vol_live[g_vol_seq / 32U] & BIT(g_vol_seq % 32U)) continue;
+		g_vol_live[g_vol_seq / 32U] |= BIT(g_vol_seq % 32U);
+		g_vol_tag_ms = now;
+		return g_vol_seq;
+	}
+	return 0U;
+}
+
+static void tag_done(uint8_t tag, bool taken)
+{
+	// a controller that names no tag never brings one back
+	if (!tag) memset(g_vol_live, 0, sizeof(g_vol_live));
+	g_vol_live[tag / 32U] &= ~BIT(tag % 32U);
+	// one that waited fails while the one before it goes on, but the headset takes them in order
+	if (tag && tag != g_vol_run.tag && !(tag == g_vol_tag && taken)) return;
+	g_vol_run.tag = tag && tag != g_vol_tag ? g_vol_tag : 0U;
+	g_vol_run.pct = g_vol_sent_pct;
+	g_vol_run.commanded = false;
+}
+
+// after a command of the headset its notice of the level we had on the air does not count, one after a turn does
+// a headset may round to steps of its own, by as much as sp1_dial_taps lets pass
+static bool crossed_notice(uint8_t pct)
+{
+	return g_vol_run.tag && g_vol_run.commanded && k_uptime_get_32() - g_vol_tag_ms < CYBT_TAG_MS &&
+	       pct <= g_vol_run.pct + 3U && g_vol_run.pct <= pct + 3U;
 }
 
 static void reset_avrcp(void)
@@ -322,7 +438,7 @@ static void reset_avrcp(void)
 	g_ct_requested = false;
 	g_tg_connected = false;
 	g_tg_handle = 0U;
-	g_phone_vol = 0xFFU;
+	forget_phone();
 }
 
 // nothing of one headset link may carry over to the next
@@ -366,13 +482,6 @@ static void request_controller(void)
 		g_ct_requested = true;
 		(void)uart_send_bytes(tx, (size_t)n);
 	}
-}
-
-static void volume_reply(bool acked)
-{
-	if (g_vol_cmd_pending || acked != g_abs_vol_acked) g_vol_sync_dirty = true;
-	g_vol_cmd_pending = false;
-	g_abs_vol_acked = acked;
 }
 
 static void arm_start(uint32_t delay_ms)
@@ -496,36 +605,83 @@ static void note_failure(const cybt_frame_t *frame)
 static void on_v2_avrc(const struct cybt_avrc_evt *evt)
 {
 	const bool headset = g_ct.connected && evt->handle == g_ct.handle;
+	const bool phone = g_tg_connected && evt->handle == g_tg_handle;
 
 	switch (evt->kind) {
 	case CYBT_AVRC_EVT_CT_CONNECTED:
 		if (evt->status) break;
+		// it may replace the last one without an end in between
+		drop_volume();
 		g_ct = (struct cybt_ct_session){ .connected = true, .handle = evt->handle };
 		g_vol_sync_dirty = true;
 		break;
 	case CYBT_AVRC_EVT_CT_DISCONNECTED:
+		if (!headset) break;
 		g_ct = (struct cybt_ct_session){0};
-		volume_reply(false);
+		drop_volume();
 		break;
 	case CYBT_AVRC_EVT_CT_STATUS:
-		if (g_vol_cmd_pending && evt->status != CYBT_STATUS_IN_PROGRESS)
-			volume_reply(evt->status == CYBT_STATUS_SUCCESS && g_ct.connected);
+		if (evt->status == CYBT_STATUS_IN_PROGRESS) break;
+		tag_done(evt->tag, evt->status == CYBT_STATUS_SUCCESS);
+		// a level that waited its turn may be answered after we stopped waiting
+		if (g_vol_sent_pct > 100U) break;
+		// one for an older level says nothing about this one, an older controller names none
+		if (evt->tag && evt->tag != g_vol_tag) break;
+		g_vol_tag = 0U;
+		if (evt->status == CYBT_STATUS_SUCCESS && g_ct.connected) {
+			// the headset answers in order, so it stands at this level and not at one heard before the verdict
+			g_headset_pct = g_vol_sent_pct;
+			if (g_on_taken) g_on_taken(g_vol_sent_pct);
+		} else {
+			g_headset_echo.armed = false;
+		}
+		volume_reply(evt->status == CYBT_STATUS_SUCCESS && g_ct.connected);
 		break;
 	case CYBT_AVRC_EVT_TG_CONNECTED:
 		if (evt->status) break;
 		g_tg_connected = true;
+		if (!++g_tg_link) ++g_tg_link;
 		g_tg_handle = evt->handle;
-		g_phone_vol = 0xFFU;
+		g_tg_gen = evt->tag;
+		forget_phone();
 		break;
 	case CYBT_AVRC_EVT_TG_DISCONNECTED:
+		if (!phone) break;
 		g_tg_connected = false;
+		g_tg_handle = 0U;
+		forget_phone();
 		break;
 	case CYBT_AVRC_EVT_TG_VOLUME_LEVEL: {
 		const uint8_t pct = MIN(evt->volume, 100U);
 
-		if (headset) break;
-		if (g_on_phone_vol) g_on_phone_vol(g_phone_vol, pct);
+		if (!phone || echo_heard(&g_phone_echo, pct)) break;
+		const uint8_t was = g_phone_vol;
+
+		// a phone that opens with zero has not told its level yet, the next one is still its first
+		if (was > 100U && !pct) break;
 		g_phone_vol = pct;
+		if (g_on_phone_vol) g_on_phone_vol(was, pct);
+		break;
+	}
+	case CYBT_AVRC_EVT_TG_STATUS:
+		// a phone that never spoke keeps its first reading special, that one may only turn down
+		if (!g_tg_connected || evt->status != CYBT_STATUS_SUCCESS || evt->volume > 100U || g_phone_vol > 100U) break;
+		echo_arm(&g_phone_echo, evt->volume);
+		g_phone_vol = evt->volume;
+		break;
+	case CYBT_AVRC_EVT_CT_VOLUME_LEVEL: {
+		const uint8_t pct = MIN(evt->volume, 100U);
+
+		if (!headset) break;
+		// a command is never an echo, whatever level it names
+		if (evt->command) {
+			g_headset_echo.armed = false;
+			g_vol_run.commanded = true;
+		} else if (echo_heard(&g_headset_echo, pct) || crossed_notice(pct)) {
+			break;
+		}
+		g_headset_pct = pct;
+		if (g_on_dial) g_on_dial(pct, evt->command);
 		break;
 	}
 	case CYBT_AVRC_EVT_TG_PLAY:
@@ -550,10 +706,12 @@ static int send_delay(void)
 
 static void on_ready(void)
 {
+	if (g_on_ble) g_on_ble(0U, NULL, 0U);
 	cybt_caps_reset(&g_caps);
 	g_ready = g_connect_after_inq = g_src_cancelled = g_auto_phone_disc = false;
 	g_cancel_inq_due_ms = 0U;
 	drop_link();
+	memset(g_vol_live, 0, sizeof(g_vol_live));
 	(void)send_frame(CYBT_CMD_MISC_GET_VERSION, NULL, 0U);
 	if (g_cybt.v2) {
 		const uint8_t any[6] = {0};
@@ -573,12 +731,13 @@ static void on_ready(void)
 	g_retries = 0U;
 	if (g_cybt.v2) {
 		(void)send_delay();
-		if (g_src_codec != 1U) (void)send_frame(SP1_CMD_SRC_SET_CODEC, &g_src_codec, 1U);
+		(void)send_frame(SP1_CMD_SRC_SET_CODEC, &g_src_codec, 1U);
 	}
 	g_find_bonded_page = g_connect_bonded = false;
 	// nobody can find us otherwise, a known phone only needs the page scan
 	if (g_phone_pair) {
-		(void)sp1_cybt_phone_pair();
+		// the stock image came up instead and has no phone side
+		if (sp1_cybt_phone_pair()) g_phone_pair = false;
 	} else if (g_cybt.v2 && !(g_cybt.peer_ok & BIT(CYBT_PEER_PHONE))) {
 		g_auto_phone_disc = cybt_headset(&g_cybt) != NULL;
 		g_auto_disc_ms = g_ready_ms + CYBT_HEADSET_FIRST_MS;
@@ -626,6 +785,9 @@ static void on_stats(const cybt_frame_t *frame)
 		.rate = p[33],
 		.flags = p[34],
 		.bp = p[35],
+		.role = { p[BTV2_STATS_ROLES], p[BTV2_STATS_ROLES + 2U] },
+		.switched = { p[BTV2_STATS_ROLES + 1U], p[BTV2_STATS_ROLES + 3U] },
+		.snk_gap_ms = btv2_rd_le16(p + BTV2_STATS_SNK_GAP),
 	};
 	irq_unlock(key);
 	// without a link the controller still reports the codec of the last one
@@ -705,6 +867,10 @@ static void on_rx_frame(const cybt_frame_t *frame)
 		on_version(frame);
 		return;
 	}
+	if (c->v2 && group == CYBT_GROUP_GATT) {
+		if (g_on_ble) g_on_ble(frame->opcode, frame->payload, frame->stored);
+		return;
+	}
 	if (c->v2 && frame->opcode == SP1_EVT_STATS) {
 		on_stats(frame);
 		return;
@@ -713,6 +879,11 @@ static void on_rx_frame(const cybt_frame_t *frame)
 		struct cybt_avrc_evt evt;
 
 		if (cybt_avrc_decode_event(frame->opcode, frame->payload, frame->stored, &evt) != CYBT_OK) return;
+		// stock answers every other command this way too
+		if (evt.kind == CYBT_AVRC_EVT_CT_STATUS && evt.status != CYBT_STATUS_IN_PROGRESS && (c->v2 || g_vol_cmd_pending)) {
+			++g_vol_rx;
+			g_vol_status = evt.status;
+		}
 		if (c->v2) on_v2_avrc(&evt);
 		else if (group == CYBT_GROUP_AVRC_TARGET) on_stock_tg(&evt);
 		else on_stock_ct(&evt);
@@ -755,7 +926,8 @@ static void on_rx_frame(const cybt_frame_t *frame)
 		// any other sink waits until the whole inquiry had a chance to turn up a better one
 		if (idx >= 0 && cybt_sink_rank(&c->scan_results[idx], cybt_headset(c)) > 1U) find_next();
 	}
-	// the controller reopens the same headset in the other sbc mode, even on the same handle
+	// auto changes the codec of the open stream, which only shows as a stop and a start on the same handle
+	// a headset that turns xq down before the first link is up only shows as a connect that takes longer
 	if (frame->opcode == CYBT_EVT_AUDIO_CONNECTED && frame->stored >= 8U && c->state == CYBT_STATE_CONNECTED &&
 	    cybt_rd16(frame->payload + 6) == c->audio_handle) {
 		g_codec = CODEC_UNKNOWN;
@@ -778,11 +950,12 @@ static void on_rx_frame(const cybt_frame_t *frame)
 			(void)send_avrcp_handle_cmd(CYBT_CMD_AVRC_CT_GET_PLAY_STATUS);
 		}
 	}
+	// failures only count in a row, a long link must not use up its retries
+	if (c->state == CYBT_STATE_STREAMING) g_start_tries = 0U;
 	// the link is fine but the stream did not start
-	if (c->v2 && frame->opcode == CYBT_EVT_AUDIO_FAILED && c->state == CYBT_STATE_CONNECTED && g_auto_stream &&
-	    g_start_tries < CYBT_START_TRIES) {
+	if (c->v2 && frame->opcode == CYBT_EVT_AUDIO_FAILED && c->state == CYBT_STATE_CONNECTED) {
 		c->streaming_req = false;
-		arm_start(CYBT_START_RETRY_MS);
+		if (g_auto_stream && g_start_tries < CYBT_START_TRIES) arm_start(CYBT_START_RETRY_MS);
 	}
 	if (frame->opcode == CYBT_EVT_DEVICE_STARTED) on_ready();
 }
@@ -822,6 +995,7 @@ void sp1_cybt_set_enabled(bool enable)
 	irq_unlock(key);
 
 	g_ready = false;
+	if (g_on_ble) g_on_ble(0U, NULL, 0U);
 	cybt_core_power_off(&g_cybt);
 	cybt_caps_reset(&g_caps);
 	drop_link();
@@ -830,8 +1004,10 @@ void sp1_cybt_set_enabled(bool enable)
 	g_src_cancelled = g_auto_phone_disc = false;
 	g_cancel_inq_due_ms = 0U;
 	g_last_err_op = 0U;
-	g_last_status = -1;
+	g_last_status = g_vol_status = -1;
+	g_vol_tx = g_vol_rx = 0U;
 	g_phone_page = g_phone_pair = false;
+	g_started_ms = k_uptime_get_32();
 	g_event = SP1_CYBT_NONE;
 	if (enable) {
 		g_cybt.v2 = !g_failed && sp1_hcd_store(&n) != NULL;
@@ -874,6 +1050,17 @@ static void phone_poll(void)
 	}
 }
 
+// a controller that never comes up must not leave a pairing waiting for ever
+static void boot_poll(void)
+{
+	if (g_loading || !sp1_cybt_pair_pending()) {
+		g_started_ms = k_uptime_get_32();
+	} else if (k_uptime_get_32() - g_started_ms >= CYBT_STARTED_MS) {
+		g_phone_pair = false;
+		if (g_find) find_over();
+	}
+}
+
 static void headset_poll(void)
 {
 	if (g_cybt.state != CYBT_STATE_IDLE || !g_auto_stream || g_find || !cybt_headset(&g_cybt) || !due(g_retry_ms)) return;
@@ -905,7 +1092,10 @@ void sp1_cybt_poll(void)
 		}
 	}
 	while (g_cybt.state != CYBT_STATE_OFF && take_frame(&frame)) on_rx_frame(&frame);
-	if (!g_ready) return;
+	if (!g_ready) {
+		boot_poll();
+		return;
+	}
 	if (g_cancel_inq_due_ms && due(g_cancel_inq_due_ms)) {
 		g_cancel_inq_due_ms = 0U;
 		if (g_cybt.state == CYBT_STATE_SCANNING) g_cybt.state = CYBT_STATE_IDLE;
@@ -922,7 +1112,7 @@ void sp1_cybt_poll(void)
 			find_next();
 		}
 	}
-	if (g_vol_cmd_pending && k_uptime_get_32() - g_vol_sent_ms >= 1000U) {
+	if (g_vol_cmd_pending && k_uptime_get_32() - g_vol_sent_ms >= CYBT_VOL_WAIT_MS) {
 		volume_reply(false);
 	}
 	if (g_control_armed && due(g_control_due_ms)) {
@@ -1101,9 +1291,13 @@ int sp1_cybt_start_stream(void)
 	uint8_t tx[16];
 	size_t n = cybt_encode_start_stereo(g_cybt.audio_handle, tx, sizeof(tx));
 
+	const int err = uart_send_bytes(tx, n);
+
+	// nobody answers a request that never went out
+	g_cybt.streaming_req = err == 0;
 	g_start_armed = false;
-	g_cybt.streaming_req = true;
-	return uart_send_bytes(tx, n);
+	if (err && g_auto_stream && g_start_tries < CYBT_START_TRIES) arm_start(CYBT_START_RETRY_MS);
+	return err;
 }
 
 int sp1_cybt_stop_stream(void)
@@ -1174,8 +1368,10 @@ int sp1_cybt_avrcp_set_vol_pct(uint8_t pct)
 	const bool target = g_tg_connected && !g_cybt.v2;
 	if (!audio_connected() || (!target && !g_ct.connected)) return -ENOTCONN;
 	uint16_t handle = target ? g_tg_handle : g_ct.handle;
-	uint8_t tx[16];
-	int n = cybt_avrc_ct_set_volume_pct(&g_caps, handle, pct, tx, sizeof(tx));
+	uint8_t tx[16], tag = 0U;
+
+	if (g_cybt.v2 && !(tag = new_tag())) return -EAGAIN;
+	int n = cybt_avrc_ct_set_volume_pct(&g_caps, handle, pct, tag, tx, sizeof(tx));
 
 	if (n <= 0) {
 		return (n == CYBT_ERR_UNSUPPORTED) ? -ENOTSUP : -EINVAL;
@@ -1183,10 +1379,35 @@ int sp1_cybt_avrcp_set_vol_pct(uint8_t pct)
 	int err = uart_send_bytes(tx, (size_t)n);
 
 	if (err == 0) {
+		++g_vol_tx;
 		g_vol_sent_ms = k_uptime_get_32();
 		g_vol_cmd_pending = true;
+		g_vol_tag = tag;
+		g_headset_pct = g_vol_sent_pct = pct;
+		if (!g_vol_run.tag) {
+			g_vol_run.tag = tag;
+			g_vol_run.pct = pct;
+			g_vol_run.commanded = false;
+		}
+		if (g_cybt.v2) echo_arm(&g_headset_echo, pct);
 	}
 	return err;
+}
+
+uint8_t sp1_cybt_headset_pct(void) { return g_headset_pct; }
+uint32_t sp1_cybt_headset_epoch(void) { return g_headset_epoch; }
+bool sp1_cybt_phone_control(void) { return g_ready && g_cybt.v2 && g_tg_connected; }
+uint32_t sp1_cybt_phone_link(void) { return sp1_cybt_phone_control() ? g_tg_link : 0U; }
+
+int sp1_cybt_tell_phone(uint8_t pct)
+{
+	uint8_t arg[BTV2_CMD_AVRC_VOL_LEN];
+
+	if (!sp1_cybt_phone_control()) return -ENOTCONN;
+	cybt_wr16(arg, g_tg_handle);
+	arg[2] = MIN(pct, 100U);
+	arg[3] = g_tg_gen;
+	return send_frame(SP1_CMD_AVRC_TG_VOL_LEVEL, arg, sizeof(arg));
 }
 
 bool sp1_cybt_abs_vol_confirmed(void)
@@ -1197,6 +1418,11 @@ bool sp1_cybt_abs_vol_confirmed(void)
 bool sp1_cybt_vol_pending(void)
 {
 	return g_vol_cmd_pending;
+}
+
+bool sp1_cybt_vol_in_flight(void)
+{
+	return g_vol_cmd_pending || g_vol_tag;
 }
 
 sp1_cybt_event_t sp1_cybt_take_event(void)
@@ -1217,8 +1443,12 @@ bool sp1_cybt_take_vol_sync_dirty(void)
 
 void sp1_cybt_set_tg_cbs(void (*on_media)(uint16_t opcode),
 			 void (*on_vol_pct)(uint8_t pct),
-			 void (*on_phone_vol)(uint8_t was, uint8_t pct))
+			 void (*on_phone_vol)(uint8_t was, uint8_t pct),
+			 void (*on_dial)(uint8_t pct, bool command),
+			 void (*on_taken)(uint8_t pct))
 {
+	g_on_taken = on_taken;
+	g_on_dial = on_dial;
 	g_on_phone_vol = on_phone_vol;
 	g_on_tg_media = on_media;
 	g_on_tg_vol_pct = on_vol_pct;
@@ -1242,6 +1472,10 @@ void sp1_cybt_diag(sp1_cybt_diag_t *out)
 		.last_err_op = g_last_err_op,
 		.last_status = g_last_status,
 		.last_stage = g_last_stage,
+		.vol_tx = g_vol_tx,
+		.vol_rx = g_vol_rx,
+		.vol_status = g_vol_status,
+		.ct = g_ct.connected,
 	};
 }
 
@@ -1370,7 +1604,10 @@ static int open_phone(bool user)
 	g_phone_page = false;
 	g_phone_pair = true;
 	g_phone_pair_ms = k_uptime_get_32() + CYBT_PAIR_SECONDS * 1000U;
-	return g_ready ? send_frame(SP1_CMD_SET_SCAN, arg, sizeof(arg)) : 0;
+	if (!g_ready) return 0;
+	// the old phone would hold the one sink there is
+	if (user && g_cybt.phone.linked) (void)send_frame(SP1_CMD_SNK_DISCONNECT, NULL, 0U);
+	return send_frame(SP1_CMD_SET_SCAN, arg, sizeof(arg));
 }
 
 int sp1_cybt_phone_pair(void) { return open_phone(true); }
@@ -1385,7 +1622,15 @@ void sp1_cybt_phone_drop(void)
 	if (g_cybt.phone.linked) (void)send_frame(SP1_CMD_SNK_DISCONNECT, NULL, 0U);
 }
 
-bool sp1_cybt_phone_pairing(void) { return g_phone_pair; }
+bool sp1_cybt_phone_pairing(void) { return g_ready && g_phone_pair; }
+bool sp1_cybt_pair_pending(void) { return g_cybt.state != CYBT_STATE_OFF && !g_ready && (g_find || g_phone_pair); }
+int sp1_cybt_ble_cmd(uint16_t op, const uint8_t *arg, uint16_t n)
+{
+	return g_ready && g_cybt.v2 && cybt_caps_has_group(&g_caps, CYBT_GROUP_GATT) ? send_frame(op, arg, n) : -ENODEV;
+}
+
+void sp1_cybt_set_ble_cb(void (*on_ble)(uint16_t op, const uint8_t *data, uint16_t n)) { g_on_ble = on_ble; }
+
 int sp1_cybt_request_stats(void) { return g_ready && g_cybt.v2 ? send_frame(SP1_CMD_GET_STATS, NULL, 0U) : -ENODEV; }
 uint8_t sp1_cybt_src_codec(void) { return g_src_codec; }
 

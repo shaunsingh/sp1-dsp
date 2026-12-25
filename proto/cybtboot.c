@@ -6,9 +6,9 @@
 #include <string.h>
 
 #define HCI_RESET      0x0c03u
-#define HCI_BAUD       0xfc18u
 #define HCI_MINI       0xfc2eu
 #define RESET_TRIES    6
+#define FAST_TRIES     2
 #define REPLY_MS       150u
 #define MINI_MS        100u
 #define SETTLE_MS      50u
@@ -121,23 +121,18 @@ static cybt_boot_err boot(const cybt_link *link, const uint8_t *store, size_t n,
 
 	if (!cybt_begin(&load, store, n, BTV2_VERSION, sp1_sha256)) return CYBT_BOOT_STORE;
 	diag->step = CYBT_STEP_RESET;
-	if (!set_baud(link, diag, CYBT_BOOT_BAUD)) return CYBT_BOOT_SILENT;
+	// the rom measures the rate of the first command, so the port has its final one before reset ends
+	if (!set_baud(link, diag, fast ? CYBT_BOOT_FAST_BAUD : CYBT_BOOT_BAUD)) return CYBT_BOOT_SILENT;
 	if (link->reset() < 0) {
 		diag->status = PORT_FAILED;
 		return CYBT_BOOT_SILENT;
 	}
 	for (int tries = 0; transact(link, diag, reset, sizeof(reset), REPLY_MS, false);) {
-		if (++tries == RESET_TRIES) return CYBT_BOOT_SILENT;
-	}
-	if (fast) {
-		uint8_t tx[4 + 6] = { 0x01, (uint8_t)HCI_BAUD, HCI_BAUD >> 8, 6 };
-
-		diag->step = CYBT_STEP_BAUD;
-		btv2_wr_le32(tx + 6, CYBT_FAST_BAUD);
-		// the answer still comes at the old rate
-		if (transact(link, diag, tx, sizeof(tx), REPLY_MS, false) || !set_baud(link, diag, CYBT_FAST_BAUD)) return CYBT_BOOT_RATE;
+		// a rom that cannot lock on needs another reset, asking for longer does not help
+		if (++tries == (fast ? FAST_TRIES : RESET_TRIES)) return CYBT_BOOT_SILENT;
 	}
 	diag->step = CYBT_STEP_MINI;
+	diag->load_baud = diag->baud;
 	// the rom stays silent here while it detects the rate
 	const int ready = transact(link, diag, mini, sizeof(mini), MINI_MS, false);
 	bool mini_pending = ready == NO_REPLY;
@@ -160,10 +155,8 @@ static cybt_boot_err boot(const cybt_link *link, const uint8_t *store, size_t n,
 		switch (cybt_complete(&load, op, status)) {
 		case CYBT_DONE:
 			// the image talks at 1 mbaud however it was loaded
-			if (!fast) {
-				diag->step = CYBT_STEP_BAUD;
-				if (!set_baud(link, diag, CYBT_FAST_BAUD)) return CYBT_BOOT_RATE;
-			}
+			diag->step = CYBT_STEP_BAUD;
+			if (!set_baud(link, diag, CYBT_RUN_BAUD)) return CYBT_BOOT_RATE;
 			diag->step = CYBT_STEP_BANNER;
 			if (!banner(link, diag)) return CYBT_BOOT_BANNER;
 			diag->step = CYBT_STEP_DONE;

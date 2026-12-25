@@ -1,6 +1,7 @@
 #include "btasrc.h"
 #include "bytes.h"
 #include "btphase.h"
+#include "hot.h"
 #include <string.h>
 
 #if defined(__ARM_ARCH_7EM__)
@@ -48,7 +49,7 @@ size_t btasrc_push(btasrc *s, const int16_t *left, const int16_t *right, size_t 
     return n;
 }
 
-size_t btasrc_pull(btasrc *s, uint64_t step, float *dst, size_t n)
+SP1_RAMTEXT size_t btasrc_pull(btasrc *s, uint64_t step, float *dst, size_t n)
 {
     enum { history = SP1_BTASRC_TAPS - 1 };
     int16_t x[2][history + BTASRC_BLOCK + 1];

@@ -31,6 +31,7 @@ OUT="${BUILD_DIR:-$HERE/build}"
 CC="${CROSS_COMPILE:-arm-none-eabi-}gcc"
 NM="${CROSS_COMPILE:-arm-none-eabi-}nm"
 SIZE="${CROSS_COMPILE:-arm-none-eabi-}size"
+OBJDUMP="${CROSS_COMPILE:-arm-none-eabi-}objdump"
 
 mkdir -p "$OUT/scriptsfix"
 
@@ -59,6 +60,9 @@ bash --norc --noprofile "$SCRIPTS/bt_pre_build.bash" \
     --direct
 
 CFLAGS="-mcpu=cortex-m3 -mthumb -mlittle-endian -Os -std=gnu11 -funsigned-char -ffunction-sections -fdata-sections -Wall -Wextra -Wno-strict-aliasing -Wno-unused-parameter -Wno-sign-compare"
+# every byte of code, data and bss comes off the heap the rom boots on
+CFLAGS="$CFLAGS -fno-reorder-blocks -fno-expensive-optimizations -fno-tree-forwprop -mno-unaligned-access"
+CFLAGS="$CFLAGS -fno-move-loop-invariants -fno-tree-loop-im -fno-schedule-insns2 -fno-inline-small-functions -fno-tree-tail-merge -fno-tree-loop-optimize"
 DEFINES="-DCYW20706A2 -DCOMPONENT_20706A2 -DCOMPONENT_btstack_v1 -DCY_PATCH_ENTRIES_BASE=120 -DSPAR_CRT_SETUP=spar_crt_setup -DSPAR_APP_SETUP=spar_app_setup -DHCI_UART_DEFAULT_BAUD=1000000 -DHCI_UART_MAX_BAUD=1000000 -DSS_LOCATION=0 -DVS_LOCATION=4096 -DDS_LOCATION=16384 ${EXTRA_CFLAGS:-}"
 INCS="-I$BASE/include -I$BASE/include/hal -I$BASE/include/internal -I$BASE/include/stack -I$BASE/WICED/common -I$BSP -I$PROTO"
 
@@ -69,6 +73,28 @@ INCS="-I$BASE/include -I$BASE/include/hal -I$BASE/include/internal -I$BASE/inclu
 "$CC" $CFLAGS $DEFINES $INCS "@$CFLAG" -c "$OUT/lib-installer.c" -o "$OUT/lib-installer.o"
 "$CC" $CFLAGS $DEFINES $INCS "@$CFLAG" -c "$BASE/WICED/common/spar_setup.c" -o "$OUT/spar-setup.o"
 
+# these sdk calls are a lone branch into rom that drags in a whole object, bind them to its target
+ROMCALLS=""
+rom_call() {
+    TARGET="$("$OBJDUMP" -dr "$LIBS/$1" | awk -v f="<$2>:" '
+        $2 == f { on = 1; next }
+        on && NF == 0 { exit }
+        on { n++; if (n == 1 && $4 == "b.w") b = 1; if (n == 2 && $2 == "R_ARM_THM_JUMP24") t = $3 }
+        END { if (b && n == 2) print t }')"
+    if [ -z "$TARGET" ]; then
+        echo "error: $2 is not a lone rom branch" >&2
+        exit 1
+    fi
+    ROMCALLS="$ROMCALLS -Wl,--defsym,$2=$TARGET"
+}
+rom_call wiced_bt_ble_lib.a wiced_bt_ble_get_current_scan_state
+for f in flush_channel set_acl_priority_ext; do
+    rom_call wiced_bt_l2c_lib.a "wiced_bt_l2cap_$f"
+done
+for f in bld_command bld_response close msg_req open parse_command parse_response pass_cmd pass_rsp; do
+    rom_call wiced_bt_avrc_lib.a "wiced_bt_avrc_$f"
+done
+
 # 4. link against rom symbols and prebuilt libraries (zero spi/spiffy/sink libs, zero libc)
 "$CC" -mcpu=cortex-m3 -mthumb -mlittle-endian -nostartfiles -nodefaultlibs \
     -Wl,--entry=spar_crt_setup \
@@ -76,7 +102,7 @@ INCS="-I$BASE/include -I$BASE/include/hal -I$BASE/include/internal -I$BASE/inclu
     -Wl,--gc-sections \
     -Wl,--just-symbols="$SYM" \
     -Wl,-Map,"$OUT/sp1-mid.map" \
-    -T"$OUT/sp1-mid.ld" \
+    -T"$OUT/sp1-mid.ld" $ROMCALLS \
     "$OUT/spar-setup.o" "$OUT/lib-installer.o" "$OUT/sp1-mid.o" "$OUT/sp1-mid-cfg.o" "$OUT/sp1-spi-stub.o" \
     -Wl,--start-group \
         "$LIBS/wiced_audio_source.a" \
@@ -87,6 +113,7 @@ INCS="-I$BASE/include -I$BASE/include/hal -I$BASE/include/internal -I$BASE/inclu
         "$LIBS/wiced_bt_ble_lib.a" \
         "$LIBS/wiced_bt_sdp_lib.a" \
         "$LIBS/wiced_bt_dev_lib.a" \
+        "$LIBS/wiced_bt_tx_power_lib.a" \
         "$LIBS/wiced_bt_gap_lib.a" \
         "$LIBS/wiced_bt_l2c_lib.a" \
         "$LIBS/wiced_transport_lib.a" \
@@ -94,6 +121,7 @@ INCS="-I$BASE/include -I$BASE/include/hal -I$BASE/include/internal -I$BASE/inclu
         "$LIBS/wiced_hal_pspi_lib.a" \
         "$LIBS/wiced_hal_cpu_clk_lib.a" \
         "$LIBS/wiced_timer_lib.a" \
+        "$LIBS/wiced_hidd_and_keyscan.a" \
         "$LIBS/wiced_swd_interface.a" \
         "$LIBS/wiced_memory_pre_init_lib.a" \
         "$LIBS/bte_specific_lib.a" \

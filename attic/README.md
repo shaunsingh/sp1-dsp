@@ -18,6 +18,8 @@ archived standalone bluetooth middleman, output codec (`SBC-XQ`, `AAC-LC`, `LHDC
 | [`bt-middleman-e2e.md`](bt-middleman-e2e.md) | unintegrated / audited | host e2e harness report (note: wire headers differ from `cybt`, dual-ch test failed asan; see audit) |
 | [`bt-codecs-lhdc-sbcxq.md`](bt-codecs-lhdc-sbcxq.md) | unintegrated / audited | `SBC-XQ`, `AAC-LC`, `LHDC`, and `LDAC` research and avdtp sdk limits (`AVDT_CODEC_SIZE == 10 B`) |
 | [`bt-aac-hcd-and-lhdc-opt.md`](bt-aac-hcd-and-lhdc-opt.md) | unintegrated / audited | `vo-aacenc` hybrid build notes, rom trap exploration, `sp1_rtp_latm`, and `lhdcv5_m3_opt.patch` (note: capture path incomplete, patch has ub; see audit) |
+| [`spatialthrottle.md`](spatialthrottle.md) | retired | the load guard that dropped `2.0` spatial during bt input, with its code and what replaced it |
+| [`spatiallegacy.md`](spatiallegacy.md) | retired | the adaptive `2.0` dolby upmixer, its curves and what replaced it |
 | [`hardware-superpowers.md`](hardware-superpowers.md) | reference | notes on unused/underused sp-1 hardware capabilities |
 
 ## source & benchmark kits

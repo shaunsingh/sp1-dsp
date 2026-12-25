@@ -333,6 +333,7 @@ static atomic_t g_rejected;
 static struct k_spinlock g_stream_lock;
 static bool g_alt_active;
 static bool g_suspended;
+static atomic_t g_parked; // between two modes, vbus must not bring the old one back
 uint32_t sp1_usb_rx_rejected(void) { return (uint32_t)atomic_get(&g_rejected); }
 
 static atomic_t g_rx_packets;
@@ -513,7 +514,7 @@ static void sp1_usb_msg_cb(struct usbd_context *const ctx,
 			   const struct usbd_msg *const msg)
 {
 	if (msg->type == USBD_MSG_VBUS_READY) {
-		(void)usbd_enable(ctx);
+		if (!atomic_get(&g_parked)) (void)usbd_enable(ctx);
 	} else if (msg->type == USBD_MSG_VBUS_REMOVED) {
 		sp1_usb_detach();
 	} else if (msg->type == USBD_MSG_RESET ||
@@ -541,10 +542,11 @@ static void sp1_usb_msg_cb(struct usbd_context *const ctx,
 
 void sp1_usb_stop(void)
 {
+	atomic_set(&g_parked, 1);
 	sp1_usb_detach();
 }
 
-int sp1_usb_init(unsigned mode, const sp1_usb_vol_ops_t *vol_ops)
+int sp1_usb_start(unsigned mode)
 {
 	static const struct device *const devices[] = {
 		DEVICE_DT_GET(DT_NODELABEL(stereo)), DEVICE_DT_GET(DT_NODELABEL(side)),
@@ -563,13 +565,13 @@ int sp1_usb_init(unsigned mode, const sp1_usb_vol_ops_t *vol_ops)
 #define EXCLUDE(i, _) if (uac2_dev != DEVICE_DT_GET(DT_INST(i, zephyr_uac2))) skip[n++] = names[i];
 	LISTIFY(4, EXCLUDE, ())
 #undef EXCLUDE
-	udc_nrf_iso_out_set_cb(iso_out);
-	int err;
-
-	g_vol_ops = vol_ops;
+	// classes and strings can only change while the stack is down, this also clears a start that failed
+	if (atomic_get(&g_parked)) {
+		(void)usbd_shutdown(&sp1_usbd);
+		atomic_clear(&g_in_busy);
+	}
 	usbd_uac2_set_ops(uac2_dev, &sp1_uac2_ops, NULL);
-	err = sp1_cc_hid_init();
-	if (!err) err = usbd_add_descriptor(&sp1_usbd, &sp1_lang);
+	int err = usbd_add_descriptor(&sp1_usbd, &sp1_lang);
 	if (!err) err = usbd_add_descriptor(&sp1_usbd, &sp1_mfr);
 	if (!err) err = usbd_add_descriptor(&sp1_usbd, &sp1_product);
 	if (!err) err = usbd_add_descriptor(&sp1_usbd, &sp1_sn);
@@ -578,14 +580,28 @@ int sp1_usb_init(unsigned mode, const sp1_usb_vol_ops_t *vol_ops)
 	if (!err) err = usbd_msg_register_cb(&sp1_usbd, sp1_usb_msg_cb);
 	if (!err) err = usbd_init(&sp1_usbd);
 	if (err) {
+		atomic_set(&g_parked, 1);
 		return err;
 	}
+	atomic_set(&g_parked, 0);
 	// udc_nrf only fires vbus ready on edge
 	if (!usbd_can_detect_vbus(&sp1_usbd) ||
 	    (NRF_POWER->USBREGSTATUS & POWER_USBREGSTATUS_VBUSDETECT_Msk) != 0U) {
-		return usbd_enable(&sp1_usbd);
+		err = usbd_enable(&sp1_usbd);
+		// the vbus message may have been first
+		if (err == -EALREADY) err = 0;
+		if (err) atomic_set(&g_parked, 1);
 	}
-	return 0;
+	return err;
+}
+
+int sp1_usb_init(unsigned mode, const sp1_usb_vol_ops_t *vol_ops)
+{
+	g_vol_ops = vol_ops;
+	udc_nrf_iso_out_set_cb(iso_out);
+	const int err = sp1_cc_hid_init();
+
+	return err ? err : sp1_usb_start(mode);
 }
 
 bool sp1_usb_is_streaming(void) { return sp1_audio_streaming() != 0; }

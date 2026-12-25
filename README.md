@@ -5,8 +5,8 @@ Zephyr CFW w/ DSP effects for TE Stem Player
 Currently offers:
 - Acts as a USB HQ dac/amp dongle w/ BT out
 - Loudness compensation
-- Reference* Stereo upmixing & on-device multichannel atmos rendering
-- BT middleman: phone -> SP1 dsp -> headset (sbc + aac in, sbc xq out), needs a controller image, see below
+- Reference* Stereo upmixing & on-device multichannel atmos rendering, `F1` moves the room `close -> mid -> far`
+- BT middleman: phone -> SP1 dsp -> headset (sbc + aac in, sbc out: xq alone, js35 with a phone), needs a controller image, see below
 - PEQ w/ profiles & support for directly pulling from https://graph.hangout.audio 
 
 ## layout
@@ -63,11 +63,12 @@ spcli bt load-hcd /tmp/hcd/sp1-mid.hcd
 |---|---|
 | `fn+next` tap | input: auto, usb, bt |
 | `fn+prev` tap | output: auto, bt |
-| `fn+next` 2 s | pair phone, open for 120s |
+| `fn+next` 2 s | pair phone, open for 45s |
 | `fn+play` 2 s | pair headset, or bt off |
+| `fn` tap | light saver: leds off, everything else keeps running |
 
 - `SP1 (Bluetooth)`.
-- decoding shares cpu w/ dsp. 2.0 spatial can be dropped if resource lo
+- decoding shares cpu w/ dsp, spatial always stays on
 
 ## install
 

@@ -1,6 +1,7 @@
 #include <assert.h>
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "../fw/src/btn.h"
@@ -9,6 +10,7 @@
 #include "../fw/src/controls.h"
 #include "../fw/src/guard.h"
 #include "../fw/src/line.h"
+#include "../fw/src/visual.h"
 #include "avrcp.h"
 
 static unsigned run_lines(sp1_line_t *line, const char *in, size_t n, char last[sizeof(((sp1_line_t *)0)->text)], unsigned *bad)
@@ -188,11 +190,30 @@ static void test_route(void)
 	}
 	// an unknown remote level counts as full scale: never louder than asked, never short of the reserve
 	assert(sp1_bt_effective_trim_db(-40.0f, false, false, 36, 6.0f) == -40.0f);
-	assert(sp1_bt_effective_trim_db(-40.0f, true, true, 36, 6.0f) == -40.0f);
+	assert(sp1_bt_effective_trim_db(-40.0f, false, true, 36, 6.0f) == -40.0f);
+	assert(sp1_bt_effective_trim_db(-40.0f, true, true, 0xFFU, 6.0f) == -40.0f);
 	assert(sp1_bt_effective_trim_db(-40.0f, true, false, 0xFFU, 6.0f) == -40.0f);
 	assert(sp1_bt_effective_trim_db(3.0f, false, false, 100, 6.0f) == 3.0f);
 	assert(sp1_bt_effective_trim_db(22.0f, true, true, 100, 21.5f) == 21.5f);
 	assert(sp1_bt_effective_trim_db(-30.0f, true, false, 36, 6.0f) == 6.0f);
+	// 76 percent on its way used to cost 14.9 db until the answer came
+	assert(fabsf(sp1_bt_effective_trim_db(-14.9f, true, true, 76, 6.0f) + 0.02f) < 0.001f);
+	// a level that waits or is on the air is the one to count on, unless a hand on the dial was quicker
+	assert(sp1_bt_trim_pct(true, false, 76U, 70U) == 76U && sp1_bt_trim_pct(true, false, 70U, 76U) == 70U);
+	assert(sp1_bt_trim_pct(true, true, 76U, 70U) == 70U && sp1_bt_trim_pct(false, false, 76U, 70U) == 70U);
+	assert(sp1_bt_trim_pct(true, true, 76U, 0xFFU) == 0xFFU);
+	// one key is 3.875 db, no part of it may show up in the trim on the way
+	for (int key = 1; key < 16; ++key) {
+		const float from = (float)key * -3.875f, to = from + 3.875f;
+		const uint8_t last = sp1_bt_pct(from), sent = sp1_bt_pct(to);
+		const float before = sp1_bt_effective_trim_db(from, true, false, last, 0.0f);
+		const float on_way = sp1_bt_effective_trim_db(to, true, true, sp1_bt_trim_pct(true, false, sent, last), 0.0f);
+
+		assert(fabsf(on_way - before) < 0.63f && on_way == sp1_bt_effective_trim_db(to, true, false, sent, 0.0f));
+		assert(sp1_bt_effective_trim_db(to, false, true, sp1_bt_trim_pct(true, false, sent, last), 0.0f) == to);
+	}
+	assert(!sp1_bt_vol_due(50U, 40U, 0U) && !sp1_bt_vol_due(50U, 40U, 59U) && sp1_bt_vol_due(50U, 40U, 60U));
+	assert(sp1_bt_vol_due(0U, 40U, 0U) && sp1_bt_vol_due(50U, 0xFFU, 0U));
 	const float reserves[] = { 0.0f, 3.0f, 6.0f, 18.06f };
 	for (size_t ri = 0; ri < 4; ++ri) {
 		float res = reserves[ri];
@@ -202,6 +223,12 @@ static void test_route(void)
 			int16_t q8 = (int16_t)llroundf(clamped_db * 256.0f);
 			float hw_db = (float)q8 / 256.0f + res;
 			float trim = sp1_bt_effective_trim_db(hw_db, true, false, pct, res);
+			// the answer to a level never steps the trim, without one the level stays at or under what was asked
+			assert(sp1_bt_effective_trim_db(hw_db, true, true, pct, res) == trim);
+			for (unsigned wait = 0; wait < 2; ++wait) {
+				assert(sp1_bt_effective_trim_db(hw_db, false, wait, pct, res) == fminf(hw_db, res));
+				assert(sp1_bt_effective_trim_db(hw_db, true, wait, 0xFFU, res) == fminf(hw_db, res));
+			}
 			float net = -62.0f + (float)pct * 0.62f + trim;
 			float target = (remote_db >= -62.0f) ? hw_db : (res - 62.0f);
 			assert(trim <= res + 0.0001f);
@@ -289,6 +316,12 @@ static void test_bt_cinema(void)
 	assert(sp1_route_vol_db(-25.0f, SP1_OUT_HP, SP1_OUT_BT_TX, true, -3.0f, -20.0f) == -3.0f);
 	assert(sp1_route_vol_db(-25.0f, 0, SP1_OUT_BT_TX, true, 1.0f, -20.0f) == -25.0f);
 	assert(sp1_route_vol_db(-5.0f, SP1_OUT_SPK, SP1_OUT_HP, false, 1.0f, -20.0f) == -5.0f);
+	// headphones found while bt comes back: its level is kept for the headset, and they still start at the cap
+	const float kept = sp1_plug_vol_db(-3.0f, SP1_OUT_BT_TX, -20.0f);
+
+	assert(kept == -3.0f && sp1_route_vol_db(kept, SP1_OUT_BT_TX, SP1_OUT_HP, true, 1.0f, -20.0f) == -20.0f);
+	assert(sp1_route_vol_db(-20.0f, SP1_OUT_HP, SP1_OUT_BT_TX, true, kept, -20.0f) == -3.0f);
+	assert(sp1_plug_vol_db(-3.0f, SP1_OUT_SPK, -20.0f) == -20.0f && sp1_plug_vol_db(-30.0f, 0, -20.0f) == -30.0f);
 }
 
 static void test_phone_input(void)
@@ -300,7 +333,7 @@ static void test_phone_input(void)
 		assert(sp1_input_bt(SP1_IN_AUTO, usb, phone, was) == (usb ? false : phone ? true : was));
 	}
 	// the relay is reported in tenths of a millisecond
-	assert(sp1_phone_delay(SP1_OUT_BT_TX) == 4040U && sp1_phone_delay(SP1_OUT_HP) == 2080U && sp1_phone_delay(SP1_OUT_SPK) == 2080U);
+	assert(sp1_phone_delay(SP1_OUT_BT_TX) == 5040U && sp1_phone_delay(SP1_OUT_HP) == 3080U && sp1_phone_delay(SP1_OUT_SPK) == 3080U);
 	// the first slider position never raises the level, after that steps count
 	assert(sp1_phone_vol_db(-40.0f, 0xFF, 100) == -40.0f);
 	assert(sp1_phone_vol_db(-10.0f, 0xFF, 50) == -31.0f);
@@ -346,10 +379,183 @@ static void test_prefs(void)
 	p.route_ref_spl_db[0] = 120;
 	p.route_ref_spl_db[1] = NAN;
 	p.route_ref_spl_db[2] = 121;
+	assert(!p.atmos_off);
+	p.atmos_off = 1;
 	sp1_prefs_sanitize(&p, sizeof(p));
+	assert(p.atmos_off == 1);
 	assert(p.route_slot[0] == 3 && p.route_slot[1] == 0);
 	assert(!p.route_bypass[0] && !p.route_bypass[1] && !p.route_bypass[2]);
 	assert(p.route_ref_spl_db[0] == 120 && p.route_ref_spl_db[1] == 80 && p.route_ref_spl_db[2] == 80);
+}
+
+// byte 31 was only atmos_off and byte 20 a mode nobody read, both sides of an update can load the other record
+static void test_surround_prefs(void)
+{
+	sp1_prefs_t p;
+
+	for (unsigned usb = 0; usb < 4U; ++usb) {
+		for (unsigned off = 0; off < 2U; ++off) {
+			uint8_t raw[sizeof(p)] = {0};
+
+			memset(&p, 0, sizeof(p));
+			p.version = SP1_PREFS_VERSION;
+			p.usb_mode = usb & 3U;
+			p.vol_q8 = -7 * 256;
+			memcpy(raw, &p, sizeof(p));
+			raw[offsetof(sp1_prefs_t, custom_dist)] = 2U;
+			raw[31] = (uint8_t)off;
+			memcpy(&p, raw, sizeof(p));
+			sp1_prefs_sanitize(&p, sizeof(p));
+			assert(p.surround == (usb ? usb : SP1_SURROUND_DEFAULT) && p.custom_dist == SP1_CUSTOM_DEFAULT);
+			assert(!p.atmos_off && !p.visualizer_off && p.usb_mode == usb && p.vol_q8 == -7 * 256);
+			// from here on every choice stays, and an older image only looks for a one in byte 31
+			p.atmos_off = p.visualizer_off = 1U;
+			p.custom_dist = 0x1BU;
+			const sp1_prefs_t want = p;
+			sp1_prefs_sanitize(&p, sizeof(p));
+			assert(!memcmp(&p, &want, sizeof(p)));
+			memcpy(raw, &p, sizeof(p));
+			assert(raw[31] > 1U && raw[offsetof(sp1_prefs_t, custom_dist)] == 0x1BU);
+		}
+	}
+	for (unsigned slot = 1; slot <= SP1_SURROUND_SLOTS; ++slot) {
+		for (unsigned usb = 0; usb < 4U; ++usb) {
+			memset(&p, 0, sizeof(p));
+			p.version = SP1_PREFS_VERSION;
+			p.surround = slot & 7U;
+			p.usb_mode = usb & 3U;
+			sp1_prefs_t set = p;
+			sp1_prefs_sanitize(&p, sizeof(p));
+			// a slot that cannot play in the stored mode gives way, 2.0 fits all of them
+			assert(p.surround == (!usb || sp1_surround_usb((uint8_t)slot) == usb ? slot : usb));
+			sp1_prefs_set_usb_mode(&set, (uint8_t)usb);
+			assert(set.usb_mode == usb && set.surround == p.surround);
+		}
+	}
+	const uint8_t c = SP1_CUSTOM_DEFAULT;
+	assert(sp1_custom_get(c, SP1_ATMOS_PAIR_FRONT) == SP1_ATMOS_NEAR && sp1_custom_get(c, SP1_ATMOS_PAIR_FC) == SP1_ATMOS_NEAR);
+	assert(sp1_custom_get(c, SP1_ATMOS_PAIR_SIDE) == SP1_ATMOS_MID && sp1_custom_get(c, SP1_ATMOS_PAIR_AUX) == SP1_ATMOS_MID);
+	// fresh and v5 records start the same way
+	memset(&p, 0xA5, sizeof(p));
+	sp1_prefs_sanitize(&p, 0);
+	assert(p.surround == 2U && p.custom_dist == c && !p.visualizer_off && !p.usb_mode);
+	memset(&p, 0xFF, sizeof(p));
+	p.version = 5U;
+	p.usb_mode = 3U;
+	sp1_prefs_sanitize(&p, SP1_PREFS_V5_SIZE);
+	assert(p.surround == 3U && p.custom_dist == c && !p.visualizer_off && !p.atmos_off);
+}
+
+static uint32_t bands_of(sp1_visual_tap_t *t, float hz, float amp, float scale, unsigned ms)
+{
+	uint32_t got = 0;
+
+	for (unsigned at = 0; at < 48U * ms; at += 64U) {
+		float lr[128];
+
+		for (unsigned i = 0; i < 64U; ++i) lr[2 * i] = lr[2 * i + 1] = amp * sinf(6.2831853f * hz * (float)(at + i) / 48000.0f);
+		got = sp1_visual_measure(t, lr, 64U, scale);
+	}
+	return got;
+}
+
+static uint8_t band(uint32_t bands, unsigned i) { return (uint8_t)(bands >> (8U * i)); }
+
+static void test_visual(void)
+{
+	static const float hz[4] = { 60.0f, 400.0f, 1700.0f, 5000.0f };
+
+	// a full-scale tone lands in its own band, one step is three eighths of a db
+	for (unsigned i = 0; i < 4U; ++i) {
+		sp1_visual_tap_t t = {0};
+		const uint32_t loud = bands_of(&t, hz[i], 1.0f, 1.0f, 200U);
+
+		assert(band(loud, i) >= 212U);
+		for (unsigned k = 0; k < 4U; ++k) assert(k == i || band(loud, k) < band(loud, i));
+		// a kick must not reach the treble led
+		if (!i) assert(band(loud, 0) - band(loud, 3) > 60);
+		// the bed scale comes back out, and -40 db is 106 steps
+		t = (sp1_visual_tap_t){0};
+		assert(abs((int)band(bands_of(&t, hz[i], 0.125f, 64.0f, 200U), i) - (int)band(loud, i)) <= 1);
+		t = (sp1_visual_tap_t){0};
+		assert(abs((int)band(loud, i) - 106 - (int)band(bands_of(&t, hz[i], 0.01f, 1.0f, 200U), i)) <= 3);
+	}
+	assert(sp1_visual_level(0.0f) == 0U && sp1_visual_level(1e-6f) >= SP1_VISUAL_SILENT && sp1_visual_level(0.9e-6f) <= SP1_VISUAL_SILENT);
+	assert(sp1_visual_level(100.0f) == 255U && sp1_visual_level(1e-12f) == 0U);
+
+	atomic_uint box = 0;
+	sp1_visual_post(&box, 0x10FF0220U);
+	sp1_visual_post(&box, 0x20010330U);
+	assert(atomic_load(&box) == 0x20FF0330U);
+
+	// silence never lights anything, whatever the clock is
+	sp1_visual_t v = {0};
+	uint8_t out[4], last[4];
+	uint32_t now = UINT32_MAX - 900U;
+	for (unsigned t = 0; t < 2000U; t += 5U, now += 5U) {
+		sp1_visual_step(&v, t & 8U ? 0x5F5F5F5FU : 0U, now, out);
+		assert(!out[0] && !out[1] && !out[2] && !out[3]);
+	}
+	// it is already running, so a beat is at the top in the very first frame, and stays dim
+	sp1_visual_step(&v, 0x000000E0U, now, out);
+	assert(out[0] >= 30U && out[0] <= 36U && !out[1] && !out[2] && !out[3]);
+	// then falls without a step up, and is gone after the decay
+	for (unsigned t = 5; t <= SP1_VISUAL_DECAY_MS + 5U; t += 5U) {
+		memcpy(last, out, sizeof(last));
+		sp1_visual_step(&v, 0U, now + t, out);
+		assert(out[0] <= last[0] && (t > 100U || out[0]));
+	}
+	assert(!out[0]);
+	now += SP1_VISUAL_DECAY_MS + 5U;
+	// a steady rhythm keeps moving at any level above the floor
+	for (unsigned level = 130U; level <= 250U; level += 40U) {
+		uint8_t low = 100U, high = 0U;
+
+		for (unsigned t = 0; t < 8000U; t += 5U) {
+			now += 5U;
+			sp1_visual_step(&v, t % 500U < 60U ? level * 0x01010101U : (level - 34U) * 0x01010101U, now, out);
+			if (t < 5000U) continue;
+			if (out[1] < low) low = out[1];
+			if (out[1] > high) high = out[1];
+		}
+		assert(high >= 30U && high <= 36U && low <= 8U);
+	}
+	// fully dark a second after the sound, for good
+	for (unsigned t = 0; t < 3000U; t += 5U) {
+		now += 5U;
+		sp1_visual_step(&v, 0U, now, out);
+		if (t >= SP1_VISUAL_BLANK_MS) assert(!out[0] && !out[1] && !out[2] && !out[3]);
+	}
+	// after something else had the leds it fades in from dark, old peaks do not count
+	for (unsigned t = 0; t < 1000U; t += 5U) sp1_visual_step(&v, 0xE0E0E0E0U, now += 5U, out);
+	assert(out[2] >= 30U);
+	now += 1500U;
+	sp1_visual_step(&v, 0xFFFFFFFFU, now, out);
+	assert(!out[0] && !out[1] && !out[2] && !out[3]);
+	memcpy(last, out, sizeof(last));
+	for (unsigned t = 5; t <= SP1_VISUAL_FADE_MS; t += 5U) {
+		sp1_visual_step(&v, 0xE0E0E0E0U, now + t, out);
+		assert(out[2] >= last[2] && out[2] <= last[2] + 3U && (t > 100U || out[2] <= 4U));
+		memcpy(last, out, sizeof(last));
+	}
+	assert(out[2] >= 30U);
+	// whichever band is the strongest, it has the bottom led, and no band gets lost
+	for (unsigned pick = 0; pick < 256U; ++pick) {
+		static const uint8_t level[4] = { 0x90U, 0xA8U, 0xB8U, 0xD0U };
+		uint32_t in = 0U, want = 0U, sum = 0U;
+
+		for (unsigned i = 0; i < 4U; ++i) in |= (uint32_t)level[pick >> (2U * i) & 3U] << (8U * i);
+		v = (sp1_visual_t){0};
+		for (unsigned t = 0; t < 1500U; t += 5U) {
+			sp1_visual_step(&v, t % 500U < 60U ? 0xE0E0E0E0U : in, now += 5U, out);
+			assert(out[0] >= out[1] && out[1] >= out[2] && out[2] >= out[3]);
+		}
+		for (unsigned i = 0; i < 4U; ++i) {
+			want += sp1_led_gamma((v.show[i] >> 8) * SP1_VISUAL_CAP / 256U);
+			sum += out[i];
+		}
+		assert(sum == want);
+	}
 }
 
 static void test_bt_leds(void)
@@ -412,6 +618,33 @@ static void test_pairing_leds(void)
 		on = out[0] != 0;
 	}
 	assert(blinks == 3 && !on);
+
+	// a pairing first waits for the controller: one steady dim led, whatever the link says, and then the sweep
+	sp1_bt_led_t led = {0};
+	uint8_t sweep[4];
+
+	assert(!sp1_led_side(&led, CYBT_STATE_OFF, false, false, 5000U, out));
+	for (unsigned k = 0; k < 4; ++k) {
+		const bool phone = k & 1U;
+
+		for (unsigned t = 0; t < 3000; ++t) {
+			assert(sp1_led_side(&led, k & 2U ? CYBT_STATE_BOOTING : CYBT_STATE_OFF, true, phone, 5000U + t, out));
+			assert(out[0] == SP1_LED_HALF_PCT && !out[1] && !out[2] && !out[3]);
+		}
+		unsigned seen = 0;
+		for (unsigned t = 3000; t < 3600; ++t) {
+			assert(sp1_led_side(&led, phone ? CYBT_STATE_IDLE : CYBT_STATE_SCANNING, false, phone, 5000U + t, out));
+			sp1_led_compute_bt_sweep(sweep, phone ? 5000U + t : t - 3000U);
+			assert(!memcmp(out, sweep, sizeof(out)));
+			for (unsigned i = 0; i < 4; ++i) seen |= out[i] == 100U ? 1U << i : 0U;
+		}
+		assert(seen == 15U);
+		// given up or done
+		assert(!sp1_led_side(&led, CYBT_STATE_IDLE, false, false, 9000U, out));
+		assert(!sp1_led_side(&led, CYBT_STATE_OFF, false, false, 9001U, out));
+	}
+	// booting alone shows nothing
+	assert(!sp1_led_side(&led, CYBT_STATE_BOOTING, false, false, 9002U, out));
 }
 
 static void test_side_chords(void)
@@ -462,6 +695,217 @@ static void test_side_chords(void)
 	assert(stable(&st, 0, next, true, 1700) == SP1_BTN_SCRUB_END && stable(&st, 0, 0, true, 1800) == SP1_BTN_INPUT);
 }
 
+// function alone and short is the light saver, anything else that involves it is not
+static void test_saver_tap(void)
+{
+	const int16_t face[] = { 241, 455, 819, 1365, 2048 }, side[] = { 450, 850, 1380, 1930 };
+	sp1_btn_state_t st;
+
+	assert(SP1_BTN_SAVER == 1U << 23);
+	for (uint32_t step = 5U; step <= 20U; step += 15U) {
+		for (uint32_t hold = step; hold < 900U; hold += step) {
+			uint32_t seen = 0U, t = UINT32_MAX - 400U;
+			unsigned taps = 0U;
+
+			sp1_btn_init(&st);
+			assert(!stable(&st, 0, 0, false, t - 50U));
+			for (uint32_t end = t + hold; t != end; t += step) seen |= sp1_btn_step(&st, 0, 0, true, t);
+			for (unsigned i = 0U; i < 200U; ++i, t += step) {
+				const uint32_t ev = sp1_btn_step(&st, 0, 0, false, t);
+
+				seen |= ev;
+				taps += (ev & SP1_BTN_SAVER) != 0U;
+			}
+			assert(taps == (hold >= SP1_FN_TAP_MIN_MS && hold < SP1_FN_SOLO_MS));
+			// past 550 ms it is fast forward alone, and never both
+			assert(!(seen & ~(uint32_t)(SP1_BTN_SAVER | SP1_BTN_FF | SP1_BTN_SCRUB_END)));
+			assert(!(seen & SP1_BTN_FF) == (hold - step < SP1_FN_SOLO_MS));
+		}
+	}
+	// a release nobody looked at in time is neither
+	sp1_btn_init(&st);
+	assert(!stable(&st, 0, 0, false, 0) && !stable(&st, 0, 0, true, 100) && !stable(&st, 0, 0, false, 700));
+	// contacts that bounce at both ends count once
+	unsigned taps = 0U;
+
+	for (uint32_t t = 1000U; t < 1400U; t += 5U) {
+		const bool fn = t >= 1010U && t < 1160U ? t != 1015U : t == 1165U || t == 1170U;
+
+		taps += (sp1_btn_step(&st, 0, 0, fn, t) & SP1_BTN_SAVER) != 0U;
+	}
+	assert(taps == 1U);
+	// every other key, before function, during it or still down after it, for one sample or many
+	for (unsigned k = 0U; k < 9U; ++k) {
+		for (unsigned order = 0U; order < 4U; ++order) {
+			for (unsigned len = 1U; len <= 20U; ++len) {
+				const int16_t l1 = k < 5U ? face[k] : 0, l2 = k < 5U ? 0 : side[k - 5U];
+				const unsigned from = order == 0U ? 5U : order == 1U ? 12U : order == 2U ? 15U : 10U;
+				uint32_t t = 0U;
+
+				sp1_btn_init(&st);
+				assert(!stable(&st, 0, 0, false, t));
+				for (unsigned i = 0U; i < 60U; ++i) {
+					const bool key = i >= from && i < from + len, fn = i >= 10U && i < 25U;
+
+					// a key that was let go before function went down has no part in it
+					if (order == 0U && len <= 5U) break;
+					assert(!(sp1_btn_step(&st, key ? l1 : 0, key ? l2 : 0, fn, t += 10U) & SP1_BTN_SAVER));
+				}
+			}
+		}
+	}
+	// after all that a plain tap works again
+	assert(!stable(&st, 0, 0, false, 9000) && !stable(&st, 0, 0, true, 9100) && stable(&st, 0, 0, false, 9200) == SP1_BTN_SAVER);
+}
+
+static uint8_t spatial_led(sp1_spatial_mode_t mode)
+{
+	uint8_t top[4];
+
+	sp1_led_compute_top(top, SP1_TOP_STEADY, sp1_spatial_level(mode), false, true, false, 0, 0, 0);
+	return top[0];
+}
+
+static void test_spatial_tap(void)
+{
+	const sp1_spatial_mode_t want[] = {SP1_SPATIAL_APPLE, SP1_SPATIAL_DOLBY, SP1_SPATIAL_OFF, SP1_SPATIAL_APPLE};
+	const uint8_t duty[] = {32, 100, 0, 32};
+
+	assert(spatial_led(SP1_SPATIAL_CROSSFEED) == 32);
+	assert(sp1_spatial_next(SP1_SPATIAL_CROSSFEED) == SP1_SPATIAL_OFF);
+	for (unsigned t = 0; t < SP1_ATMOS_TARGET_COUNT; ++t) {
+		sp1_prefs_t p = { .atmos_target = (uint8_t)t };
+
+		for (unsigned i = 0; i < 4; ++i) {
+			sp1_prefs_set_spatial(&p, sp1_spatial_next((sp1_spatial_mode_t)p.spatial_mode));
+			assert(p.spatial_mode == want[i] && spatial_led(want[i]) == duty[i]);
+		}
+	}
+}
+
+static sp1_spatial_mode_t bed_choice(const sp1_prefs_t *p)
+{
+	return sp1_bed_spatial(p->atmos_off ? SP1_ATMOS_OFF : SP1_ATMOS_MID, (sp1_atmos_target_t)p->atmos_target);
+}
+
+// 2.0 and the beds hold one choice, a bed plays dolby where 2.0 has nothing it could follow
+static void test_spatial_shared(void)
+{
+	for (unsigned start = 0; start <= SP1_SPATIAL_DOLBY; ++start) {
+		for (unsigned m = 0; m <= SP1_SPATIAL_DOLBY; ++m) {
+			sp1_prefs_t p = { .version = SP1_PREFS_VERSION, .surround = 1U };
+
+			sp1_prefs_set_spatial(&p, (sp1_spatial_mode_t)start);
+			sp1_prefs_set_spatial(&p, (sp1_spatial_mode_t)m);
+			assert(p.spatial_mode == m && bed_choice(&p) == (m == SP1_SPATIAL_APPLE ? SP1_SPATIAL_APPLE : SP1_SPATIAL_DOLBY));
+			sp1_prefs_sanitize(&p, sizeof(p));
+			assert(p.spatial_mode == m && !p.atmos_off);
+			// a bed off by hand is remembered next to it
+			p.atmos_off = 1U;
+			sp1_prefs_set_spatial(&p, (sp1_spatial_mode_t)m);
+			assert(bed_choice(&p) == SP1_SPATIAL_OFF && p.spatial_mode == m);
+		}
+		for (unsigned t = 0; t < SP1_ATMOS_TARGET_COUNT; ++t) {
+			sp1_prefs_t p = {0};
+			const bool apple = t == SP1_ATMOS_TARGET_APPLE;
+
+			sp1_prefs_set_spatial(&p, (sp1_spatial_mode_t)start);
+			sp1_prefs_set_target(&p, (sp1_atmos_target_t)t);
+			assert(p.atmos_target == t);
+			assert(p.spatial_mode == (apple ? SP1_SPATIAL_APPLE : start == SP1_SPATIAL_APPLE ? SP1_SPATIAL_DOLBY : start));
+		}
+	}
+}
+
+static int16_t fader_raw(float u) { return (int16_t)(SP1_FADER_RAW_MIN + u * (SP1_FADER_RAW_MAX - SP1_FADER_RAW_MIN)); }
+
+// counts events while the slider settles at u
+static void slide(sp1_fader_t *f, float u, bool live, unsigned *moved, unsigned *locked)
+{
+	*moved = *locked = 0U;
+	for (unsigned i = 0; i < 40; ++i) {
+		float v = -1.0f;
+		const sp1_fader_evt_t e = sp1_fader_poll(f, fader_raw(u), live, &v);
+
+		*moved += e == SP1_FADER_MOVED;
+		*locked += e == SP1_FADER_LOCKED;
+		if (e == SP1_FADER_MOVED) assert(v == f->val);
+	}
+}
+
+static void test_tone_faders(void)
+{
+	sp1_fader_t f[4] = {0};
+	unsigned moved, locked;
+
+	for (uint8_t i = 0; i < 4; ++i) {
+		assert(sp1_fader_live(i, true) && sp1_fader_live(i, false) == (i == 0U));
+		slide(&f[i], 0.5f, true, &moved, &locked);
+		assert(!moved && !locked);
+		slide(&f[i], 0.7f, true, &moved, &locked);
+		assert(moved && !locked);
+	}
+	// tone off locks f2..f4 only
+	for (uint8_t i = 0; i < 4; ++i) {
+		slide(&f[i], 0.3f, sp1_fader_live(i, false), &moved, &locked);
+		assert(i ? !moved && locked : moved && !locked);
+	}
+	// tone back on: a 2.5% nudge moves f1 at once, f2..f4 wait for 4%
+	sp1_fader_park_tone(f);
+	for (uint8_t i = 0; i < 4; ++i) {
+		slide(&f[i], f[i].val + 0.025f, sp1_fader_live(i, true), &moved, &locked);
+		assert(!locked && (moved != 0U) == (i == 0U));
+		slide(&f[i], f[i].anchor + 0.08f, sp1_fader_live(i, true), &moved, &locked);
+		assert(i == 0U || moved);
+	}
+}
+
+// a first sample that is far off must not take the fader over, wherever it really stands
+static void test_fader_glitch(void)
+{
+	for (unsigned at = 0; at < 3U; ++at) {
+		for (int bad = 0; bad <= 4095; bad += 455) {
+			sp1_fader_t f = {0};
+			float v = -1.0f;
+
+			for (unsigned i = 0; i < 200U; ++i) {
+				assert(sp1_fader_poll(&f, i == at ? (int16_t)bad : 2000, true, &v) == SP1_FADER_IDLE);
+			}
+			assert(!f.caught && fabsf(f.anchor - sp1_fader_norm(2000)) < 1e-4f);
+		}
+	}
+}
+
+// the ends snap, the travel to pick a fader up does not
+static void test_fader_ends(void)
+{
+	static const struct { float from, to; bool caught; } way[] = {
+		{ 0.039f, 0.042f, false }, { 0.039f, 0.081f, true }, { 0.0f, 0.038f, false }, { 0.0f, 0.045f, true },
+		{ 0.961f, 0.958f, false }, { 0.961f, 0.919f, true }, { 1.0f, 0.962f, false }, { 1.0f, 0.955f, true },
+		{ 0.5f, 0.538f, false }, { 0.5f, 0.543f, true }, { 0.081f, 0.03f, true }, { 0.919f, 0.97f, true },
+	};
+
+	for (unsigned i = 0; i < sizeof(way) / sizeof(way[0]); ++i) {
+		// at boot, and after the tone faders were off
+		for (unsigned parked = 0; parked < 2; ++parked) {
+			sp1_fader_t f[4] = {0};
+			unsigned moved, locked;
+
+			slide(&f[1], parked ? 0.5f : way[i].from, true, &moved, &locked);
+			if (parked) {
+				slide(&f[1], way[i].from, false, &moved, &locked);
+				assert(!moved);
+				sp1_fader_park_tone(f);
+			}
+			slide(&f[1], way[i].to, true, &moved, &locked);
+			assert((moved != 0U) == way[i].caught && !locked && f[1].caught == way[i].caught);
+			if (way[i].to < SP1_FADER_SNAP_LO) assert(f[1].val == 0.0f);
+			else if (way[i].to > SP1_FADER_SNAP_HI) assert(f[1].val == 1.0f);
+			else if (moved) assert(fabsf(f[1].val - way[i].to) < SP1_FADER_DEADBAND);
+		}
+	}
+}
+
 static void test_mailbox(void)
 {
 	sp1_mailbox_t m = { .write = 1, .read = 2 };
@@ -492,7 +936,15 @@ int main(void)
 	test_bt_leds();
 	test_pairing_leds();
 	test_side_chords();
+	test_saver_tap();
 	test_mailbox();
+	test_spatial_tap();
+	test_spatial_shared();
+	test_surround_prefs();
+	test_visual();
+	test_tone_faders();
+	test_fader_glitch();
+	test_fader_ends();
 	// ratiometric 12-bit ladder decode bounds (full scale 4096)
 	assert(sp1_btn_decode_l1(-5) == SP1_L1_NONE);
 	assert(sp1_btn_decode_l1(0) == SP1_L1_NONE);
@@ -774,6 +1226,17 @@ int main(void)
 	assert(sp1_cc_pop(&cc) == 0);
 	for (unsigned i = 0; i < 4; ++i) {
 		assert(cybt_scrub_opcode(i < 2, !(i & 1)) == 0x1106 + i);
+	}
+
+	assert(SP1_CC_VOL_UP == 0x20U && SP1_CC_VOL_DOWN == 0x40U);
+	for (int was = 0; was <= 100; ++was) {
+		for (int pct = 0; pct <= 100; ++pct) {
+			const int step = pct - was, size = step < 0 ? -step : step;
+			const int taps = sp1_dial_taps((uint8_t)was, (uint8_t)pct);
+
+			assert((taps < 0 ? -taps : taps) == (size <= 3 ? 0 : size < 9 ? 1 : 2));
+			assert(!taps || (taps > 0) == (step > 0));
+		}
 	}
 
 	sp1_fader_t fd = { 0 };

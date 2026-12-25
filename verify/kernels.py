@@ -18,7 +18,9 @@ from unicorn.arm_const import (
 
 ROOT = Path(__file__).resolve().parent.parent
 SRAM, SRAM_SIZE, ALIAS = 0x20000000, 0x40000, 0x00800000
-STOP, STACK, HEAP = 0xF0000, 0x2003FF00, 0x20020000
+STOP, STACK = 0xF0000, 0x2003FF00
+# past the end of the real ram, so inputs never land on firmware variables
+HEAP, HEAP_SIZE = 0x20040000, 0x20000
 POS, NEG = 8388607, -8388608
 # enum usbd_msg_type
 RESUME, SUSPEND, RESET, CONFIGURATION = 2, 3, 4, 5
@@ -114,7 +116,7 @@ class Target:
     def __init__(self, path):
         self.uc = Uc(UC_ARCH_ARM, UC_MODE_THUMB | UC_MODE_MCLASS)
         self.uc.ctl_set_cpu_model(UC_CPU_ARM_CORTEX_M4)
-        for base, size in ((0, 0x100000), (SRAM, SRAM_SIZE), (ALIAS, SRAM_SIZE)):
+        for base, size in ((0, 0x100000), (SRAM, SRAM_SIZE), (ALIAS, SRAM_SIZE), (HEAP, HEAP_SIZE)):
             self.uc.mem_map(base, size)
         self.sym = {}
         with open(path, 'rb') as f:
@@ -144,7 +146,7 @@ class Target:
         data = bytes(data)
         at = self.heap
         self.heap += (len(data) + 15) & ~15
-        assert self.heap < STACK - 0x4000, 'scratch memory is full'
+        assert self.heap <= HEAP + HEAP_SIZE, 'scratch memory is full'
         self.uc.mem_write(at, data)
         return at
 

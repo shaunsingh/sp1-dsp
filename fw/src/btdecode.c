@@ -8,6 +8,7 @@
 
 #include "a2dpsbc.h"
 #include "btv2.h"
+#include "hot.h"
 #include "sbc.h"
 #if defined(CONFIG_SP1_BT_AAC)
 #include "aacdec.h"
@@ -16,10 +17,7 @@
 
 #define SP1_BT_SAMPLE_MS 5U
 #define SP1_BT_TICK_MS   250U
-#define SP1_BT_LATE_MS   100U
-// a fifth of the time the audio thread leaves is a tenth of the processor, main needs that much
 #define SP1_BT_REST_MS   1000U
-#define SP1_BT_REST_PCT  20U
 #define SP1_AAC_ARENA    20896U
 #define SP1_AAC_FRAMES   1024U
 
@@ -37,13 +35,12 @@ static a2dpsbc_state_t g_unpack;
 static uint8_t g_codec;              // what the arena holds
 static uint16_t g_sbc_frames;        // of the fragmented frame in flight
 static volatile bool g_on, g_reset;
-// codecs that need the time of the 2.0 room, one bit each
-static volatile uint8_t g_heavy;
-static uint32_t g_sample_ms, g_tick_ms, g_low_ms;
+static uint32_t g_sample_ms, g_tick_ms;
 static uint32_t g_rest_us, g_rest_ms;
 static uint8_t g_rest_pct;
-static bool g_settled;
 static sp1_btdiag_t g_diag;
+static uint32_t g_packet_ms, g_work_ms;
+static bool g_arrived, g_worked;     // whether the times above belong to the running stream
 
 static void note_bad(sp1_btbad_t *bad, int err, const uint8_t *p, size_t n, size_t len)
 {
@@ -78,6 +75,27 @@ static aac_cfg_t aac_header(sp1_btrec_t *rec, const uint8_t *p)
 	return next;
 }
 
+static SP1_RAMTEXT bool aac_unit(sp1_btstream_t *s, const latm_cfg_t *cfg, unsigned char *in, int left)
+{
+	AACFrameInfo info = { .nChans = cfg->channels, .sampRateCore = (int)cfg->sample_rate_hz,
+			      .profile = AAC_PROFILE_LC };
+	int err = AACSetRawBlockParams(g_aac, 0, &info);
+
+	if (!err) err = AACDecode(g_aac, &in, &left, g_pcm);
+	if (err) {
+		g_diag.aac_err = (int16_t)err;
+		(void)AACFlushCodec(g_aac);
+		return false;
+	}
+	AACGetLastFrameInfo(g_aac, &info);
+	if (info.outputSamps != info.nChans * (int)SP1_AAC_FRAMES) {
+		g_diag.aac_err = 1;
+		return false;
+	}
+	sp1_bt_pcm(s, g_pcm, SP1_AAC_FRAMES, (unsigned)info.nChans);
+	return true;
+}
+
 static void aac_decode(sp1_btstream_t *s, const sp1_btrec_t *rec, const uint8_t *payload)
 {
 	latm_out_t out;
@@ -94,25 +112,7 @@ static void aac_decode(sp1_btstream_t *s, const sp1_btrec_t *rec, const uint8_t 
 		return;
 	}
 	for (unsigned i = 0; i < out.subframe_count; ++i) {
-		AACFrameInfo info = { .nChans = out.cfg.channels, .sampRateCore = (int)out.cfg.sample_rate_hz,
-				      .profile = AAC_PROFILE_LC };
-		unsigned char *in = g_units + out.subframes[i].off;
-		int left = out.subframes[i].len;
-
-		int err = AACSetRawBlockParams(g_aac, 0, &info);
-
-		if (!err) err = AACDecode(g_aac, &in, &left, g_pcm);
-		if (err) {
-			g_diag.aac_err = (int16_t)err;
-			(void)AACFlushCodec(g_aac);
-			return;
-		}
-		AACGetLastFrameInfo(g_aac, &info);
-		if (info.outputSamps != info.nChans * (int)SP1_AAC_FRAMES) {
-			g_diag.aac_err = 1;
-			return;
-		}
-		sp1_bt_pcm(s, g_pcm, SP1_AAC_FRAMES, (unsigned)info.nChans);
+		if (!SP1_ICODE(aac_unit)(s, &out.cfg, g_units + out.subframes[i].off, out.subframes[i].len)) return;
 	}
 }
 #endif
@@ -175,12 +175,19 @@ static void restart(void)
 	sp1_bt_flush(&g_bt);
 	g_codec = 0U;
 	g_sbc_frames = 0U;
+	g_arrived = g_worked = false;
+	g_diag.stall_ms = g_diag.loop_ms = 0U;
 #if defined(CONFIG_SP1_BT_AAC)
 	g_aac_cfg = (aac_cfg_t){ .units = 1U };
 #endif
 }
 
-void sp1_btdecode_packet(const uint8_t *frame, size_t n)
+static void note_wait(uint32_t *most, uint32_t from, uint32_t now_ms)
+{
+	if (now_ms - from > *most) *most = now_ms - from;
+}
+
+void sp1_btdecode_packet(const uint8_t *frame, size_t n, uint32_t now_ms)
 {
 	btv2_hdr_t h;
 
@@ -202,6 +209,9 @@ void sp1_btdecode_packet(const uint8_t *frame, size_t n)
 	}
 #endif
 	if (h.flags & BTV2_FLAG_START) restart();
+	if (g_arrived) note_wait(&g_diag.stall_ms, g_packet_ms, now_ms);
+	g_packet_ms = now_ms;
+	g_arrived = true;
 	const uint8_t *payload = frame + BTV2_HDR_LEN;
 #if defined(CONFIG_SP1_BT_AAC)
 	aac_cfg_t next = g_aac_cfg;
@@ -219,22 +229,13 @@ void sp1_btdecode_packet(const uint8_t *frame, size_t n)
 #endif
 }
 
-static void mark_heavy(void) { g_heavy |= (uint8_t)(1U << (g_bt.rec.codec & 7U)); }
-
-// the first second still fills the queue
 static void measure_rest(uint32_t now_ms)
 {
 	const uint32_t span = now_ms - g_rest_ms;
 
 	if (!span) return;
 	if (g_bt.play && span < SP1_BT_REST_MS) return;
-	if (!g_bt.play) {
-		g_settled = false;
-	} else {
-		g_rest_pct = (uint8_t)(g_rest_us / (span * 10U));
-		if (g_settled && g_rest_pct < SP1_BT_REST_PCT) mark_heavy();
-		g_settled = true;
-	}
+	if (g_bt.play) g_rest_pct = (uint8_t)(g_rest_us / (span * 10U));
 	g_rest_ms = now_ms;
 	g_rest_us = 0U;
 }
@@ -247,13 +248,14 @@ bool sp1_btdecode_work(uint32_t now_ms)
 		restart();
 		g_reset = false;
 	}
+	// a wait long enough to end the sound still counts
+	if (g_worked) note_wait(&g_diag.loop_ms, g_work_ms, now_ms);
+	g_work_ms = now_ms;
+	g_worked = g_bt.play;
 	if (now_ms - g_sample_ms >= SP1_BT_SAMPLE_MS) {
 		g_sample_ms = now_ms;
 		sp1_bt_sample(&g_bt);
 	}
-	// a late burst from the radio also finds the queue low, but only until it is decoded
-	if (!sp1_bt_late(&g_bt)) g_low_ms = now_ms;
-	else if (now_ms - g_low_ms >= SP1_BT_LATE_MS) mark_heavy();
 	measure_rest(now_ms);
 	if (now_ms - g_tick_ms >= SP1_BT_TICK_MS) {
 		g_tick_ms = now_ms;
@@ -266,7 +268,6 @@ void sp1_btdecode_reset(void)
 {
 	if (!g_bt.fifo.capacity) sp1_btstream_init(&g_bt);
 	restart();
-	g_heavy = 0U;
 }
 
 void sp1_btdecode_select(bool on)
@@ -275,13 +276,6 @@ void sp1_btdecode_select(bool on)
 	g_reset = true;
 	g_on = on;
 }
-
-bool sp1_btdecode_heavy(void)
-{
-	return g_heavy >> (g_bt.rec.codec & 7U) & 1U;
-}
-
-void sp1_btdecode_retry(void) { g_heavy = 0U; }
 
 bool sp1_btdecode_full(bool was) { return g_bt.jitter.used >= (was ? SP1_BT_XON : SP1_BT_XOFF); }
 
@@ -320,6 +314,9 @@ void sp1_btdecode_diag(sp1_btdiag_t *out)
 	*out = g_diag;
 	out->overflows = g_bt.count.overflows;
 	out->gaps = g_bt.count.gaps;
+	out->concealed = g_bt.count.concealed;
+	out->late = g_bt.count.late;
+	out->trim = g_bt.count.trim;
 	out->undecoded = g_bt.count.losses >= g_bt.count.gaps ? g_bt.count.losses - g_bt.count.gaps : 0U;
 	SP1_BT_UNLOCK(key);
 }

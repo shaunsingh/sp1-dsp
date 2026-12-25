@@ -240,7 +240,7 @@ static int test_impulse_bounded_and_decays(void)
     }
     printf("  Impulse decay: early=%.4f, late(1.6s)=%.6e\n", peak_early, peak_late);
     CHECK(peak_early > 0.1f, "impulse produced no significant output");
-    CHECK(peak_late < 1.0e-3f, "FDN tail did not decay properly");
+    CHECK(peak_late < 1.0e-3f, "room did not decay properly");
     g_passed++;
     return 0;
 }

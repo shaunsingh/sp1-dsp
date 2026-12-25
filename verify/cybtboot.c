@@ -18,9 +18,9 @@ static uint32_t chip_baud, host_baud, asleep;
 static unsigned resets, sends, writes, bauds, delays;
 static uint16_t last_op;
 static cybt_boot_diag diag;
-static bool in_reset_state, launched, waiting, fast;
+static bool in_reset_state, launched, waiting, fast, keep_rate, no_reset;
 
-static enum { NONE, DEAF, SLOW_START, BAUD_IGNORED, BAD_STATUS, WRONG_OP, LOST_REPLY, CUT_REPLY, OLD_BANNER, NO_BANNER,
+static enum { NONE, DEAF, SLOW_START, NO_FAST, BAD_STATUS, WRONG_OP, LOST_REPLY, CUT_REPLY, OLD_BANNER, NO_BANNER,
               SPLIT_NOISE, MINI_SILENT, EARLY_FRAMES, BABBLE, SEND_FAILS, PORT_FAILS, CANCELLED, MINI_LATE, MINI_REFUSED,
               MINI_TWICE, MINI_NOISE, SLOW_REPLY, STRAY, SHORT_BANNER, HOLED_BANNER, HOLED_THEN_GOOD,
               TAIL_BANNER, NO_FEATURES, BLE_BANNER, LATE_REPLY, EDGE_REPLY, LATE_BANNER } fault;
@@ -54,10 +54,13 @@ static int reset(void)
 {
 	++resets;
 	last_op = 0;
-	chip_baud = CYBT_BOOT_BAUD;
+	// the port is ready at the rate of this load before reset ends
+	assert(bauds == 1 && host_baud == (fast ? CYBT_BOOT_FAST_BAUD : CYBT_BOOT_BAUD));
+	// only a reset makes the rom look for a rate again
+	if (!no_reset) chip_baud = 0;
 	in_reset_state = true;
 	launched = false;
-	asleep = fault == SLOW_START ? 3 : 0;
+	asleep = fault == SLOW_START ? fault_at : 0;
 	out_rd = out_wr;
 	now += 40;
 	return 0;
@@ -71,7 +74,7 @@ static void talk(void)
 	uint8_t frame[sizeof(version)];
 	size_t n = sizeof(frame);
 
-	chip_baud = CYBT_FAST_BAUD;
+	chip_baud = CYBT_RUN_BAUD;
 	memcpy(frame, version, n);
 	if (fault == OLD_BANNER) frame[5] = 1;
 	if (fault == SHORT_BANNER) n -= fault_at;
@@ -105,7 +108,7 @@ static int baud(uint32_t b)
 {
 	host_baud = b;
 	out_rd = replied = out_wr;
-	if (b == CYBT_FAST_BAUD) now += 30;
+	if (b == CYBT_RUN_BAUD) now += 30;
 	if (++bauds == fault_at && fault == PORT_FAILS) return -1;
 	if (launched) talk();
 	return 0;
@@ -125,11 +128,17 @@ static int tx(const uint8_t *p, size_t n)
 	++sends;
 	sent_at = now;
 	if (sends == fault_at && fault == SEND_FAILS) return -1;
-	if (fault == DEAF || chip_baud != host_baud) return 0;
+	if (fault == DEAF || (fault == NO_FAST && host_baud == CYBT_BOOT_FAST_BAUD)) return 0;
 	if (asleep) {
 		--asleep;
 		return 0;
 	}
+	// the first command after a reset sets the rate
+	if (!chip_baud) {
+		assert(btv2_rd_le16(p + 1) == 0x0c03);
+		chip_baud = host_baud;
+	}
+	if (chip_baud != host_baud) return 0;
 	const uint16_t op = btv2_rd_le16(p + 1), was = last_op;
 
 	last_op = op;
@@ -163,13 +172,8 @@ static int tx(const uint8_t *p, size_t n)
 		assert(was == 0 || was == 0x0c03);
 		done(op, 0);
 		break;
-	case 0xfc18:
-		assert(fast && was == 0x0c03 && p[3] == 6 && !p[4] && !p[5]);
-		done(op, 0);
-		if (fault != BAUD_IGNORED) chip_baud = btv2_rd_le32(p + 6);
-		break;
 	case 0xfc2e:
-		assert(!p[3] && was == (fast ? 0xfc18 : 0x0c03));
+		assert(!p[3] && was == 0x0c03);
 		if (fault == MINI_SILENT) break;
 		if (fault == MINI_NOISE) {
 			answer("\x00\xff\x13", 3);
@@ -197,7 +201,6 @@ static int tx(const uint8_t *p, size_t n)
 		launched = true;
 		done(op, 0);
 		replied = out_wr;
-		if (fast) talk();
 		break;
 	default:
 		fprintf(stderr, "command outside the allowed set\n");
@@ -252,7 +255,7 @@ static cybt_boot_err run(int f, unsigned at, const uint8_t *store, size_t n)
 	lag = 1;
 	waiting = false;
 	last_op = 0;
-	chip_baud = host_baud = 0;
+	if (!keep_rate) chip_baud = host_baud = 0;
 	launched = false;
 	in_reset_state = false;
 	memset(sram, 0xa5, sizeof(sram));
@@ -312,8 +315,8 @@ static void expect(int step, uint32_t rate, unsigned rec, uint16_t op, int statu
 
 static void check(uint8_t *store, size_t n, bool quick, const char *name)
 {
-	const uint32_t rate = quick ? CYBT_FAST_BAUD : CYBT_BOOT_BAUD;
-	const unsigned mini = quick ? 3 : 2, first = mini + 1;
+	const uint32_t rate = quick ? CYBT_BOOT_FAST_BAUD : CYBT_BOOT_BAUD;
+	const unsigned mini = 2, first = mini + 1, tries = quick ? 2 : 6;
 	uint8_t old[CYBT_BOOT_RX_CAP];
 
 	fast = quick;
@@ -321,34 +324,33 @@ static void check(uint8_t *store, size_t n, bool quick, const char *name)
 	assert(run(NONE, 0, store, n) == CYBT_BOOT_OK);
 	const unsigned total = sends, last = total - first;
 
-	assert(resets == 1 && bauds == 2 && host_baud == CYBT_FAST_BAUD && launched && writes == last);
+	assert(resets == 1 && bauds == 2 && host_baud == CYBT_RUN_BAUD && launched && writes == last);
+	assert(diag.load_baud == rate);
 	assert(handed_over() && loaded());
-	expect(CYBT_STEP_DONE, CYBT_FAST_BAUD, last, SP1_EVT_MISC_VERSION, 0, version, CYBT_BOOT_RX_CAP);
+	expect(CYBT_STEP_DONE, CYBT_RUN_BAUD, last, SP1_EVT_MISC_VERSION, 0, version, CYBT_BOOT_RX_CAP);
 	fault = NONE;
-	delays = 0;
+	delays = bauds = 0;
 	assert(cybt_boot(&link, store, n, fast, NULL) == CYBT_BOOT_OK);
-	assert(run(SLOW_START, 0, store, n) == CYBT_BOOT_OK && sends == total + 3);
+	assert(run(SLOW_START, tries - 1, store, n) == CYBT_BOOT_OK && sends == total + tries - 1);
 	assert(run(SPLIT_NOISE, 0, store, n) == CYBT_BOOT_OK && run(MINI_SILENT, 0, store, n) == CYBT_BOOT_OK && sends == total);
 	assert(run(EARLY_FRAMES, 0, store, n) == CYBT_BOOT_OK && handed_over() && diag.rx[0] == 0 && diag.rx[5] == 5);
-	assert(run(DEAF, 0, store, n) == CYBT_BOOT_SILENT && sends == 6);
-	expect(CYBT_STEP_RESET, CYBT_BOOT_BAUD, 0, 0x0c03, -1, "", 0);
+	assert(run(DEAF, 0, store, n) == CYBT_BOOT_SILENT && sends == tries);
+	// reset and all, a quick try that hears nothing is over well within half a second
+	assert(!quick || now - (0u - 100u) == 340);
+	expect(CYBT_STEP_RESET, rate, 0, 0x0c03, -1, "", 0);
 	assert(run(PORT_FAILS, 1, store, n) == CYBT_BOOT_SILENT && !resets && !sends);
-	expect(CYBT_STEP_RESET, CYBT_BOOT_BAUD, 0, 0, -3, "", 0);
-	// the second change of rate comes before the download or after the launch
-	assert(run(PORT_FAILS, 2, store, n) == CYBT_BOOT_RATE && launched == !quick);
-	assert(diag.step == CYBT_STEP_BAUD && diag.baud == CYBT_FAST_BAUD && diag.status == -3);
+	expect(CYBT_STEP_RESET, rate, 0, 0, -3, "", 0);
+	// the only other change comes after the launch
+	assert(run(PORT_FAILS, 2, store, n) == CYBT_BOOT_RATE && launched);
+	assert(diag.step == CYBT_STEP_BAUD && diag.baud == CYBT_RUN_BAUD && diag.status == -3);
 	assert(run(CANCELLED, 0, store, n) == CYBT_BOOT_MINI && !writes);
 	expect(CYBT_STEP_MINI, rate, 0, 0xfc2e, -3, "\x04\x0e\x04\x01\x2e\xfc\x00", 7);
-	if (quick) {
-		assert(run(BAUD_IGNORED, 0, store, n) == CYBT_BOOT_RECORD && !writes);
-		expect(CYBT_STEP_WRITE, rate, 0, CYBT_WRITE, -1, "", 0);
-	}
 	assert(run(OLD_BANNER, 0, store, n) == CYBT_BOOT_BANNER && now - banner_at == 2500);
 	memcpy(old, version, sizeof(old));
 	old[5] = 1;
-	expect(CYBT_STEP_BANNER, CYBT_FAST_BAUD, last, SP1_EVT_MISC_VERSION, -2, old, sizeof(old));
+	expect(CYBT_STEP_BANNER, CYBT_RUN_BAUD, last, SP1_EVT_MISC_VERSION, -2, old, sizeof(old));
 	assert(run(NO_BANNER, 0, store, n) == CYBT_BOOT_BANNER && now - banner_at == 2500);
-	expect(CYBT_STEP_BANNER, CYBT_FAST_BAUD, last, SP1_EVT_MISC_VERSION, -1, "", 0);
+	expect(CYBT_STEP_BANNER, CYBT_RUN_BAUD, last, SP1_EVT_MISC_VERSION, -1, "", 0);
 	// endless bytes end at the count when they are quick and at the deadline when they are slow
 	assert(run(BABBLE, 0, store, n) == CYBT_BOOT_BANNER && now == banner_at && diag.rx_len == CYBT_BOOT_RX_CAP);
 	assert(run(BABBLE, 7, store, n) == CYBT_BOOT_BANNER && now - banner_at == 2500 && diag.status == -2);
@@ -358,7 +360,7 @@ static void check(uint8_t *store, size_t n, bool quick, const char *name)
 
 	// a version frame that lost bytes is no banner, even when device started fills it up
 	for (unsigned i = 1; i <= 43; ++i) assert(run(SHORT_BANNER, i, store, n) == CYBT_BOOT_BANNER && now - banner_at == 2500);
-	expect(CYBT_STEP_BANNER, CYBT_FAST_BAUD, last, SP1_EVT_MISC_VERSION, -2, "\x19\x02\xff\x2b\x00\x19\x05\x00\x01\x00\x00", 11);
+	expect(CYBT_STEP_BANNER, CYBT_RUN_BAUD, last, SP1_EVT_MISC_VERSION, -2, "\x19\x02\xff\x2b\x00\x19\x05\x00\x01\x00\x00", 11);
 	for (unsigned i = 0; i < 48; ++i) {
 		assert(run(HOLED_BANNER, i, store, n) == CYBT_BOOT_BANNER && diag.status == -2);
 		assert(run(HOLED_THEN_GOOD, i, store, n) == CYBT_BOOT_OK && handed_over());
@@ -374,7 +376,6 @@ static void check(uint8_t *store, size_t n, bool quick, const char *name)
 
 	// a last byte after the deadline is a timeout even when the port hands it over
 	assert(run(LATE_REPLY, 1, store, n) == CYBT_BOOT_OK && sends == total + 1);
-	if (quick) assert(run(LATE_REPLY, 2, store, n) == CYBT_BOOT_RATE && now - sent_at == 151 && diag.status == -2);
 	assert(run(LATE_REPLY, mini, store, n) == CYBT_BOOT_MINI && now - sent_at == 101 && diag.status == -2);
 	assert(run(LATE_REPLY, first, store, n) == CYBT_BOOT_RECORD && now - sent_at == 501 && diag.status == -2);
 	assert(run(LATE_REPLY, total, store, n) == CYBT_BOOT_LAUNCH && now - sent_at == 501 && diag.status == -2);
@@ -413,11 +414,11 @@ static void check(uint8_t *store, size_t n, bool quick, const char *name)
 		const int f = bad[i].fault;
 		char seen[8];
 
-		for (unsigned at = quick ? 2 : mini; at <= total; at += at < first || at == total ? 1 : 1 + (total - at) / 2) {
-			const int step = at < mini ? CYBT_STEP_BAUD : at == mini ? CYBT_STEP_MINI : at == total ? CYBT_STEP_LAUNCH : CYBT_STEP_WRITE;
-			const cybt_boot_err want = at < mini ? CYBT_BOOT_RATE : at == mini ? CYBT_BOOT_MINI :
+		for (unsigned at = mini; at <= total; at += at < first || at == total ? 1 : 1 + (total - at) / 2) {
+			const int step = at == mini ? CYBT_STEP_MINI : at == total ? CYBT_STEP_LAUNCH : CYBT_STEP_WRITE;
+			const cybt_boot_err want = at == mini ? CYBT_BOOT_MINI :
 			                           at == total ? CYBT_BOOT_LAUNCH : CYBT_BOOT_RECORD;
-			const uint16_t op = at < mini ? 0xfc18 : at == mini ? 0xfc2e : at == total ? CYBT_LAUNCH : CYBT_WRITE;
+			const uint16_t op = at == mini ? 0xfc2e : at == total ? CYBT_LAUNCH : CYBT_WRITE;
 
 			// silence is a valid answer to the download request
 			if (f == LOST_REPLY && at == mini) {
@@ -427,7 +428,7 @@ static void check(uint8_t *store, size_t n, bool quick, const char *name)
 			assert(run(f, at, store, n) == want && sends == at && writes == (at > first ? at - first : 0) && !launched);
 			memcpy(seen, bad[i].rx, bad[i].len);
 			btv2_wr_le16((uint8_t *)seen + 4, f == WRONG_OP ? op ^ 1 : op);
-			expect(step, at < mini ? CYBT_BOOT_BAUD : rate, at < first ? 0 : at - first, op, bad[i].status, seen, bad[i].len);
+			expect(step, rate, at < first ? 0 : at - first, op, bad[i].status, seen, bad[i].len);
 		}
 		assert(sends == total);
 	}
@@ -477,6 +478,34 @@ int main(int argc, char **argv)
 		assert(run(NONE, 0, store, CYBT_HEADER + n + 7) == CYBT_BOOT_OK && writes == n / 8 && loaded() && handed_over());
 	}
 	printf("controller ram boot of %u records: PASS\n", writes);
+	// a rom that cannot find the quick rate still takes the slow download after a reset
+	fast = true;
+	assert(run(NO_FAST, 0, store, CYBT_HEADER + n + 7) == CYBT_BOOT_SILENT && sends == 2 && !writes);
+	assert(diag.step == CYBT_STEP_RESET && diag.baud == CYBT_BOOT_FAST_BAUD && !diag.load_baud);
+	fast = false;
+	assert(run(NO_FAST, 0, store, CYBT_HEADER + n + 7) == CYBT_BOOT_OK && loaded());
+	assert(diag.load_baud == CYBT_BOOT_BAUD && host_baud == CYBT_RUN_BAUD);
+	// the first try may also leave the chip at the quick rate or at that of the image
+	static const struct { int fault; unsigned at; cybt_boot_err err; uint32_t rate; } stuck[] = {
+		{ MINI_NOISE, 0, CYBT_BOOT_MINI, CYBT_BOOT_FAST_BAUD }, { LOST_REPLY, 3, CYBT_BOOT_RECORD, CYBT_BOOT_FAST_BAUD },
+		{ NO_BANNER, 0, CYBT_BOOT_BANNER, CYBT_RUN_BAUD },
+	};
+	for (size_t i = 0; i < sizeof(stuck) / sizeof(*stuck); ++i) {
+		for (int dead = 1; dead >= 0; --dead) {
+			fast = true;
+			assert(run(stuck[i].fault, stuck[i].at, store, CYBT_HEADER + n + 7) == stuck[i].err);
+			assert(chip_baud == stuck[i].rate && host_baud == stuck[i].rate);
+			fast = false;
+			keep_rate = true;
+			// without the reset the slow try would talk to a deaf chip
+			no_reset = dead;
+			assert(run(NONE, 0, store, CYBT_HEADER + n + 7) == (dead ? CYBT_BOOT_SILENT : CYBT_BOOT_OK));
+			keep_rate = no_reset = false;
+			assert(resets == 1 && (dead ? chip_baud == stuck[i].rate && !writes : loaded() && handed_over()));
+			assert(diag.baud == (dead ? CYBT_BOOT_BAUD : CYBT_RUN_BAUD));
+		}
+	}
+	puts("controller ram boot after a try that left another rate: PASS");
 	if (argc > 1) {
 		FILE *f = fopen(argv[1], "rb");
 

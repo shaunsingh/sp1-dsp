@@ -1,0 +1,42 @@
+--- a/drivers/usb/udc/udc_nrf.c
++++ b/drivers/usb/udc/udc_nrf.c
+@@ -936,6 +936,12 @@
+ 		/* Prevent invalid bus request after next USBD enable by ensuring
+ 		 * that total number of bytes transferred by DMA is even.
+ 		 */
++		if (nrf_usbd_legacy_suspend_check()) {
++			/* DMA never ends in low power mode, a sleeping host leaves it on */
++			NRF_USBD->LOWPOWER = USBD_LOWPOWER_LOWPOWER_ForceNormal
++				<< USBD_LOWPOWER_LOWPOWER_Pos;
++			(void)NRF_USBD->LOWPOWER;
++		}
+ 		NRF_USBD->EVENTS_ENDEPIN[0] = 0;
+ 		usbd_ep_dma_start(NRF_USBD_COMMON_EPIN0, (uint32_t)&m_dma_odd, 1);
+ 		while (!NRF_USBD->EVENTS_ENDEPIN[0]) {
+@@ -1743,6 +1749,10 @@
+ 	/* Disable interrupts until USBD is enabled */
+ 	key = irq_lock();
+ 	nrf_usbd_legacy_enable();
++	/* USBPWRRDY follows a VBUS edge, so a re-enable with VBUS up never sees it */
++	if (nrfx_power_usbstatus_get() == NRFX_POWER_USB_STATE_READY) {
++		nrf_usbd_legacy_start(IS_ENABLED(CONFIG_UDC_ENABLE_SOF));
++	}
+ 	irq_unlock(key);
+ 
+ 	return 0;
+--- a/subsys/usb/device_next/class/usbd_hid.c
++++ b/subsys/usb/device_next/class/usbd_hid.c
+@@ -586,7 +586,13 @@
+ static void usbd_hid_shutdown(struct usbd_class_data *const c_data)
+ {
+ 	const struct device *dev = usbd_class_get_private(c_data);
++	const struct hid_device_config *dcfg = dev->config;
+ 	struct hid_device_data *const ddata = dev->data;
++
++	/* The string descriptor is gone after this, the next init has to add it again */
++	if (dcfg->if_desc_data != NULL) {
++		dcfg->desc->if0.iInterface = 0;
++	}
+ 
+ 	atomic_clear_bit(&ddata->state, HID_DEV_CLASS_INITIALIZED);
+ 	LOG_DBG("HID class %s shutdown", c_data->name);

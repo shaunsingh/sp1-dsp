@@ -3,10 +3,10 @@
 #include "consumer.h"
 #include "safety.h"
 #include "usb.h"
+#include "visual.h"
 #include "cybt.h"
 
 #include <errno.h>
-#include <math.h>
 #include <string.h>
 #include <zephyr/device.h>
 #include <zephyr/drivers/gpio.h>
@@ -25,6 +25,8 @@
 #define SP1_TOGGLE_ACK_MS      90U
 #define SP1_FADER_BAR_MS       900U
 #define SP1_VOL_BAR_MS         1500U
+#define SP1_SAVER_ACK_MS       120U
+#define SP1_SAVER_ACK_PCT      8U
 #define SP1_BATT_RAW_MIN       1950
 #define SP1_BATT_RAW_MAX       2480
 
@@ -214,9 +216,55 @@ bool sp1_board_pgood(void)      { return gpio_pin_get_dt(&pgood) > 0; }
 bool sp1_board_usb_vbus(void)   { return (NRF_POWER->USBREGSTATUS & POWER_USBREGSTATUS_VBUSDETECT_Msk) != 0; }
 int  sp1_board_chg_iset_raw(void) { return gpio_pin_get_raw(chg_iset.port, chg_iset.pin); }
 
+static NRF_PWM_Type *const led_pwm[2] = { NRF_PWM0, NRF_PWM1 };
+static struct { uint32_t inten, enable, psel[4]; } g_pwm_saved[2];
+static bool g_pwm_off;
+
+// the driver reads the pins from the registers and keeps the rest of its setup there
+static void led_pwm_off(void)
+{
+	if (g_pwm_off) return;
+	sp1_leds_clear();
+	// the driver learns from an interrupt that a period of 0.5 ms ended, without it the next pulse would wait for ever
+	k_msleep(1);
+	for (size_t i = 0; i < ARRAY_SIZE(led_pwm); i++) {
+		NRF_PWM_Type *const pwm = led_pwm[i];
+
+		g_pwm_saved[i].inten = pwm->INTEN;
+		g_pwm_saved[i].enable = pwm->ENABLE;
+		pwm->INTENCLR = 0xFFFFFFFFU;
+		pwm->TASKS_STOP = 1;
+		pwm->ENABLE = 0;
+		for (int c = 0; c < 4; c++) {
+			g_pwm_saved[i].psel[c] = pwm->PSEL.OUT[c];
+			pwm->PSEL.OUT[c] = PWM_PSEL_OUT_CONNECT_Disconnected << PWM_PSEL_OUT_CONNECT_Pos;
+		}
+	}
+	for (size_t i = 0; i < ARRAY_SIZE(led_pins); i++) {
+		nrf_gpio_pin_clear(led_pins[i]);
+		nrf_gpio_cfg_output(led_pins[i]);
+	}
+	g_pwm_off = true;
+}
+
+static void led_pwm_on(void)
+{
+	if (!g_pwm_off) return;
+	for (size_t i = 0; i < ARRAY_SIZE(led_pwm); i++) {
+		NRF_PWM_Type *const pwm = led_pwm[i];
+
+		// pins only change while the block is off
+		for (int c = 0; c < 4; c++) pwm->PSEL.OUT[c] = g_pwm_saved[i].psel[c];
+		pwm->EVENTS_STOPPED = 0;
+		pwm->ENABLE = g_pwm_saved[i].enable;
+		pwm->INTENSET = g_pwm_saved[i].inten;
+	}
+	g_pwm_off = false;
+}
+
 void sp1_led_set(uint8_t idx, uint8_t duty_pct)
 {
-	if (idx >= ARRAY_SIZE(leds) || !pwm_is_ready_dt(&leds[idx])) {
+	if (g_pwm_off || idx >= ARRAY_SIZE(leds) || !pwm_is_ready_dt(&leds[idx])) {
 		return;
 	}
 	if (duty_pct > 100U) {
@@ -254,8 +302,6 @@ static bool g_adc_busy;
 #define SP1_ADC_PPI_CH 2U
 static sp1_btn_state_t g_btn;
 static sp1_fader_t g_faders[4];
-static bool g_fader_caught[4];
-static float g_fader_anchor[4];
 static uint8_t g_adc_fail;
 
 static sp1_top_mode_t g_top_mode;
@@ -265,6 +311,9 @@ static bool g_ack_active;
 static uint32_t g_ack_until_ms;
 static uint8_t g_ack_idx;
 static uint8_t g_ack_duty;
+static bool g_saver, g_saver_ack;
+static uint32_t g_saver_ms;
+static uint32_t g_ui_act_seq;
 
 static bool g_fader_bar_active;
 static uint8_t g_fader_bar_idx;
@@ -412,9 +461,25 @@ static void set_side_bar(float norm, uint8_t max_duty)
 	}
 }
 
+// the side leds say that the saver took or left, true while it has all of them
+static bool saver_leds(uint32_t now_ms)
+{
+	const uint32_t age = now_ms - g_saver_ms;
+
+	if (g_saver_ack && age >= SP1_SAVER_ACK_MS) {
+		g_saver_ack = false;
+		if (g_saver) led_pwm_off();
+	}
+	if (!g_saver_ack) return g_saver;
+	const uint32_t duty = g_saver ? SP1_SAVER_ACK_PCT : SP1_LED_BAR_PCT * age / SP1_SAVER_ACK_MS;
+
+	for (uint8_t i = 0U; i < 8U; i++) sp1_led_set(i, i < 4U ? 0U : (uint8_t)duty);
+	return true;
+}
+
 static void update_leds(uint32_t now_ms)
 {
-	if (!g_ops) {
+	if (!g_ops || saver_leds(now_ms)) {
 		return;
 	}
 	bool bypass = g_ops->get_bypass ? g_ops->get_bypass() : false;
@@ -442,12 +507,10 @@ static void update_leds(uint32_t now_ms)
 
 	static sp1_bt_led_t bt_led;
 	uint8_t side[4];
-	bool show_bt = g_ops->bt_state && sp1_led_bt(&bt_led, g_ops->bt_state(), now_ms, side);
-	if (g_ops->phone_pairing && g_ops->phone_pairing() && !(g_ops->bt_state && cybt_searching(g_ops->bt_state()))) {
-		sp1_led_compute_bt_sweep(side, now_ms);
-		show_bt = true;
-	}
-	// a t4 tap toggles the faders, so the countdown waits a quarter of the hold, then p1..p4 drop in four even steps
+	const bool show_bt = sp1_led_side(&bt_led, g_ops->bt_state ? g_ops->bt_state() : CYBT_STATE_OFF,
+					  g_ops->pair_pending && g_ops->pair_pending(),
+					  g_ops->phone_pairing && g_ops->phone_pairing(), now_ms, side);
+	// a t4 tap toggles the tone faders, so the countdown waits a quarter of the hold, then p1..p4 drop in four even steps
 	if (g_btn.off_hold_ms >= SP1_BTN_OFF_MS / 4U) {
 		uint32_t stage = (g_btn.off_hold_ms - SP1_BTN_OFF_MS / 4U) * 4U / (SP1_BTN_OFF_MS - SP1_BTN_OFF_MS / 4U);
 
@@ -466,7 +529,7 @@ static void update_leds(uint32_t now_ms)
 		return;
 	}
 
-	if (g_fader_bar_active && (!faders_on || (int32_t)(g_fader_bar_until_ms - now_ms) <= 0)) {
+	if (g_fader_bar_active && (!sp1_fader_live(g_fader_bar_idx, faders_on) || (int32_t)(g_fader_bar_until_ms - now_ms) <= 0)) {
 		g_fader_bar_active = false;
 	}
 	if (g_vol_bar_active && (int32_t)(g_vol_bar_until_ms - now_ms) <= 0) {
@@ -490,7 +553,6 @@ static void update_leds(uint32_t now_ms)
 		return;
 	}
 	if (!g_ops->audio_live || !g_ops->audio_live()) {
-		// dark while playing, battery bar when idle
 		int raw = g_raw_adc[6];
 		int lit = 1;
 
@@ -515,9 +577,13 @@ static void update_leds(uint32_t now_ms)
 		}
 		return;
 	}
-	for (uint8_t i = 4U; i < 8U; i++) {
-		sp1_led_set(i, 0U);
-	}
+	static sp1_visual_t visual;
+	uint8_t bars[4] = {0};
+
+	// a top overlay gets the panel to itself, the visualizer fades back in once its calls resume
+	if (g_top_mode == SP1_TOP_STEADY && g_ops->get_visualizer && g_ops->get_visualizer() && g_ops->take_visual)
+		sp1_visual_step(&visual, g_ops->take_visual(), now_ms, bars);
+	for (uint8_t i = 0U; i < 4U; i++) sp1_led_set((uint8_t)(7U - i), bars[i]);
 }
 
 static void arm_toggle_ack(uint8_t idx, bool now_on, uint32_t now_ms)
@@ -667,7 +733,12 @@ void sp1_ui_poll(uint32_t now_ms)
 	uint32_t ev = 0U;
 	if (adc_poll()) {
 		g_adc_fail = 0U;
-		ev = sp1_btn_step(&g_btn, g_raw_adc[0], g_raw_adc[1], sp1_board_fn_pressed(), now_ms);
+		const bool fn = sp1_board_fn_pressed();
+
+		ev = sp1_btn_step(&g_btn, g_raw_adc[0], g_raw_adc[1], fn, now_ms);
+		if (ev != 0U || fn || g_vol_dir != 0.0f) {
+			++g_ui_act_seq;
+		}
 	} else {
 		if (++g_adc_fail >= 10U) {
 			g_adc_fail = 0U;
@@ -724,12 +795,13 @@ void sp1_ui_poll(uint32_t now_ms)
 			g_top_start_ms = now_ms;
 			g_ack_active = false;
 		}
-		if ((ev & SP1_BTN_USB_MODE) != 0U && g_ops->on_cycle_usb_mode) {
-			g_ops->on_cycle_usb_mode();
+		if ((ev & SP1_BTN_USB_MODE) != 0U && g_ops->on_toggle_surround) {
+			g_ops->on_toggle_surround();
 		}
 		if ((ev & SP1_BTN_INPUT) != 0U && g_ops->on_input) g_ops->on_input();
 		if ((ev & SP1_BTN_OUTPUT) != 0U && g_ops->on_output) g_ops->on_output();
 		if ((ev & SP1_BTN_PAIR_PHONE) != 0U && g_ops->on_pair_phone) g_ops->on_pair_phone();
+		if ((ev & SP1_BTN_SAVER) != 0U && g_ops->on_saver) g_ops->on_saver();
 		if ((ev & SP1_BTN_DYSON_ANC) != 0U && g_ops->on_dyson_anc) {
 			g_ops->on_dyson_anc();
 		}
@@ -743,13 +815,7 @@ void sp1_ui_poll(uint32_t now_ms)
 			g_ops->on_toggle_faders();
 			bool now_on = g_ops->get_faders_enabled && g_ops->get_faders_enabled();
 
-			if (now_on) {
-				// require slider movement (pickup) before applying parked values
-				for (uint8_t i = 0U; i < 4U; i++) {
-					g_fader_caught[i] = false;
-					g_fader_anchor[i] = g_faders[i].val;
-				}
-			}
+			if (now_on) sp1_fader_park_tone(g_faders);
 			g_top_mode = SP1_TOP_STEADY;
 			g_ack_active = false;
 		}
@@ -757,29 +823,21 @@ void sp1_ui_poll(uint32_t now_ms)
 
 	bool faders_on = g_ops && g_ops->get_faders_enabled && g_ops->get_faders_enabled();
 
-	if (!g_btn.armed) {
+	if (!g_btn.armed || g_saver) {
 		update_leds(k_uptime_get_32());
 		return;
 	}
 	for (uint8_t i = 0U; i < 4U; i++) {
 		float v = 0.0f;
-		bool initial = !g_faders[i].inited;
-		bool moved = sp1_fader_step(&g_faders[i], g_raw_adc[2U + i], &v);
+		sp1_fader_evt_t e = sp1_fader_poll(&g_faders[i], g_raw_adc[2U + i],
+						   sp1_fader_live(i, faders_on), &v);
 
-		if (initial) {
-			g_fader_caught[i] = false;
-			g_fader_anchor[i] = g_faders[i].val;
-			continue;
-		}
-		if (!moved) continue;
-		if (!faders_on) {
+		if (e == SP1_FADER_LOCKED) {
+			++g_ui_act_seq;
 			arm_toggle_ack(3U, false, now_ms);
-			continue;
 		}
-		if (!g_fader_caught[i]) {
-			if (fabsf(v - g_fader_anchor[i]) < 0.04f) continue;
-			g_fader_caught[i] = true;
-		}
+		if (e != SP1_FADER_MOVED) continue;
+		++g_ui_act_seq;
 		if (g_ops && g_ops->on_fader_change) {
 			g_ops->on_fader_change(i, v);
 			g_fader_bar_idx = i;
@@ -793,6 +851,23 @@ void sp1_ui_poll(uint32_t now_ms)
 	// callbacks can start an overlay after this poll's timestamp
 	update_leds(k_uptime_get_32());
 }
+
+void sp1_ui_set_saver(bool on, uint32_t now_ms)
+{
+	if (on == g_saver) return;
+	if (!on) {
+		led_pwm_on();
+		// whatever moved them in a pocket does not count, each one has to travel again
+		memset(g_faders, 0, sizeof(g_faders));
+	}
+	g_fader_bar_active = false;
+	g_saver_ack = true;
+	g_saver = on;
+	g_saver_ms = now_ms;
+}
+
+bool sp1_ui_get_saver(void) { return g_saver; }
+uint32_t sp1_ui_activity(void) { return g_ui_act_seq; }
 
 void sp1_ui_get_raw_adc(int16_t out[7])
 {

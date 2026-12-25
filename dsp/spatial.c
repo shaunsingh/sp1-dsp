@@ -1,6 +1,7 @@
 #include "spatial.h"
 #include "dsp.h"
 #include "hot.h"
+#include "data/hrtflut.h"
 #include <math.h>
 #include <string.h>
 
@@ -89,24 +90,6 @@ typedef struct {
 } sp1_spatial_cfg_t;
 
 // native 48 khz true 4x4 orthogonal h4 fdn gains (zero aliasing)
-static const sp1_spatial_cfg_t SP1_CFG_DOLBY = {
-    .side_gain  = { 1.92f, 1.24f, 1.44f },
-    .mid_gain   = { 0.80f, 0.96f, 0.94f },
-    .ap_g       = 0.30f,
-    .er_wet     = 0.030f,
-    .fdn_wet    = 0.042f,
-    .fdn_g      = { 0.5f * 0.86f, 0.5f * 0.79f, 0.5f * 0.71f, 0.5f * 0.60f },
-    .fdn_damp_b = 0.52f,
-    .out_trim   = 0.968f,
-    .pinna_g    = 0.9436939f,
-    .sub_gain   = 1.15f,
-    // 3.7 khz ear gain, then a q 3 air lift at 13.08 khz, +2.02 db at 1/12 oct like the baked dolby renders
-    .pinna = {
-        { 1.0f, -1.3491508f, 0.5594663f, 1.4992496f, -0.7104732f },
-        { 1.0f, 0.2356979f, 0.6758705f, -0.2465716f, -0.7531855f },
-    },
-};
-
 static const sp1_spatial_cfg_t SP1_CFG_APPLE = {
     .side_gain  = { 2.02f, 0.30f, 0.62f },
     .mid_gain   = { 0.76f, 1.18f, 1.00f },
@@ -294,7 +277,7 @@ static SP1_NOINLINE void process_spatial_engine(sp1_spatial_state_t *s,
                                                 const float *in_lr,
                                                 float *out_lr, size_t frames)
 {
-    const sp1_spatial_cfg_t *cfg = (s->mode == SP1_SPATIAL_DOLBY) ? &SP1_CFG_DOLBY : &SP1_CFG_APPLE;
+    const sp1_spatial_cfg_t *cfg = &SP1_CFG_APPLE;
     const float str = s->mix;
     const float lo = str < 1.0f ? str : 1.0f;
     const float hi = str > 1.0f ? (str - 1.0f) : 0.0f;
@@ -629,6 +612,121 @@ static SP1_NOINLINE void process_spatial_engine(sp1_spatial_state_t *s,
     s->pq_r[0] = pq_r0; s->pq_r[1] = pq_r1;
 }
 
+static inline float sp1_sp_biquad(sp1_spatial_bq_st_t *st, const sp1_biquad_f32_t *k, float x)
+{
+    const float y = k->b0 * x + st->s1;
+    st->s1 = k->b1 * x + k->a1_neg * y + st->s2;
+    st->s2 = k->b2 * x + k->a2_neg * y;
+    return y;
+}
+
+static inline void sp1_sp_flush_biquad(sp1_spatial_bq_st_t *st)
+{
+    st->s1 = sp1_sp_flush(st->s1);
+    st->s2 = sp1_sp_flush(st->s2);
+}
+
+// adds the reflections of one chunk, every tap is longer than it so the ring is only read behind the write
+static void add_reflections(sp1_spatial_state_t *s, float *out_lr, size_t n, float gain)
+{
+    const sp1_monitor_cfg_t *cfg = &K_MONITOR_30;
+    const float *t[SP1_MONITOR_TAPS];
+    float g[SP1_MONITOR_TAPS];
+    uint32_t rd[SP1_MONITOR_TAPS];
+
+    for (uint32_t j = 0U; j < SP1_MONITOR_TAPS; j++) {
+        rd[j] = (s->room_wr + SP1_SPATIAL_ROOM_LEN - cfg->tap[j]) % SP1_SPATIAL_ROOM_LEN;
+        g[j] = gain * cfg->tap_g[j];
+    }
+    for (size_t done = 0U; done < n;) {
+        size_t seg = n - done;
+        for (uint32_t j = 0U; j < SP1_MONITOR_TAPS; j++) {
+            if (seg > SP1_SPATIAL_ROOM_LEN - rd[j]) seg = SP1_SPATIAL_ROOM_LEN - rd[j];
+            t[j] = s->room + 2U * rd[j];
+        }
+        for (size_t i = 0U; i < 2U * seg; i += 2U) {
+            // even taps bounce off the wall of their own speaker, odd ones off the far side
+            out_lr[i] += g[0] * t[0][i] + g[1] * t[1][i + 1U] + g[2] * t[2][i] +
+                         g[3] * t[3][i + 1U] + g[4] * t[4][i] + g[5] * t[5][i + 1U];
+            out_lr[i + 1U] += g[0] * t[0][i + 1U] + g[1] * t[1][i] + g[2] * t[2][i + 1U] +
+                              g[3] * t[3][i] + g[4] * t[4][i + 1U] + g[5] * t[5][i];
+        }
+        for (uint32_t j = 0U; j < SP1_MONITOR_TAPS; j++) {
+            rd[j] += (uint32_t)seg;
+            if (rd[j] == SP1_SPATIAL_ROOM_LEN) rd[j] = 0U;
+        }
+        out_lr += 2U * seg;
+        done += seg;
+    }
+}
+
+// two speakers at 30 degrees in a dry control room
+// with r the far ear over the near one, the sum passes flat and the difference takes (1 - r) / (1 + r)
+// so the centre keeps its tone while a panned source gets the delay and the shadow of the head
+static SP1_NOINLINE void process_monitor(sp1_spatial_state_t *s, const float *in_lr,
+                                         float *out_lr, size_t frames)
+{
+    const sp1_monitor_cfg_t *cfg = &K_MONITOR_30;
+    const uint32_t mask = SP1_SPATIAL_ITD_CF_LEN - 1U;
+    const float lo = s->mix < 1.0f ? s->mix : 1.0f;
+    const float room = s->mix * (0.25f + 0.75f * s->room_mix) * (1.0f / 0.5125f);
+    const float wet = lo * cfg->trim, dry = 1.0f - lo;
+    float shadow = s->cf_lp_l, damp_l = s->room_lp_l, damp_r = s->room_lp_r;
+    uint32_t wr = s->cf_wr;
+    sp1_spatial_bq_st_t side = s->pq_l[1], ear_m = s->pq_l[0], ear_s = s->pq_r[0];
+
+    while (frames) {
+        const size_t n = frames > SP1_SPATIAL_BLOCK_FRAMES ? SP1_SPATIAL_BLOCK_FRAMES : frames;
+        float clean[2U * SP1_SPATIAL_BLOCK_FRAMES];
+        const float *src = in_lr;
+        float *ring = s->room + 2U * s->room_wr;
+        size_t left = SP1_SPATIAL_ROOM_LEN - s->room_wr;
+
+        if (block_has_nonfinite(src, n)) {
+            for (size_t i = 0U; i < n; i++) sp1_sp_sanitize_pair(&src[2U * i], &clean[2U * i], &clean[2U * i + 1U]);
+            src = clean;
+        }
+        for (size_t i = 0U; i < n; i++) {
+            const float xl = src[2U * i], xr = src[2U * i + 1U];
+            const float m = 0.5f * (xl + xr), d = 0.5f * (xl - xr);
+            const float far = sp1_sp_frac_delay(s->cf_buf_l, wr, mask, SP1_ITD_CF_INT, SP1_ITD_CF_FRAC);
+            const float near = d - far;
+
+            shadow += cfg->shadow_b * (near - shadow);
+            s->cf_buf_l[wr] = cfg->far_hf * near + cfg->far_lf * shadow;
+            wr = (wr + 1U) & mask;
+
+            const float ym = sp1_sp_biquad(&ear_m, &cfg->pinna, m);
+            const float ys = sp1_sp_biquad(&ear_s, &cfg->pinna, sp1_sp_biquad(&side, &cfg->side, near - far));
+            const float send = cfg->centre_send * m;
+
+            damp_l += cfg->damp_b * (send + d - damp_l);
+            damp_r += cfg->damp_b * (send - d - damp_r);
+            ring[0] = damp_l;
+            ring[1] = damp_r;
+            ring += 2U;
+            if (--left == 0U) ring = s->room;
+            out_lr[2U * i] = dry * xl + wet * (ym + ys);
+            out_lr[2U * i + 1U] = dry * xr + wet * (ym - ys);
+        }
+        add_reflections(s, out_lr, n, room);
+        s->room_wr = (s->room_wr + (uint32_t)n) % SP1_SPATIAL_ROOM_LEN;
+        in_lr += 2U * n;
+        out_lr += 2U * n;
+        frames -= n;
+    }
+    sp1_sp_flush_biquad(&side);
+    sp1_sp_flush_biquad(&ear_m);
+    sp1_sp_flush_biquad(&ear_s);
+    s->pq_l[1] = side;
+    s->pq_l[0] = ear_m;
+    s->pq_r[0] = ear_s;
+    s->cf_lp_l = sp1_sp_flush(shadow);
+    s->room_lp_l = sp1_sp_flush(damp_l);
+    s->room_lp_r = sp1_sp_flush(damp_r);
+    s->cf_wr = wr;
+}
+
 static void process_wet(sp1_spatial_state_t *s, const float *in_lr,
                         float *out_lr, size_t frames)
 {
@@ -637,8 +735,10 @@ static void process_wet(sp1_spatial_state_t *s, const float *in_lr,
         process_crossfeed(s, in_lr, out_lr, frames);
         break;
     case SP1_SPATIAL_APPLE:
-    case SP1_SPATIAL_DOLBY:
         process_spatial_engine(s, in_lr, out_lr, frames);
+        break;
+    case SP1_SPATIAL_DOLBY:
+        process_monitor(s, in_lr, out_lr, frames);
         break;
     default:
         if (out_lr != in_lr) memmove(out_lr, in_lr, frames * 2U * sizeof(float));

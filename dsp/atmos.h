@@ -65,6 +65,7 @@ typedef struct {
 typedef struct {
     sp1_biquad_f32_t pres[2];
     float g_fl, g_fc, g_sl, g_bl, g_tfl, lfe_default_db;
+    float rt60_s[3], damp[3], wet[3], dry[3]; // room at close, mid and far
 } sp1_atmos_prof_cfg_t;
 
 typedef struct {
@@ -89,6 +90,13 @@ typedef struct {
     float bb0, bb1, bb2, ba1, ba2;
 } sp1_at_pair_c_t;
 
+// what the target and the distance decide: reverb gains and damping, its level, the dry level and the send of each pair
+typedef struct {
+    float g[4];
+    float damp, wet, dry;
+    float send[SP1_ATMOS_PAIR_COUNT];
+} sp1_atmos_room_t;
+
 typedef struct {
     sp1_atmos_layout_t layout;
     sp1_atmos_binaural_mode_t mode;
@@ -103,21 +111,17 @@ typedef struct {
     float lfe_current, lfe_step;
     uint32_t lfe_remaining;
 
-    float fdn_g0, fdn_g1, fdn_g2, fdn_g3;
-    float fdn_damp_c, room_wet, dry_trim;
-    float room_scale;
+    float distance;
+    sp1_atmos_room_t room;
 
-    uint32_t cfg_key;
-    float cfg_room_scale;
-    float cfg_fdn_wet;
-    float cfg_dry_trim;
+    uint32_t cfg_key; // zero makes the next chunk rebuild its coefficients
     float send_fc;
     sp1_hrtf_cfg_t fl_cfg, sl_cfg, ax_cfg;
     sp1_at_pair_c_t fc_k, pres_k;
     sp1_fdn_cfg_t fcfg;
 
     // fields from bq_lfe onward reset on layout change or off
-    sp1_atmos_bq_state_t bq_lfe, bq_fc[2], pres_l[2], pres_r[2];
+    sp1_atmos_bq_state_t bq_lfe, bq_fc[2], pres_l[2], pres_r[2], send_hp[2];
     uint32_t itd_wr;
     uint32_t quiet_mask, quiet_probe;
     sp1_atmos_pair_t front, side, aux;
@@ -130,7 +134,13 @@ void sp1_atmos_set_mode(sp1_atmos_state_t *s, sp1_atmos_binaural_mode_t mode);
 void sp1_atmos_set_target(sp1_atmos_state_t *s, sp1_atmos_target_t target);
 void sp1_atmos_set_pair_dist(sp1_atmos_state_t *s, sp1_atmos_pair_id_t pair,
                              sp1_atmos_binaural_mode_t dist);
-void sp1_atmos_set_room_scale(sp1_atmos_state_t *s, float scale);
+// 0 close, 1 mid, 2 far and anything between, near mid and far as a mode only pick one of the three
+void sp1_atmos_set_distance(sp1_atmos_state_t *s, float distance);
+// a pair keeps its send relative to mid at every distance, off sends nothing
+void sp1_atmos_design_room(sp1_atmos_room_t *r, sp1_atmos_target_t target, float distance,
+                           const sp1_atmos_binaural_mode_t pair_dist[SP1_ATMOS_PAIR_COUNT]);
+// takes a finished design, no math in the audio thread
+void sp1_atmos_use_room(sp1_atmos_state_t *s, const sp1_atmos_room_t *r);
 void sp1_atmos_set_lfe_gain_db(sp1_atmos_state_t *s, float lfe_gain_db);
 void sp1_atmos_process_f32_to_stereo(sp1_atmos_state_t *s, const float *in_8ch,
                                      float *out_lr, size_t frames);

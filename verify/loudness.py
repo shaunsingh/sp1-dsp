@@ -16,6 +16,7 @@ import tempfile
 import ctypes
 import json
 import os
+import re
 import subprocess
 import sys
 import numpy as np
@@ -305,6 +306,31 @@ def main():
                     worst_margin_65 = max(worst_margin_65, total)
     print(f"\n[CHECK] Zero-clipping sweep (241 x 0.25 dB steps x 3 modes x 4 refs = 2,892 pts): PASS")
     print(f"  Worst V + preamp + peak_boost: ref=80 -> {worst_margin_80:+.4f} dB, ref=65 -> {worst_margin_65:+.4f} dB")
+
+    # full volume is no special case for a reference under 80 dB, the response moves with the volume
+    ref_step = 0.0
+    for mode in (SP1_LOUDNESS_APPLE, SP1_LOUDNESS_FULL):
+        for ref_spl in (65.0, 70.0, 75.0):
+            below, pre_b, pk_b = measure_ir_mag_db(lib, mode, -0.01, freqs_eval, ref_spl)
+            at, pre_a, pk_a = measure_ir_mag_db(lib, mode, 0.0, freqs_eval, ref_spl)
+            above, pre_c, pk_c = measure_ir_mag_db(lib, mode, 0.01, freqs_eval, ref_spl)
+            step = max(float(np.max(np.abs(at - below))), float(np.max(np.abs(at - above))),
+                       abs(pre_a - pre_b), abs(pre_a - pre_c), abs(pk_a - pk_b), abs(pk_a - pk_c))
+            assert pk_a > 0.5, f"no boost at 0 dB with ref={ref_spl}"
+            ref_step = max(ref_step, step)
+    print(f"[CHECK] Step across 0 dB with ref < 80: {ref_step:.4f} dB (limit < 0.05 dB)")
+    assert ref_step < 0.05
+
+    # a bt headset at 80 to 90 % of its slider (0.62 dB per percent) stays near flat with the shipped reference
+    fnl = open(os.path.join(root, "sp.fnl"), encoding="utf-8").read()
+    bt_ref = float(re.search(r":bt\s+\{:slot[^}]*:ref-spl (\d+)", fnl).group(1))
+    for mode in (SP1_LOUDNESS_APPLE, SP1_LOUDNESS_FULL):
+        for pct in range(80, 91):
+            mag, _, _ = measure_ir_mag_db(lib, mode, (pct - 100) * 0.62, freqs_full, bt_ref)
+            assert float(np.max(mag)) < 1.5, f"bt boost {np.max(mag):.2f} dB at {pct} %"
+        gentle, _, _ = measure_ir_mag_db(lib, mode, -30.0, freqs_full, bt_ref)
+        assert float(np.max(gentle)) > 3.0
+    print(f"[CHECK] BT at 80..90 % with ref={bt_ref:.0f}: boost < 1.5 dB, PASS")
 
     # 6. Hypothesis randomized volume-ramp / mode-switch property suite (>= 50 examples)
     @given(

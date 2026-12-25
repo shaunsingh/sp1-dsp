@@ -19,6 +19,16 @@ ALLOWED_LAUNCH = {0xFFFFFFFF, 0x002404F0}
 MAX_WRITE_DATA = 249
 MAX_PATCHES = 125
 
+# the rom heap starts right behind the image, so every byte of code, data and bss is one less to boot on
+# these are the largest values that booted and kept streaming on hardware, the true edge may lie higher:
+# a heap at 0x2218b0 froze after its banner, one at 0x221b90 never sent a banner
+SETUP_LO, SETUP_HI = 0x00217A38, 0x00217AFC
+HEAP_START_VAR = 0x0020241C
+HEAP_GAP = 1024
+PROVEN_HEAP_BASE = 0x00221780
+PROVEN_LOADED_END = 0x0021C678
+PROVEN_HCD_BYTES = 93091
+
 BTV2_VERSION = 2
 BTV2_HDR_LEN = 14
 BTV2_MAX_PAYLOAD = 1536
@@ -174,6 +184,57 @@ def validate_hcd_bytes(raw: bytes) -> dict:
     }
 
 
+def read_boot_layout(raw: bytes) -> dict:
+    """where the image ends and the rom heap starts, out of the literals its own startup code uses"""
+    ram = {}
+    pos = 0
+    while pos < len(raw):
+        opcode, plen = struct.unpack_from("<HB", raw, pos)
+        if opcode == OP_WRITE_RAM:
+            addr = struct.unpack_from("<I", raw, pos + 3)[0]
+            for i, b in enumerate(raw[pos + 7:pos + 3 + plen]):
+                ram[addr + i] = b
+        pos += 3 + plen
+
+    words = []
+    for addr in range(SETUP_LO, SETUP_HI, 4):
+        cell = [ram.get(addr + i) for i in range(4)]
+        words.append(None if None in cell else int.from_bytes(bytes(cell), "little"))
+    # bss length, bss start, something else, end of bss plus the gap, address of the heap start variable
+    hits = [i for i in range(4, len(words)) if words[i] == HEAP_START_VAR and None not in words[i - 4:i]]
+    if len(hits) != 1:
+        raise ValueError("boot layout: no heap start in the setup code, cannot tell whether this image boots")
+    bss_len, bss_start, _, heap_word = words[hits[0] - 4:hits[0]]
+    if heap_word != bss_start + bss_len + HEAP_GAP:
+        raise ValueError(f"boot layout: heap start 0x{heap_word:08X} does not follow bss "
+                         f"0x{bss_start:08X} + {bss_len} B")
+    loaded_end = SETUP_HI
+    # sections start on a word, the linker leaves the up to three bytes in front of one out
+    for addr in range(SETUP_HI, bss_start):
+        if addr in ram:
+            loaded_end = addr + 1
+        elif addr - loaded_end >= 3:
+            break
+    if loaded_end != bss_start:
+        raise ValueError(f"boot layout: image is loaded up to 0x{loaded_end:08X} but bss starts at 0x{bss_start:08X}")
+    return {"size_bytes": len(raw), "loaded_end": loaded_end, "bss_end": bss_start + bss_len,
+            "heap_base": heap_word & ~15}
+
+
+def validate_boot_layout(raw: bytes) -> dict:
+    lay = read_boot_layout(raw)
+    over = [f"{what} {lay[key]:{fmt}} is {lay[key] - limit} B above {limit:{fmt}}"
+            for what, key, limit, fmt in (("rom heap start", "heap_base", PROVEN_HEAP_BASE, "#010x"),
+                                          ("loaded image end", "loaded_end", PROVEN_LOADED_END, "#010x"),
+                                          ("hcd size", "size_bytes", PROVEN_HCD_BYTES, "d")) if lay[key] > limit]
+    if over:
+        raise ValueError(
+            "boot layout: " + ", ".join(over) + ". the limits are the last layout that ran on hardware. the rom heap "
+            "starts behind bss, so a larger image leaves the rom less heap: 0x2218b0 froze after its banner and "
+            "0x221b90 never sent one. make code, data or bss smaller, or raise the limits after a hardware run")
+    return lay
+
+
 def make_write_rec(addr: int, data: bytes) -> bytes:
     return struct.pack("<HB I", OP_WRITE_RAM, 4 + len(data), addr) + data
 
@@ -212,6 +273,59 @@ def run_negative_hcd_tests() -> None:
     print(f"preflight negative tests: {len(cases)}/{len(cases)} rejected as expected")
 
 
+def make_boot_image(loaded: int, bss: int, pad: int = 0) -> bytes:
+    """smallest image with the startup literals, pad adds file bytes that change no address"""
+    end = SETUP_HI + loaded
+    setup = bytearray(SETUP_HI - SETUP_LO)
+    struct.pack_into("<5I", setup, 0xA0, bss, end, end - 12, end + bss + HEAP_GAP, HEAP_START_VAR)
+    raw = b""
+    for base, size in ((SETUP_HI, loaded), (PATCH_RAM_LO, pad)):
+        for off in range(0, size, 240):
+            raw += make_write_rec(base + off % 0xF000, b"\x00" * min(240, size - off))
+    return raw + make_write_rec(SETUP_LO, bytes(setup)) + make_launch_rec(0xFFFFFFFF)
+
+
+def run_boot_layout_tests() -> None:
+    loaded = PROVEN_LOADED_END - SETUP_HI
+    bss = PROVEN_HEAP_BASE - HEAP_GAP - PROVEN_LOADED_END
+    good = make_boot_image(loaded, bss)
+    validate_hcd_bytes(good)
+    lay = validate_boot_layout(good)
+    assert (lay["heap_base"], lay["loaded_end"]) == (PROVEN_HEAP_BASE, PROVEN_LOADED_END)
+    # the heap start is rounded down, so the last bytes of a step are free
+    validate_boot_layout(make_boot_image(loaded, bss + 15))
+
+    # a section boundary that needs padding is no hole
+    split = make_boot_image(loaded - 4, bss + 4)
+    split = split.replace(make_write_rec(SETUP_HI, b"\x00" * 240), make_write_rec(SETUP_HI, b"\x00" * 238))
+    assert validate_boot_layout(split)["loaded_end"] == PROVEN_LOADED_END - 4
+
+    cases = [
+        ("heap one step up", make_boot_image(loaded, bss + 16), "rom heap start"),
+        ("heap where one froze", make_boot_image(loaded, bss + 0x130), "rom heap start"),
+        ("heap where one sent no banner", make_boot_image(loaded, bss + 0x410), "rom heap start"),
+        ("one loaded byte more", make_boot_image(loaded + 1, bss - 1), "loaded image end"),
+        ("file too large", make_boot_image(loaded, bss, PROVEN_HCD_BYTES - len(good)), "hcd size"),
+        ("no startup code", make_write_rec(SETUP_LO, b"\x00" * 16) + make_launch_rec(0xFFFFFFFF), "no heap start"),
+        ("bss behind a gap", good.replace(struct.pack("<3I", bss, PROVEN_LOADED_END, PROVEN_LOADED_END - 12),
+                                          struct.pack("<3I", bss - 4, PROVEN_LOADED_END + 4, 0)), "is loaded up to"),
+        ("hole in the image", good.replace(make_write_rec(SETUP_HI, b"\x00" * 240),
+                                           make_write_rec(SETUP_HI, b"\x00" * 236)), "is loaded up to"),
+        ("heap off bss", good.replace(struct.pack("<I", PROVEN_HEAP_BASE), struct.pack("<I", PROVEN_HEAP_BASE - 64)),
+         "does not follow bss"),
+    ]
+    for name, blob, why in cases:
+        validate_hcd_bytes(blob)
+        try:
+            validate_boot_layout(blob)
+        except ValueError as e:
+            if why not in str(e):
+                raise AssertionError(f"boot layout gate rejected {name} for another reason: {e}")
+            continue
+        raise AssertionError(f"boot layout gate failed to reject: {name}")
+    print(f"boot layout tests: {len(cases)}/{len(cases)} rejected as expected")
+
+
 def verify_sdp_bytes(blob: bytes) -> list:
     if len(blob) < 2 or blob[0] != 0x35:
         raise ValueError("sdp outer element is not SEQ_1 (0x35)")
@@ -231,17 +345,17 @@ def verify_sdp_bytes(blob: bytes) -> list:
     return rec_lens
 
 
-def extract_sdp_from_elf(elf_path: str, nm_bin: str) -> bytes:
+def extract_symbol(elf_path: str, nm_bin: str, name: str) -> bytes:
     out = subprocess.check_output([nm_bin, "-S", elf_path], text=True)
     addr = size = None
     for line in out.splitlines():
         parts = line.split()
-        if len(parts) >= 4 and parts[3] == "sp1_mid_sdp_db":
+        if len(parts) >= 4 and parts[3] == name:
             addr = int(parts[0], 16)
             size = int(parts[1], 16)
             break
     if addr is None:
-        raise ValueError("sp1_mid_sdp_db symbol not found")
+        raise ValueError(f"{name} symbol not found")
     objdump_bin = nm_bin[:-2] + "objdump"
     dump = subprocess.check_output([
         objdump_bin, "-s",
@@ -258,7 +372,7 @@ def extract_sdp_from_elf(elf_path: str, nm_bin: str) -> bytes:
                 if len(tok) in (2, 4, 6, 8) and all(c in "0123456789abcdef" for c in tok):
                     data.extend(bytes.fromhex(tok))
     if len(data) != size:
-        raise ValueError(f"extracted sdp size {len(data)} != symbol size {size}")
+        raise ValueError(f"extracted {name} size {len(data)} != symbol size {size}")
     return bytes(data)
 
 
@@ -295,7 +409,7 @@ def verify_elf(elf_path: str, installer_path: str, nm_bin: str) -> dict:
     if total_patches > MAX_PATCHES:
         raise ValueError(f"patch count {total_patches} > {MAX_PATCHES}")
 
-    sdp_bytes = extract_sdp_from_elf(elf_path, nm_bin)
+    sdp_bytes = extract_symbol(elf_path, nm_bin, "sp1_mid_sdp_db")
     rec_lens = verify_sdp_bytes(sdp_bytes)
     if rec_lens != [56, 56, 56, 59] or len(sdp_bytes) != 237:
         raise ValueError(f"unexpected sdp layout: total={len(sdp_bytes)} recs={rec_lens}")
@@ -311,7 +425,14 @@ def verify_elf(elf_path: str, installer_path: str, nm_bin: str) -> dict:
     }
 
 
-def verify_ram_map(report_path: str) -> dict:
+def configured_pools(elf_path: str, nm_bin: str) -> tuple:
+    """bytes the stack pools and the audio buffers take, as the image asks for them"""
+    pools = struct.unpack("<8H", extract_symbol(elf_path, nm_bin, "sp1_mid_cfg_buf_pools"))
+    _, tx, codec = struct.unpack("<3I", extract_symbol(elf_path, nm_bin, "sp1_mid_audio_buf_config"))
+    return sum(size * count for size, count in zip(pools[::2], pools[1::2])), tx + codec
+
+
+def verify_ram_map(report_path: str, stack_pools: int = 36576, audio_buffers: int = 24576) -> dict:
     txt = open(report_path, "r").read()
     m_free = re.search(r"ram \(SRAM\): free 0x([0-9A-Fa-f]+) - 0x([0-9A-Fa-f]+) size \((\d+)\)", txt)
     m_used = re.search(r"ram \(SRAM\): used 0x([0-9A-Fa-f]+) - 0x([0-9A-Fa-f]+) size \((\d+)\)", txt)
@@ -320,13 +441,13 @@ def verify_ram_map(report_path: str) -> dict:
     free_before_dyn = int(m_free.group(3))
     static_used = int(m_used.group(3))
     deductions = {
-        "bt_stack_pools": 17520,
+        "bt_stack_pools": stack_pools,
         "uart_rx_pool_4x512": 2048,
         "ctl_tx_pool_8x64": 512,
-        "audio_tx_pool_8x1600": 12800,
-        "sdk_audio_buffers_8k_8k": 16384,
+        "audio_tx_pool_12x1600": 19200,
+        "sdk_audio_buffers": audio_buffers,
         "direct_load_overhead": 4978,
-        "rtos_allowance": 20000,
+        "rtos_allowance": 20000,  # a guess, the rom does not tell what it takes for itself
     }
     dyn_total = sum(deductions.values())
     remaining = free_before_dyn - dyn_total
@@ -443,6 +564,7 @@ def main() -> int:
         ap.error("--hcd is required without --selftest")
     if args.selftest:
         run_negative_hcd_tests()
+        run_boot_layout_tests()
     if not args.hcd:
         return 0
 
@@ -457,6 +579,12 @@ def main() -> int:
         print(f"  sram:      0x{h['sram_range'][0]:08X}..0x{h['sram_range'][1]:08X} ({h['sram_bytes']} B)")
     print(f"  uart_1m_8n1_time: {h['uart_1m_time_s']:.3f} s")
 
+    lay = validate_boot_layout(hcd_raw)
+    print(f"boot layout: PASS loaded_end=0x{lay['loaded_end']:08X} bss_end=0x{lay['bss_end']:08X} "
+          f"heap=0x{lay['heap_base']:08X}")
+    print(f"  below the proven limits: heap {PROVEN_HEAP_BASE - lay['heap_base']} B, "
+          f"loaded {PROVEN_LOADED_END - lay['loaded_end']} B, hcd {PROVEN_HCD_BYTES - lay['size_bytes']} B")
+
     if args.elf and args.installer:
         e = verify_elf(args.elf, args.installer, args.nm)
         print(f"elf: PASS undef={e['undef_count']} forbidden={e['forbidden_count']} "
@@ -464,7 +592,7 @@ def main() -> int:
         print(f"  sdp: total={e['sdp_total_bytes']} B inner={e['sdp_inner_bytes']} B recs={e['sdp_record_lens']}")
 
     if args.report:
-        r = verify_ram_map(args.report)
+        r = verify_ram_map(args.report, *(configured_pools(args.elf, args.nm) if args.elf else ()))
         print(f"ram: PASS static={r['static_used']} B free_before_dyn={r['free_before_dyn']} B "
               f"dyn={r['dyn_total']} B remaining={r['remaining']} B")
 

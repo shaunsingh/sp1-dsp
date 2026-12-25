@@ -19,6 +19,7 @@
 #define SP1_SPATIAL_ITD_CF_LEN     32U
 #define SP1_SPATIAL_ER_LEN         256U
 #define SP1_SPATIAL_AP_LEN         37U
+#define SP1_SPATIAL_ROOM_LEN       1280U // 26.7 ms
 
 typedef enum {
     SP1_SPATIAL_OFF = 0,
@@ -72,6 +73,11 @@ typedef struct {
 #endif
 
     sp1_spatial_bq_st_t pq_l[2], pq_r[2];
+
+    // dolby only, l/r interleaved
+    uint32_t room_wr;
+    float room_lp_l, room_lp_r;
+    float room[2U * SP1_SPATIAL_ROOM_LEN];
 } sp1_spatial_state_t;
 
 static inline float sp1_spatial_fader_gain(float pos)

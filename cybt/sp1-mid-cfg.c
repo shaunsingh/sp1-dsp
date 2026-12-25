@@ -22,7 +22,7 @@ static const char g_dev_name[] = "SP1 (Bluetooth)";
 
 const wiced_bt_cfg_settings_t sp1_mid_cfg_settings = {
     .device_name = (uint8_t *)g_dev_name,
-    .device_class = { 0x24, 0x04, 0x1C },
+    .device_class = { 0x24, 0x04, 0x18 },
     .security_requirement_mask = (BTM_SEC_IN_AUTHENTICATE | BTM_SEC_OUT_AUTHENTICATE | BTM_SEC_ENCRYPT),
     .max_simultaneous_links = 3,
     .br_edr_scan_cfg = {
@@ -36,17 +36,17 @@ const wiced_bt_cfg_settings_t sp1_mid_cfg_settings = {
     .ble_scan_cfg = {
         .scan_mode = BTM_BLE_SCAN_MODE_ACTIVE,
         .high_duty_scan_interval = 96,
-        .high_duty_scan_window = 48,
+        .high_duty_scan_window = 16, /* 10 ms of every 60, a running stream needs the rest */
         .high_duty_scan_duration = 15,
         .low_duty_scan_interval = 2048,
         .low_duty_scan_window = 18,
         .low_duty_scan_duration = 0,
         .high_duty_conn_scan_interval = 96,
         .high_duty_conn_scan_window = 48,
-        .high_duty_conn_duration = 15,
+        .high_duty_conn_duration = 10,
         .low_duty_conn_scan_interval = 2048,
         .low_duty_conn_scan_window = 18,
-        .low_duty_conn_duration = 0,
+        .low_duty_conn_duration = 2, /* zero never ends, so no failure would ever be told */
         .conn_min_interval = 24,
         .conn_max_interval = 40,
         .conn_latency = 0,
@@ -84,14 +84,15 @@ const wiced_bt_cfg_settings_t sp1_mid_cfg_settings = {
     .max_pwr_db_val = 10, /* sdk range is 0..10 db */
 };
 
-/* pool 0: 64*16=1024, pool 1: 360*6=2160, pool 2: 1024*8=8192, pool 3: 1024*6=6144
- * total stack buffer pools: 17,520 bytes
+/* pool 0: 64*24=1536, pool 1: 360*12=4320, pool 2: 1024*16=16384, pool 3: 1024*14=14336
+ * total stack buffer pools: 36,576 bytes
+ * received aac, sent sbc and all signalling share the 1024 byte buffers of both links
  */
 const wiced_bt_cfg_buf_pool_t sp1_mid_cfg_buf_pools[WICED_BT_CFG_NUM_BUF_POOLS] = {
-    {   64, 16 },
-    {  360,  6 },
-    { 1024,  8 },
-    { 1024,  6 },
+    {   64, 24 },
+    {  360, 12 },
+    { 1024, 16 },
+    { 1024, 14 },
 };
 
 /* source sbc encode uses 8 kb codec buffer and 16 kb tx buffer

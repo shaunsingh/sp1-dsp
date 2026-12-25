@@ -48,13 +48,29 @@ static inline void sp1_prepare_profile(const sp1_peq_profile_t *p, sp1_peq_prepa
 	sp1_prepare_profile_with_floor(p, sp1_match_floor(), bank);
 }
 
+// 10.4 ms both ways, the pace of the loudness filter
+#define SP1_INPUT_ALPHA       0.002f
+#define SP1_INPUT_BLOCK_ALPHA 0.12f
+
 typedef struct { float current, target, db, held_db; } sp1_input_t;
+
+// what the eq alone needs, loudness follows from this and must not feed back into it
+static inline float sp1_base_reserve(float peak, float floor_db)
+{
+	return fmaxf(fmaxf(0.0f, floor_db), peak + 0.5f);
+}
 
 static inline float sp1_input_reserve_with_floor(float peak, float floor_db,
 						 const sp1_loudness_state_t *loud)
 {
 	// Tone boost uses the soft knee instead of ducking the whole track
-	return fmaxf(fmaxf(0.0f, floor_db), peak + 0.5f) + fmaxf(0.0f, loud->peak_boost_db);
+	return sp1_base_reserve(peak, floor_db) + fmaxf(0.0f, loud->peak_boost_db);
+}
+
+// a bt headset plays at the level its own slider shows, the volume with the reserve handed back
+static inline float sp1_loudness_level_db(float vol_db, float base_db, bool bt)
+{
+	return fminf(0.0f, vol_db + (bt ? base_db : 0.0f));
 }
 
 static inline float sp1_input_reserve(float peak, const sp1_loudness_state_t *loud)
@@ -110,15 +126,27 @@ static inline void sp1_input_trim(sp1_input_t *s, float *lr, size_t frames)
 #endif
 		return;
 	}
-	// asymmetric smooth ramp avoids 1-sample attack click and long dropout
+	// peaks meanwhile belong to the lookahead
 	float gain = s->current;
-	float alpha = (s->target < gain) ? 0.015f : 0.002f;
+	const float alpha = SP1_INPUT_ALPHA;
 	for (size_t i = 0; i < frames; ++i) {
 		gain += (s->target - gain) * alpha;
 		lr[2*i] *= gain;
 		lr[2*i+1] *= gain;
 	}
 	s->current = gain;
+}
+
+// the output trim hands the reserve back, so it follows where the reserve really stands and not where it is headed
+// net is the level of both together, want the reserve gain it was made for, once per block after the input trim
+static inline float sp1_output_trim(float *net, const sp1_input_t *s, float want, float trim)
+{
+	const float level = want * trim;
+
+	// a volume move alone and a mute keep their own short ramp
+	if (s->current == want || level == 0.0f || *net == 0.0f) *net = level;
+	else *net += (level - *net) * SP1_INPUT_BLOCK_ALPHA;
+	return s->current == want || level == 0.0f ? trim : *net / s->current;
 }
 
 #endif

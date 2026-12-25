@@ -51,15 +51,16 @@ int cybt_avrc_ct_connect(const struct cybt_caps *caps, const uint8_t bd_addr[6],
 }
 
 static int ct_handle(const struct cybt_caps *caps, uint16_t opcode, uint16_t handle,
-                     uint8_t volume, uint8_t *out, size_t out_cap)
+                     uint8_t volume, uint8_t tag, uint8_t *out, size_t out_cap)
 {
     if (!out) return CYBT_ERR_ARG;
     if (volume > 100u) return CYBT_ERR_RANGE;
     if (caps && !cybt_caps_has_group(caps, CYBT_GROUP_AVRC_CONTROLLER)) return CYBT_ERR_UNSUPPORTED;
-    uint8_t p[3];
+    uint8_t p[4];
     cybt_wr16(p, handle);
     p[2] = volume;
-    uint16_t n = opcode == CYBT_CMD_AVRC_CT_VOLUME_LEVEL ? 3u : 2u;
+    p[3] = tag;
+    uint16_t n = opcode != CYBT_CMD_AVRC_CT_VOLUME_LEVEL ? 2u : tag ? 4u : 3u;
     return cybt_avrc_encode_frame(opcode, p, n, out, out_cap);
 }
 
@@ -68,15 +69,15 @@ int cybt_avrc_ct_handle_cmd(const struct cybt_caps *caps, uint16_t opcode,
 {
     if ((opcode >= CYBT_CMD_AVRC_CT_DISCONNECT && opcode <= CYBT_CMD_AVRC_CT_VOLUME_DOWN) ||
         (opcode >= CYBT_CMD_AVRC_CT_GET_PLAY_STATUS && opcode <= CYBT_CMD_AVRC_CT_MUTE)) {
-        return ct_handle(caps, opcode, handle, 0, out, out_cap);
+        return ct_handle(caps, opcode, handle, 0, 0, out, out_cap);
     }
     return CYBT_ERR_ARG;
 }
 
 int cybt_avrc_ct_set_volume_pct(const struct cybt_caps *caps, uint16_t handle,
-                                uint8_t volume_pct, uint8_t *out, size_t out_cap)
+                                uint8_t volume_pct, uint8_t tag, uint8_t *out, size_t out_cap)
 {
-    return ct_handle(caps, CYBT_CMD_AVRC_CT_VOLUME_LEVEL, handle, volume_pct, out, out_cap);
+    return ct_handle(caps, CYBT_CMD_AVRC_CT_VOLUME_LEVEL, handle, volume_pct, tag, out, out_cap);
 }
 
 int cybt_avrc_decode_event(uint16_t opcode, const uint8_t *payload, size_t len,
@@ -104,6 +105,7 @@ int cybt_avrc_decode_event(uint16_t opcode, const uint8_t *payload, size_t len,
         const bool status = len >= 9u;
         if (status) out->status = payload[6];
         out->handle = cybt_rd16(payload + (status ? 7 : 6));
+        if (!ct && len >= 10u) out->tag = payload[9];
         break;
     }
     case CYBT_EVT_AVRC_CT_DISCONNECTED:
@@ -112,12 +114,15 @@ int cybt_avrc_decode_event(uint16_t opcode, const uint8_t *payload, size_t len,
         out->handle = cybt_rd16(payload);
         break;
     case CYBT_EVT_AVRC_TG_VOLUME_LEVEL:
+    case CYBT_EVT_AVRC_CT_VOLUME_LEVEL:
     case CYBT_EVT_AVRC_CT_PLAY_STATUS:
         if (len < 3u) return CYBT_ERR_MALFORMED;
         out->handle = cybt_rd16(payload);
-        if (opcode == CYBT_EVT_AVRC_TG_VOLUME_LEVEL) {
-            out->kind = CYBT_AVRC_EVT_TG_VOLUME_LEVEL;
+        if (opcode != CYBT_EVT_AVRC_CT_PLAY_STATUS) {
+            out->kind = opcode == CYBT_EVT_AVRC_TG_VOLUME_LEVEL ? CYBT_AVRC_EVT_TG_VOLUME_LEVEL
+                                                                : CYBT_AVRC_EVT_CT_VOLUME_LEVEL;
             out->volume = payload[2];
+            out->command = opcode == CYBT_EVT_AVRC_CT_VOLUME_LEVEL && len >= 4u && payload[3] == 1u;
         } else {
             out->kind = CYBT_AVRC_EVT_CT_PLAY_STATUS;
             out->status = payload[2];
@@ -129,6 +134,11 @@ int cybt_avrc_decode_event(uint16_t opcode, const uint8_t *payload, size_t len,
         out->kind = opcode == CYBT_EVT_AVRC_CT_COMMAND_STATUS ? CYBT_AVRC_EVT_CT_STATUS
                                                              : CYBT_AVRC_EVT_TG_STATUS;
         out->status = payload[0];
+        // v2 names the level the phone took or the volume command of the headset, stock has neither
+        out->volume = 0xffu;
+        if (len < 2u) break;
+        if (opcode == CYBT_EVT_AVRC_TG_COMMAND_STATUS) out->volume = payload[1];
+        else out->tag = payload[1];
         break;
     default:
         return CYBT_ERR_UNSUPPORTED;

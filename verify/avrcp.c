@@ -1,4 +1,5 @@
 #include "avrcp.h"
+#include "btv2.h"
 
 #include <assert.h>
 #include <math.h>
@@ -22,7 +23,7 @@ static void test_caps_gating(void)
 
     assert(cybt_avrc_ct_handle_cmd(&caps, CYBT_CMD_AVRC_CT_PLAY, 1, out, sizeof(out))
            == CYBT_ERR_UNSUPPORTED);
-    assert(cybt_avrc_ct_set_volume_pct(&caps, 1, 50, out, sizeof(out))
+    assert(cybt_avrc_ct_set_volume_pct(&caps, 1, 50, 0, out, sizeof(out))
            == CYBT_ERR_UNSUPPORTED);
 
     assert(!cybt_caps_parse_version(&caps, version, 8));
@@ -67,10 +68,15 @@ static void test_avrc_encoders(void)
            == CYBT_ERR_ARG);
     assert(cybt_avrc_ct_handle_cmd(&caps, CYBT_CMD_AVRC_CT_PLAY, 1, buf, 6) == CYBT_ERR_BUF);
 
-    assert(cybt_avrc_ct_set_volume_pct(&caps, 7, 75, buf, sizeof(buf)) == 8);
+    assert(cybt_avrc_ct_set_volume_pct(&caps, 7, 75, 0, buf, sizeof(buf)) == 8);
     const uint8_t expect_vol[] = { 0x19, 0x13, 0x11, 0x03, 0x00, 0x07, 0x00, 75 };
     assert(memcmp(buf, expect_vol, sizeof(expect_vol)) == 0);
-    assert(cybt_avrc_ct_set_volume_pct(&caps, 0x0007u, 101u, buf, sizeof(buf)) == CYBT_ERR_RANGE);
+    // stock takes three bytes, our controller gets a tag behind them
+    assert(cybt_avrc_ct_set_volume_pct(&caps, 7, 75, 255, buf, sizeof(buf)) == 9);
+    const uint8_t expect_tag[] = { 0x19, 0x13, 0x11, 0x04, 0x00, 0x07, 0x00, 75, 255 };
+    assert(memcmp(buf, expect_tag, sizeof(expect_tag)) == 0);
+    assert(cybt_avrc_ct_set_volume_pct(&caps, 7, 75, 1, buf, 8) == CYBT_ERR_BUF);
+    assert(cybt_avrc_ct_set_volume_pct(&caps, 0x0007u, 101u, 1, buf, sizeof(buf)) == CYBT_ERR_RANGE);
 }
 
 static void test_avrc_decoder(void)
@@ -84,7 +90,12 @@ static void test_avrc_decoder(void)
 
     const uint8_t tg_status[] = { 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x00, 0x04, 0x01 };
     assert(cybt_avrc_decode_event(CYBT_EVT_AVRC_TG_CONNECTED, tg_status, sizeof(tg_status), &ev) == CYBT_OK);
-    assert(ev.handle == 0x0104u && ev.status == 0u);
+    assert(ev.handle == 0x0104u && ev.status == 0u && ev.tag == 0u);
+    // our controller numbers the channels of the phone
+    const uint8_t tg_gen[] = { 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF, 0x00, 0x04, 0x01, 0xC8 };
+    assert(sizeof(tg_gen) == BTV2_EVT_AVRC_TG_CONN_LEN);
+    assert(cybt_avrc_decode_event(CYBT_EVT_AVRC_TG_CONNECTED, tg_gen, sizeof(tg_gen), &ev) == CYBT_OK);
+    assert(ev.handle == 0x0104u && ev.status == 0u && ev.tag == 0xC8u);
 
     const uint8_t tg_vol[] = { 0x04, 0x00, 0x55 };
     assert(cybt_avrc_decode_event(CYBT_EVT_AVRC_TG_VOLUME_LEVEL, tg_vol, sizeof(tg_vol), &ev) == CYBT_OK);
@@ -133,12 +144,23 @@ static void test_vol_roundtrip_and_status(void)
     const uint8_t status[] = {CYBT_STATUS_SUCCESS, CYBT_STATUS_IN_PROGRESS, CYBT_STATUS_WRONG_STATE};
     for (size_t i = 0; i < sizeof(status); ++i) {
         assert(cybt_avrc_decode_event(CYBT_EVT_AVRC_TG_COMMAND_STATUS, status + i, 1, &ev) == CYBT_OK);
-        assert(ev.kind == CYBT_AVRC_EVT_TG_STATUS && ev.status == status[i]);
+        assert(ev.kind == CYBT_AVRC_EVT_TG_STATUS && ev.status == status[i] && ev.volume == 255u);
+        // our controller adds the level it is about
+        const uint8_t took[] = {status[i], 60u};
+        assert(cybt_avrc_decode_event(CYBT_EVT_AVRC_TG_COMMAND_STATUS, took, 2, &ev) == CYBT_OK);
+        assert(ev.kind == CYBT_AVRC_EVT_TG_STATUS && ev.status == status[i] && ev.volume == 60u);
         assert(cybt_avrc_decode_event(CYBT_EVT_AVRC_CT_COMMAND_STATUS, status + i, 1, &ev) == CYBT_OK);
-        assert(ev.kind == CYBT_AVRC_EVT_CT_STATUS && ev.status == status[i]);
+        assert(ev.kind == CYBT_AVRC_EVT_CT_STATUS && ev.status == status[i] && !ev.tag);
+        // or the tag of the volume command, which is no level
+        assert(cybt_avrc_decode_event(CYBT_EVT_AVRC_CT_COMMAND_STATUS, took, 2, &ev) == CYBT_OK);
+        assert(ev.kind == CYBT_AVRC_EVT_CT_STATUS && ev.status == status[i] && ev.tag == 60u && ev.volume == 255u);
     }
 
-    for (uint8_t pct = 0; pct <= 100; ++pct) check_volume(pct);
+    for (uint8_t pct = 0; pct <= 100; ++pct) {
+        check_volume(pct);
+        assert(btv2_vol_to_pct(btv2_pct_to_vol(pct)) == pct);
+    }
+    assert(btv2_pct_to_vol(100) == 127 && btv2_pct_to_vol(255) == 127 && btv2_vol_to_pct(0) == 0);
 
     for (uint8_t vol = 0U; vol <= 127U; vol++) {
         uint8_t payload[] = { 0x04, 0x00, vol };
@@ -148,6 +170,18 @@ static void test_vol_roundtrip_and_status(void)
         uint8_t pct = (ev.volume > 100U) ? 100U : ev.volume;
         assert(pct == (vol > 100U ? 100U : vol));
         check_volume(pct);
+        // a turn at the headset never looks like the slider of the phone
+        assert(cybt_avrc_decode_event(CYBT_EVT_AVRC_CT_VOLUME_LEVEL, payload, 3, &ev) == CYBT_OK);
+        assert(ev.kind == CYBT_AVRC_EVT_CT_VOLUME_LEVEL && ev.handle == 4 && ev.volume == vol && !ev.command);
+        // our controller tells a command from a notice, for the headset only
+        for (uint8_t command = 0U; command <= 1U; ++command) {
+            const uint8_t told[BTV2_EVT_AVRC_CT_VOL_LEN] = { 0x04, 0x00, vol, command };
+
+            assert(cybt_avrc_decode_event(SP1_EVT_AVRC_CT_VOL_LEVEL, told, sizeof(told), &ev) == CYBT_OK);
+            assert(ev.kind == CYBT_AVRC_EVT_CT_VOLUME_LEVEL && ev.handle == 4 && ev.volume == vol && ev.command == (command == 1U));
+            assert(cybt_avrc_decode_event(CYBT_EVT_AVRC_TG_VOLUME_LEVEL, told, sizeof(told), &ev) == CYBT_OK && !ev.command);
+        }
+        assert(cybt_avrc_decode_event(CYBT_EVT_AVRC_CT_VOLUME_LEVEL, payload, 2, &ev) == CYBT_ERR_MALFORMED);
     }
 }
 

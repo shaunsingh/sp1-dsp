@@ -296,15 +296,16 @@ static void test_lfe_gain(void)
     sp1_atmos_state_t s;
     sp1_atmos_init(&s);
     sp1_atmos_process_f32_to_stereo(&s, in8, out2, N_FRAMES);
-    const float initial = powf(10.0f, 3.5f / 20.0f);
+    const float initial = 1.0f;
     assert(fabsf(out2[2U * N_FRAMES - 2U] - 0.25f * initial) < 0.001f);
-    sp1_atmos_set_lfe_gain_db(&s, 0.0f);
+    const float up = powf(10.0f, 3.5f / 20.0f);
+    sp1_atmos_set_lfe_gain_db(&s, 3.5f);
     sp1_atmos_process_f32_to_stereo(&s, in8, out2, 17U);
-    sp1_atmos_set_lfe_gain_db(&s, 0.0f);
+    sp1_atmos_set_lfe_gain_db(&s, 3.5f);
     sp1_atmos_process_f32_to_stereo(&s, in8, out2 + 34U, SP1_ATMOS_XFADE_FRAMES - 17U);
     for (size_t i = 0; i < SP1_ATMOS_XFADE_FRAMES; ++i) {
         const float t = (float)(i + 1U) / (float)SP1_ATMOS_XFADE_FRAMES;
-        assert(fabsf(out2[2U * i] - 0.25f * (initial + t * (1.0f - initial))) < 0.001f);
+        assert(fabsf(out2[2U * i] - 0.25f * (initial + t * (up - initial))) < 0.001f);
     }
     sp1_atmos_set_lfe_gain_db(&s, -6.0f);
     sp1_atmos_process_f32_to_stereo(&s, in8, out2, 23U);
@@ -351,12 +352,12 @@ static void test_dual_target_and_pair_dist(void)
         ea += (double)out_a[i] * (double)out_a[i];
     }
     assert(ea > ed * 4.0);
-    // room_scale clamps to [0.16667, 2.40] and scales room tail energy cleanly
+    // the distance stops at close and far and scales room tail energy cleanly
     sp1_atmos_init(&sd);
     sp1_atmos_init(&sa);
-    sp1_atmos_set_room_scale(&sd, 0.0f);
-    sp1_atmos_set_room_scale(&sa, 9.0f);
-    assert(fabsf(sd.room_scale - 0.16667f) < 1e-4f && fabsf(sa.room_scale - 2.40f) < 1e-4f);
+    sp1_atmos_set_distance(&sd, -1.0f);
+    sp1_atmos_set_distance(&sa, 9.0f);
+    assert(sd.distance == 0.0f && sa.distance == 2.0f);
     sp1_atmos_process_f32_to_stereo(&sd, in8, out_d, N_FRAMES);
     sp1_atmos_process_f32_to_stereo(&sa, in8, out_a, N_FRAMES);
     assert(check_finite_buf(out_d, N_FRAMES * 2U) && check_finite_buf(out_a, N_FRAMES * 2U));
@@ -366,7 +367,145 @@ static void test_dual_target_and_pair_dist(void)
         ea += (double)out_a[i] * (double)out_a[i];
     }
     assert(ea > ed * 4.0);
-    printf("  [8] PASS: dual dolby/apple target, pair weights, and room_scale [0.167..2.40]\n");
+    printf("  [8] PASS: dual dolby/apple target, pair weights, and distance close..far\n");
+}
+
+static double tail(const float *lr)
+{
+    double e = 0.0;
+    for (size_t i = 800; i < 2U * N_FRAMES; ++i) e += (double)lr[i] * (double)lr[i];
+    return e;
+}
+
+static void check_room(const sp1_atmos_room_t *r, float rt60, float damp, float wet, float dry, const float send[4])
+{
+    const unsigned delay[4] = { SP1_ATMOS_FDN_D0, SP1_ATMOS_FDN_D1, SP1_ATMOS_FDN_D2, SP1_ATMOS_FDN_D3 };
+    // each delay line has to lose 60 db over rt60, the 0.5 is the hadamard scale
+    double g[4];
+    for (unsigned i = 0; i < 4U; ++i) g[i] = 0.5 * pow(10.0, -3.0 * delay[i] / (48000.0 * (double)rt60));
+    // the outer pair comes down until both ears return the same energy
+    const double even = sqrt((g[1] * g[1] + g[2] * g[2]) / (g[0] * g[0] + g[3] * g[3]));
+    assert(even <= 1.01 && even > 0.6);
+    for (unsigned i = 0; i < 4U; ++i) assert(fabs(r->g[i] - g[i] * (i == 0U || i == 3U ? even : 1.0)) < 1e-6);
+    assert(fabsf(r->damp - damp) < 1e-6f && fabsf(r->wet - wet) < 1e-6f && fabsf(r->dry - dry) < 1e-6f);
+    for (unsigned p = 0; p < 4U; ++p) assert(fabsf(r->send[p] - send[p]) < 1e-5f);
+}
+
+// the fader runs along close, mid and far and nothing is applied twice
+static void test_distance(void)
+{
+    static float in8[N_FRAMES * 8U], fader[N_FRAMES * 2U], fixed[N_FRAMES * 2U];
+    const sp1_atmos_binaural_mode_t N = SP1_ATMOS_NEAR, M = SP1_ATMOS_MID, F = SP1_ATMOS_FAR, O = SP1_ATMOS_OFF;
+    const float c = 0.16667f, f = 2.4f;
+    const sp1_atmos_binaural_mode_t mid[4] = { M, M, M, M }, mixed[4] = { N, M, F, O };
+    sp1_atmos_room_t r, was;
+
+    static const struct { float rt60, damp, wet, dry; } want[SP1_ATMOS_TARGET_COUNT][4] = {
+        // close, mid, far and halfway from close to mid
+        [SP1_ATMOS_TARGET_DOLBY] = { { 0.07f, 0.88f, 0.06f, 1.0f }, { 0.12f, 0.85f, 0.10f, 0.99f },
+                                     { 0.20f, 0.82f, 0.17f, 0.97f }, { 0.095f, 0.865f, 0.08f, 0.995f } },
+        [SP1_ATMOS_TARGET_APPLE] = { { 0.04f, 0.90f, 0.035f, 1.0f }, { 0.08f, 0.88f, 0.06f, 0.995f },
+                                     { 0.14f, 0.85f, 0.10f, 0.98f }, { 0.06f, 0.89f, 0.0475f, 0.9975f } },
+    };
+    static const float at[4] = { 0.0f, 1.0f, 2.0f, 0.5f };
+
+    for (unsigned t = 0; t < SP1_ATMOS_TARGET_COUNT; ++t) {
+        const sp1_atmos_target_t target = (sp1_atmos_target_t)t;
+        for (unsigned i = 0; i < 4U; ++i) {
+            sp1_atmos_design_room(&r, target, at[i], mid);
+            check_room(&r, want[t][i].rt60, want[t][i].damp, want[t][i].wet, want[t][i].dry, (const float[4]){ 1, 1, 1, 1 });
+            // a pair keeps its send relative to mid all the way, off stays silent
+            sp1_atmos_design_room(&r, target, at[i], mixed);
+            check_room(&r, want[t][i].rt60, want[t][i].damp, want[t][i].wet, want[t][i].dry, (const float[4]){ c, 1, f, 0 });
+        }
+        // it only ever grows on the way and has no jump
+        sp1_atmos_design_room(&was, target, 0.0f, mixed);
+        for (unsigned i = 1; i <= 2000U; ++i) {
+            sp1_atmos_design_room(&r, target, (float)i * 0.001f, mixed);
+            assert(r.wet >= was.wet && r.wet - was.wet < 2e-4f && r.dry <= was.dry && was.dry - r.dry < 1e-4f);
+            for (unsigned k = 0; k < 4U; ++k) {
+                assert(r.g[k] >= was.g[k] && r.g[k] < 0.5f);
+                assert(r.send[k] == was.send[k] && r.send[k] <= f);
+            }
+            was = r;
+        }
+        sp1_atmos_design_room(&r, target, NAN, mid);
+        check_room(&r, want[t][0].rt60, want[t][0].damp, want[t][0].wet, want[t][0].dry, (const float[4]){ 1, 1, 1, 1 });
+    }
+
+    // what is heard at both ends and in the middle is exactly the fixed distance, for either target
+    for (unsigned ch = 0; ch < 8U; ++ch) in8[ch] = 0.5f;
+    for (unsigned target = 0; target < 2U; ++target) {
+        double e[3];
+        for (unsigned i = 0; i < 3U; ++i) {
+            sp1_atmos_state_t a, b;
+            sp1_atmos_init(&a);
+            sp1_atmos_init(&b);
+            sp1_atmos_set_target(&a, (sp1_atmos_target_t)target);
+            sp1_atmos_set_target(&b, (sp1_atmos_target_t)target);
+            sp1_atmos_set_distance(&a, (float)i);
+            sp1_atmos_set_mode(&b, (sp1_atmos_binaural_mode_t)(SP1_ATMOS_NEAR + i));
+            // the mode switch fades in from silence, that is not part of the room
+            a.xfade_arm = b.xfade_arm = false;
+            sp1_atmos_process_f32_to_stereo(&a, in8, fader, N_FRAMES);
+            sp1_atmos_process_f32_to_stereo(&b, in8, fixed, N_FRAMES);
+            assert(memcmp(fader, fixed, sizeof(fader)) == 0);
+            e[i] = tail(fader);
+        }
+        assert(e[0] * 2.0 < e[1] && e[1] * 2.0 < e[2]);
+    }
+
+    // sweeping under a tone clicks no more than the tone itself moves, out of either end
+    sp1_atmos_state_t s;
+    sp1_atmos_init(&s);
+    float last = 0.0f, step = 0.0f;
+    for (unsigned b = 0; b < 800U; ++b) {
+        sp1_atmos_set_distance(&s, 1.0f + (float)sin(b * 0.03));
+        for (unsigned i = 0; i < 64U; ++i) {
+            const float x = (float)(0.2 * sin(2.0 * 3.14159265358979 * 200.0 * (b * 64U + i) / 48000.0));
+            for (unsigned ch = 0; ch < 8U; ++ch) in8[8U * i + ch] = ch == 3U ? 0.0f : x;
+        }
+        sp1_atmos_process_f32_to_stereo(&s, in8, fader, 64U);
+        assert(check_finite_buf(fader, 128U));
+        for (unsigned i = 0; i < 64U; ++i) {
+            if (b > 40U && fabsf(fader[2U * i] - last) > step) step = fabsf(fader[2U * i] - last);
+            last = fader[2U * i];
+        }
+    }
+    assert(step < 0.05f);
+    printf("  [10] PASS: fader 0/50/100%% is close/mid/far, pairs keep their offset, sweep |dy| = %.4f\n", (double)step);
+}
+
+// what comes back from the room after the direct sound, 60 hz against 1 khz
+static double room_level(double hz)
+{
+    enum { ON = 24000, OFF_AT = 24000 + 353 };
+    static float in8[(ON + N_FRAMES) * 8U], out[(ON + N_FRAMES) * 2U];
+    sp1_atmos_state_t s;
+    memset(in8, 0, sizeof(in8));
+    for (size_t i = 0; i < ON; ++i) {
+        const double fade = i < 4800U ? (double)i / 4800.0 : i > ON - 4800U ? (double)(ON - i) / 4800.0 : 1.0;
+        in8[8U * i + 4U] = (float)(0.5 * fade * sin(2.0 * 3.14159265358979 * hz * (double)i / 48000.0));
+    }
+    double e[2];
+    for (unsigned dry = 0; dry < 2U; ++dry) {
+        sp1_atmos_init(&s);
+        for (unsigned p = 0; p < SP1_ATMOS_PAIR_COUNT && dry; ++p)
+            sp1_atmos_set_pair_dist(&s, (sp1_atmos_pair_id_t)p, SP1_ATMOS_OFF);
+        static float ref[(ON + N_FRAMES) * 2U];
+        sp1_atmos_process_f32_to_stereo(&s, in8, dry ? ref : out, ON + N_FRAMES);
+        e[dry] = 0.0;
+        for (size_t i = 9600; dry && i < 2U * OFF_AT; ++i) e[1] += (double)(out[i] - ref[i]) * (double)(out[i] - ref[i]);
+    }
+    return 10.0 * log10(e[1]);
+}
+
+static void test_room_low_cut(void)
+{
+    const double low = room_level(60.0), mid = room_level(1000.0), high = room_level(6000.0);
+    printf("  [11] room return against 1 khz: 60 hz %+.1f dB, 6 khz %+.1f dB\n", low - mid, high - mid);
+    assert(low - mid < -15.0 && high - mid > 3.0);
+    printf("  [11] PASS: bass stays out of the room and the return stays bright\n");
 }
 
 static void put24(uint8_t *p, int32_t v)
@@ -430,6 +569,8 @@ int main(void)
     test_lfe_gain();
     test_dual_target_and_pair_dist();
     test_i24_quiet_pairs();
-    printf("=== ALL 9 / 9 C UNIT TESTS PASS ===\n");
+    test_distance();
+    test_room_low_cut();
+    printf("=== ALL C UNIT TESTS PASS ===\n");
     return 0;
 }

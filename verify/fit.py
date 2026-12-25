@@ -1,4 +1,5 @@
 import argparse
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -7,27 +8,28 @@ from scipy.optimize import least_squares
 from scipy.signal import sosfreqz
 
 from oracle import rbj_f64
-from match import K, spectrum
+from match import K, compiled, gain, spectrum
 
 REPO = Path(__file__).resolve().parent.parent
 PREAMP_DB = -4
-PRESETS = [('dyson-neutral', 'IEF Neutral 2023'), ('dyson-harman', 'Harman OE 2018'),
-           ('dyson-jm1', 'CrinEar Reference'), ('dyson-preference', 'CrinEar Daybreak')]
+# a light layer of micropore tape already takes part of the treble
+SHELF_DB = -4.3
+# a peaking band any closer to the shelf only pulls against it
+PEAK_HZ = 4650
+# zone, oe, harman: one gras rig, no curve crosses rigs or form factors
+# above 6 khz no curve is followed: gras and 5128 rigs agree on a broad excess, not on its peaks
+# the broad cut makes pink noise quieter than speech, no preset can hold both at the bypass level
+PRESETS = [('dyson-neutral', 'ief neutral 2023'), ('dyson-harman', 'harman oe 2018'),
+           ('dyson-jm1', 'over-ear -1 dB/oct reference'), ('dyson-preference', 'over-ear crinacle meta preference')]
+KINDS = ['', 'pk', 'ls', 'hs']
 
 
 def render(presets):
-    kind_fn = {'LOW_SHELF': 'ls', 'PEAKING': 'pk', 'HIGH_SHELF': 'hs', 'LOW_PASS': 'lp', 'HIGH_PASS': 'hp'}
     blocks = []
-    for (key, _label), preamp, bands in presets:
-        rows = [f'         ({kind_fn[kind]} {hz:.0f} {gain:.8g} {q:.8g})' for kind, hz, gain, q in bands]
-        head = f'   :{key}\n   (peq {preamp} [' + rows[0].lstrip()
-        tail = rows[-1] + '])' if len(rows) > 1 else ''
-        mid = rows[1:-1] if len(rows) > 1 else []
-        if len(rows) == 1:
-            blocks.append(head + '])')
-        else:
-            blocks.append('\n'.join([head, *mid, tail]))
-    return '(local presets\n  {\n' + '\n\n'.join(blocks) + '\n  })\n'
+    for key, preamp, bands in presets:
+        rows = [f'({kind} {hz:.0f} {gain:.10g} {q:.10g})' for kind, hz, gain, q in bands]
+        blocks.append(f':{key}\n   (peq {preamp} [' + ('\n' + ' ' * 12).join(rows) + '])')
+    return '(local presets\n  {' + '\n\n   '.join(blocks) + '})'
 
 
 def replace_presets_block(old, rendered):
@@ -55,6 +57,14 @@ def replace_presets_block(old, rendered):
 
 f = np.geomspace(20, 20000, 481)
 mid = (f >= 300) & (f <= 1000)
+treble = (f >= 6000) & (f <= 16000)
+dip = abs(f - 3200).argmin()
+peak = abs(f - 7100).argmin()
+z = np.exp(-2j * np.pi * f / 48000)
+poly = np.array([z ** 0, z, z ** 2])
+weights = np.array([spectrum(f, kind) for kind in ('pink', 'iec', 'ltass')])
+weights *= f * abs(sosfreqz(K, f, fs=48000)[1])**2
+weights /= weights.sum(axis=1, keepdims=True)
 
 
 def norm(x):
@@ -66,80 +76,132 @@ def curve(root, pattern, **kwargs):
     return norm(np.interp(np.log(f), np.log(x), y))
 
 
+def shelf(hz, db, q):
+    return parts(np.array([hz, db, q]), [2])[0]
+
+
+def bell(hz, db, q):
+    return parts(np.array([hz, db, q]), [1])[0]
+
+
+def targets(oe, harman):
+    tilt = norm(-np.log2(f / 1000))
+    neutral = norm(oe + .8 * norm(-np.log2(np.maximum(f, 140) / 1000)))
+    # a round 5.5 db of bass and a softer upper mid on the slot 2 target, nothing borrowed from an iem
+    preference = norm(oe + tilt + shelf(105, 5.5, .707) + bell(3000, -1.25, 1))
+    return [neutral, harman, oe + tilt, preference]
+
+
+def measured(root, over_ear):
+    return [curve(root, name, delimiter=',', skiprows=1) for name in ('zone.csv', over_ear, 'harman')]
+
+
+def stored(path):
+    table = np.genfromtxt(path, delimiter=',', names=True)
+    assert np.allclose(table['hz'], f)
+    return [table[name] for name in ('zone', 'oe', 'target2')]
+
+
+def types(bands):
+    return [2] + [1] * (bands - 2) + [3]
+
+
+def parts(p, kinds=None):
+    p = p.reshape(-1, 3)
+    s = np.array([rbj_f64(t, *row) for t, row in zip(kinds or types(len(p)), p)])
+    return 20 * np.log10(abs((s[:, :3] @ poly) / (s[:, 3:] @ poly)))
+
+
+def levels(db):
+    return 10 * np.log10(weights @ (10 ** (db / 10)))
+
+
+def at(hz):
+    return abs(f - hz).argmin()
+
+
+def over(x, limit):
+    return np.maximum(x - limit, 0)
+
+
+def fit(error, low, high, excess, cancel):
+    desired = gaussian_filter1d(error, 2)
+    trust = np.where(f <= 6000, 1, 0)
+    # below 75 hz float32 coefficients can round off by more than 0.01 db
+    lo = np.array([[75, -9, .5], *[[80, -6, .6]] * low, *[[1000, -6, .6]] * high, [5500, SHELF_DB - 1e-5, .707]])
+    hi = np.array([[220, 9, .703], *[[1000, 6, 2.2]] * low, *[[PEAK_HZ, 6, 2.2]] * high, [7500, SHELF_DB + 1e-5, .7071]])
+
+    # iec and ltass against bypass, the same small window keeps the slots level with each other
+    centre = np.array([.31, -.31])
+    # what opposite bands may cancel, the 3 khz lift and the shelf always share some
+    limit = np.where(f < 2000, cancel, .8)
+    # every limit here sits a little inside the one match.py asserts
+    def residual(a, hard):
+        each = parts(a)
+        db = each.sum(axis=0)
+        shape = norm(db)
+        after = shape - error
+        pink, *speech = levels(db)
+        fighting = (abs(each).sum(axis=0) - abs(db)) / 2
+        return np.r_[trust * (shape - desired), .03 * a[4:-2:3],
+                     hard * over(abs(speech - centre), .21), hard * over(abs(pink), 1.2),
+                     hard / 3 * over(abs(after[dip]), .79), hard / 3 * over(-after[at(1200)], .6),
+                     hard / 3 * over(after[peak], excess), hard / 3 * over(db[(f > 4000) & (f < 6000)], 2),
+                     hard / 3 * over(db[treble].mean(), -2.35),
+                     hard / 5 * over(abs(a[1::3]).sum(), 1.83 * np.ptp(db)),
+                     hard / 5 * over(db.max(), 3.4), hard / 20 * over(fighting, limit)]
+
+    rng = np.random.default_rng(5)
+    best = None
+    for _ in range(12):
+        u = rng.uniform(.1, .9, lo.shape)
+        p = lo + u * (hi - lo)
+        p[:, 0] = lo[:, 0] * (hi[:, 0] / lo[:, 0]) ** u[:, 0]
+        p[:-1, 1] *= .2
+        p = p.ravel()
+        for hard in (30, 600):
+            p = np.clip(p, lo.ravel() + 1e-7, hi.ravel() - 1e-7)
+            got = least_squares(residual, p, bounds=(lo.ravel(), hi.ravel()), x_scale='jac', max_nfev=200, args=(hard,))
+            p = got.x
+        if best is None or got.cost < best.cost:
+            best = got
+    q = best.x.reshape(-1, 3)
+    q[1:-1] = q[1:-1][q[1:-1, 0].argsort()]
+    return np.round(q * [1, 256, 256]) / [1, 256, 256]
+
+
 def main():
     parser = argparse.ArgumentParser(description='Fit the user PEQ presets as idiomatic Fennel for sp.fnl')
-    parser.add_argument('root', type=Path, help='directory with the zone, harman, JM and pref curves')
-    parser.add_argument('oe', help='file pattern of the over-ear neutral curve inside root')
+    parser.add_argument('root', type=Path, nargs='?', help='directory with the zone and harman curves')
+    parser.add_argument('oe', nargs='?', help='file pattern of the over-ear neutral curve inside root')
+    parser.add_argument('--from-csv', type=Path, nargs='?', const=REPO / 'verify/response.csv',
+                        help='refit from the curves stored in a response table')
     parser.add_argument('--presets', type=Path, default=REPO / 'sp.fnl')
     parser.add_argument('--response', type=Path, default=REPO / 'verify/response.csv')
     args = parser.parse_args()
-    root = args.root
+    if (args.from_csv is None) == (args.root is None) or (args.root is None) != (args.oe is None):
+        parser.error('give either root and oe, or --from-csv')
 
-    zone = curve(root, 'zone.csv', delimiter=',', skiprows=1)
-    harman = curve(root, 'harman', delimiter=',', skiprows=1)
-    jm = curve(root, 'JM*')
-    oe = curve(root, args.oe, delimiter=',', skiprows=1)
-    pref = curve(root, 'pref', delimiter=',')
-    tilt = norm(-np.log2(f / 1000))
-    neutral = norm(oe + .8 * norm(-np.log2(np.maximum(f, 140) / 1000)))
-    targets = [neutral, harman, oe + tilt, norm(oe + pref - jm)]
-    cols = dict(hz=f, zone=zone, oe=oe, jm=jm, pref=pref)
-    types = [2] + [1] * 7 + [3]
-    kinds = ['', 'PEAKING', 'LOW_SHELF', 'HIGH_SHELF']
-    z = np.exp(-2j * np.pi * f / 48000)
-    poly = np.array([z ** 0, z, z ** 2])
+    zone, oe, harman = stored(args.from_csv) if args.from_csv else measured(args.root, args.oe)
+    goals = targets(oe, harman)
+    errors = [goal - zone for goal in goals]
+    # peaks below and above 1 khz, what may stay of the 7.1 khz excess, what opposite bands may cancel
+    # more bands than these gain about .02 db rms and only pull against each other
+    with ProcessPoolExecutor() as pool:
+        fits = list(pool.map(fit, errors, [1, 1, 2, 2], [3, 3, 2, 1], [4.3, 2.95, 4.3, 4.3], [.15, .3, .15, .15]))
+    rendered = render([(name, PREAMP_DB, [(KINDS[t], *row) for t, row in zip(types(len(q)), q)])
+                       for (name, _), q in zip(PRESETS, fits)])
+    old = args.presets.read_text() if args.presets.exists() else rendered + '\n'
+    args.presets.write_text(replace_presets_block(old, rendered))
 
-    def sections(p):
-        return np.array([rbj_f64(t, *row) for t, row in zip(types, p.reshape(-1, 3))])
-
-    def response(p):
-        s = sections(p)
-        return 20 * np.log10(abs((s[:, :3] @ poly) / (s[:, 3:] @ poly))).sum(axis=0)
-
-    weights = np.array([spectrum(f, kind) for kind in ('pink', 'iec', 'ltass')])
-    weights *= f * abs(sosfreqz(K, f, fs=48000)[1])**2
-    weights /= weights.sum(axis=1, keepdims=True)
-
-    def levels(db):
-        return 10 * np.log10(weights @ (10 ** (db / 10)))
-
-    fits = []
-    for i, target in enumerate(targets):
-        desired = gaussian_filter1d(target - zone, 4)
-        trust = 1 / (1 + (f / 6500)**10)
-        p = np.array([[fc, 1., .7 if t != 1 else 1.5] for t, fc in
-                      zip(types, [100, 70, 200, 480, 970, 1800, 2900, 4400, 6000])]).ravel()
-        bounds = (np.tile([40, -10, .45], 9), np.tile([7000, 10, 2.5], 9))
-        bounds[1][2] = bounds[1][-1] = .706
-
-        def residual(a):
-            db = response(a)
-            lu = levels(db)
-            cost = abs(a[1::3]).sum() - 1.96 * np.ptp(db)
-            return np.r_[trust * (norm(db) - desired), .7 * (1-trust) * (db - db[-1]),
-                         .18 * a[1::3], 20 * max(0, cost), 80 * np.maximum(abs(lu) - .187, 0),
-                         10 * max(0, db.max() - 6)]
-
-        p = least_squares(residual, p, bounds=bounds, x_scale='jac', max_nfev=280).x
-        q = np.round(p.reshape(-1, 3) * [1, 256, 256]) / [1, 256, 256]
-        db = response(q)
-        after = zone + norm(db)
-        cols[f'target{i+1}'] = target
-        cols[f'after{i+1}'] = after
-        rms = np.mean((after - target)[f < 8000] ** 2) ** .5
-        ratio = abs(q[:, 1]).sum() / np.ptp(db)
-        print(PRESETS[i][1], 'LU', levels(db), 'peak', db.max(), 'RMSE', rms, 'ratio', ratio)
-        fits.append((q, db, rms, ratio))
-
-    for q, db, rms, ratio in fits:
-        assert ratio <= 2 and rms < 1.5 and db.max() <= 6 and abs(levels(db)).max() < .24
-    rendered = render([
-        (name, PREAMP_DB, [(kinds[t], *row) for t, row in zip(types, q)]) for name, (q, *_) in zip(PRESETS, fits)])
-    if args.presets.exists():
-        args.presets.write_text(replace_presets_block(args.presets.read_text(), rendered))
-    else:
-        args.presets.write_text(rendered)
-    np.savetxt(args.response, np.array(list(cols.values())).T, header=','.join(cols), delimiter=',', comments='', fmt='%.8f')
+    run = compiled(args.presets)
+    table = dict(hz=f, zone=zone, oe=oe)
+    for i, (name, label) in enumerate(PRESETS):
+        db = gain(run, i, f)
+        table[f'target{i+1}'] = goals[i]
+        table[f'after{i+1}'] = zone + norm(db)
+        print(name, label, 'LU', levels(db - PREAMP_DB).round(3), 'peak', db.max().round(2))
+    np.savetxt(args.response, np.array(list(table.values())).T, header=','.join(table), delimiter=',', comments='', fmt='%.8f')
 
 
 if __name__ == '__main__':

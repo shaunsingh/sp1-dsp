@@ -17,6 +17,7 @@ target_sources(app PRIVATE
   src/audio.c
   src/usb.c
   src/cli.c
+  src/dyson.c
   src/ui.c
   src/nvs.c
   src/hcd.c
@@ -30,6 +31,7 @@ target_sources(app PRIVATE
   ../proto/cybtboot.c
   ../proto/cybtload.c
   ../proto/sha256.c
+  ../proto/dysongatt.c
   ../dsp/ahead.c
   ../dsp/asrc.c
   ../dsp/atmos.c
@@ -59,6 +61,17 @@ if(CONFIG_SP1_BT_SINK)
   target_sources(app PRIVATE ${SP1_VENDOR})
   # upstream code keeps its style, only its warnings are silenced
   set_source_files_properties(${SP1_VENDOR} PROPERTIES COMPILE_OPTIONS "-O2;-w")
+  if(CONFIG_SP1_BT_AAC)
+    # the relative name keeps the source tree path out of the debug info
+    set_source_files_properties(
+      ../third_party/helix-aac/bitstream.c
+      ../third_party/helix-aac/dct4.c
+      ../third_party/helix-aac/fft.c
+      ../third_party/helix-aac/huffmanaac.c
+      ../third_party/helix-aac/noiseless.c
+      PROPERTIES COMPILE_OPTIONS "-O2;-w;-include;aacram.h")
+  endif()
+  set_source_files_properties(src/btdecode.c ../proto/latm.c ../proto/a2dpsbc.c PROPERTIES COMPILE_OPTIONS "-O2")
   set_source_files_properties(../dsp/btasrc.c PROPERTIES COMPILE_OPTIONS "-O3;-ffp-contract=off")
 endif()
 
@@ -76,7 +89,7 @@ set_source_files_properties(
   COMPILE_OPTIONS "-O3;-fno-math-errno;-fno-trapping-math;-ffp-contract=off;-fno-tree-loop-distribute-patterns"
 )
 
-# the 2.0 room sits 50 db under the music and costs 8.6k cycles a block, the atmos bed keeps its own fdn
+# the 2.0 apple room sits 50 db under the music and costs 8.6k cycles a block, the atmos bed and the dolby monitors keep theirs
 target_compile_definitions(app PRIVATE SP1_SPATIAL_NO_REVERB)
 
 zephyr_linker_sources(RAMFUNC_SECTION ramfunc.ld)

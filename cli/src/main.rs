@@ -1,6 +1,7 @@
 mod ble;
 pub mod cdc;
 mod cfg;
+mod dysoncloud;
 mod hcd;
 mod hid;
 mod hil;
@@ -39,11 +40,29 @@ enum Toggle { On, Off }
 #[derive(Subcommand)]
 enum Atmos {
     Status(Serial),
+    #[command(about = "Pick the surround slot, 1 is 5.1, 2 is 5.1.2, 3 is 7.1 and 4 is 5.1.2 with your own distances")]
+    Slot { #[arg(value_parser = clap::value_parser!(u8).range(1..=4))] slot: u8, #[command(flatten)] serial: Serial },
     Target { #[arg(value_parser = ["dolby", "apple"])] target: String, #[command(flatten)] serial: Serial },
 }
 
 #[derive(Subcommand)]
-enum Dyson { Scan, Status(Serial) }
+enum Dyson {
+    Scan,
+    #[command(about = "Sign in to the Dyson cloud and store the pairing key and account id")]
+    Login { #[command(flatten)] login: dysoncloud::LoginArgs, #[command(flatten)] serial: Serial },
+    Status(Serial),
+    #[command(about = "Store the pairing key of the headset, 32 hex digits")]
+    SetLtk { ltk: String, #[command(flatten)] serial: Serial },
+    ClearLtk(Serial),
+    #[command(about = "Store the account id the headset is registered to, 32 hex digits or a guid")]
+    SetAccount { account: String, #[command(flatten)] serial: Serial },
+    ClearAccount(Serial),
+    #[command(about = "Open the control link, dyson status tells how it went")]
+    Connect(Serial),
+    Disconnect(Serial),
+    #[command(about = "Keep the headset EQ on enhanced while the SP1 PEQ is active")]
+    EqLock { state: Toggle, #[command(flatten)] serial: Serial },
+}
 
 #[derive(Args)]
 struct BtRole {
@@ -61,7 +80,7 @@ enum Bt {
     Sink(BtRole),
     #[command(about = "Query or select the headset SBC codec mode")]
     Codec {
-        #[arg(value_parser = ["auto", "js51", "xq"])]
+        #[arg(value_parser = ["auto", "xq", "js51"])]
         mode: Option<String>,
         #[command(flatten)]
         serial: Serial,
@@ -91,7 +110,7 @@ enum Command {
     Eval { file: PathBuf, #[arg(long)] json: bool, #[arg(long, value_enum, default_value_t)] usb_mode: UsbMode },
     #[command(about = "Persist configured slots and set live HID and CDC controls")]
     Apply { file: PathBuf, #[command(flatten)] serial: Serial, #[arg(long)] dry_run: bool,
-        #[arg(long, value_enum, default_value_t, requires = "dry_run", help = "USB mode to preview, a real apply asks the device")] usb_mode: UsbMode },
+        #[arg(long, value_enum, default_value_t, requires = "dry_run", help = "USB mode to name in the preview, the commands are the same in all of them")] usb_mode: UsbMode },
     #[command(about = "Read the live profile (selecting a different slot enables EQ)")]
     Pull { #[arg(long, value_parser = clap::value_parser!(u8).range(0..=3))] slot: Option<u8>, #[arg(long)] json: bool },
     Bypass { state: Toggle },
@@ -100,7 +119,7 @@ enum Command {
     Status(Serial),
     Perf(Serial),
     Pincheck(Serial),
-    #[command(about = "Query or persist USB UAC2 channel mode (reboots on change)")]
+    #[command(about = "Query or persist USB UAC2 channel mode, a change reconnects USB without a restart")]
     UsbMode { #[arg(value_parser = ["2.0", "5.1", "5.1.2", "7.1"])] mode: Option<String>, #[command(flatten)] serial: Serial },
     #[command(about = "Run hardware checks and soak with optional Fennel thresholds")]
     Hil { #[command(flatten)] serial: Serial, #[arg(long)] soak: Option<u64>, #[arg(long)] config: Option<PathBuf> },
@@ -112,6 +131,8 @@ enum Command {
     Bt(Bt),
     #[command(subcommand)]
     Loudness(Loudness),
+    #[command(about = "Side LEDs that move with the music")]
+    Visualizer { #[arg(value_parser = ["on", "off", "status"])] state: String, #[command(flatten)] serial: Serial },
 }
 
 fn mask(text: &str) -> String {
@@ -166,7 +187,7 @@ fn preview(cfg: &Config, usb: UsbMode, json: bool, verbose: bool) -> Result<()> 
     if json {
         output["wire"] = tx.iter().map(|wire| hex(wire)).collect();
         output["usb-mode"] = json!(usb);
-        output["cdc"] = json!(cfg.commands(usb));
+        output["cdc"] = json!(cfg.commands().into_iter().chain(cfg.slot_command()).collect::<Vec<_>>());
         println!("{output:#}");
     } else {
         for wire in tx {
@@ -174,7 +195,7 @@ fn preview(cfg: &Config, usb: UsbMode, json: bool, verbose: bool) -> Result<()> 
             println!("hid {}", hex(&wire));
         }
         println!("usb mode {usb}");
-        for cmd in cfg.commands(usb) { println!("cdc {cmd}"); }
+        for cmd in cfg.commands().into_iter().chain(cfg.slot_command()) { println!("cdc {cmd}"); }
     }
     Ok(())
 }
@@ -187,15 +208,32 @@ fn apply(cfg: &Config, serial: &Serial) -> Result<()> {
     }
     let mut port = serial.open()?;
     let device = Device::open()?;
-    let usb: UsbMode = port.command("usb mode")?.parse()?;
     port.command("status")?.parse::<Status>()?;
     for wire in hid::writes(cfg) { device.send(&wire)?; }
-    for cmd in cfg.commands(usb) { port.echo(&cmd)?; }
+    for cmd in cfg.commands() { port.echo(&cmd)?; }
     let status: Status = port.command("status")?.parse()?;
     let active_route = status.route.unwrap_or(status.out);
     let (want_slot, want_bypass) = cfg.expected_active(active_route);
     if status.slot != want_slot || status.bypass != want_bypass {
         return Err("slot or bypass readback mismatch".into());
+    }
+    if let Some(cmd) = cfg.slot_command() { port.echo(&cmd)?; }
+    Ok(())
+}
+
+fn dyson_login(login: &dysoncloud::LoginArgs, serial: &Serial) -> Result<()> {
+    let keys = login.keys()?;
+    if login.print_only {
+        eprintln!("warning: the ltk below is secret, anyone who has it can control the headset");
+        println!("spcli dyson set-ltk {}\nspcli dyson set-account {}", keys.ltk, keys.account);
+        return Ok(());
+    }
+    let mut port = serial.open()?;
+    port.echo(&format!("dyson ltk {}", keys.ltk))?;
+    port.echo(&format!("dyson account {}", keys.account))?;
+    if !login.no_connect {
+        port.echo("dyson connect")?;
+        port.echo("dyson status")?;
     }
     Ok(())
 }
@@ -241,11 +279,29 @@ fn run(command: Command) -> Result<()> {
             hil::run(&mut serial.open()?, Device::find()?.as_ref(), &limits)?;
         }
         Command::Atmos(Atmos::Status(serial)) => { serial.open()?.echo("atmos status")?; }
+        Command::Atmos(Atmos::Slot { slot, serial }) => { serial.open()?.echo(&format!("atmos slot {slot}"))?; }
+        Command::Visualizer { state, serial } => { serial.open()?.echo(&format!("visualizer {state}"))?; }
         Command::Atmos(Atmos::Target { target, serial }) => {
             serial.open()?.echo(&format!("atmos target {target}"))?;
         }
         Command::Dyson(Dyson::Scan) => ble::dyson_scan()?,
+        Command::Dyson(Dyson::Login { login, serial }) => dyson_login(&login, &serial)?,
         Command::Dyson(Dyson::Status(serial)) => { serial.open()?.echo("dyson status")?; }
+        Command::Dyson(Dyson::SetLtk { ltk, serial }) => {
+            let cmd = format!("dyson ltk {}", cdc::secret(&ltk)?);
+            serial.open()?.echo(&cmd)?;
+        }
+        Command::Dyson(Dyson::ClearLtk(serial)) => { serial.open()?.echo("dyson ltk clear")?; }
+        Command::Dyson(Dyson::SetAccount { account, serial }) => {
+            let cmd = format!("dyson account {}", cdc::secret(&account)?);
+            serial.open()?.echo(&cmd)?;
+        }
+        Command::Dyson(Dyson::ClearAccount(serial)) => { serial.open()?.echo("dyson account clear")?; }
+        Command::Dyson(Dyson::Connect(serial)) => { serial.open()?.echo("dyson connect")?; }
+        Command::Dyson(Dyson::Disconnect(serial)) => { serial.open()?.echo("dyson disconnect")?; }
+        Command::Dyson(Dyson::EqLock { state, serial }) => {
+            serial.open()?.echo(cdc::dyson_eq_lock(matches!(state, Toggle::On)))?;
+        }
         Command::Bt(Bt::Status(serial)) => { serial.open()?.echo("bt status")?; }
         Command::Bt(Bt::Caps(serial)) => { serial.open()?.echo("bt caps")?; }
         Command::Bt(Bt::Source(role)) => { role.serial.open()?.echo(&format!("bt source {}", role.action))?; }
@@ -312,13 +368,23 @@ mod tests {
         for args in [
             "bt status", "bt caps", "bt source pair", "bt sink connect --port test",
             "bt load-hcd file", "bt load-hcd --erase", "bt load-hcd file --preflight-only",
+            "atmos slot 1", "atmos slot 4 --port test", "visualizer on", "visualizer off", "visualizer status --port test", "usb-mode 5.1.2",
             "loudness adaptive on", "loudness adaptive off", "loudness ref 120",
+            "dyson status", "dyson set-ltk 00", "dyson clear-ltk", "dyson set-account 00", "dyson clear-account",
+            "dyson connect --port test", "dyson disconnect", "dyson login",
+            "dyson eq-lock on", "dyson eq-lock off --port test",
+            "dyson login --email user@example.com --country gb --serial TEST-1 --no-connect --port test",
+            "dyson login --from-file keys.json --print-only",
         ] {
             Cli::try_parse_from(std::iter::once("spcli").chain(args.split(' '))).unwrap();
         }
         for args in [
             "bt source on", "bt sink", "bt load-hcd", "bt load-hcd file --erase",
             "bt load-hcd --erase --preflight-only", "bt load-hcd --preflight-only", "loudness adaptive yes",
+            "dyson set-ltk", "dyson set-account", "dyson clear-ltk 00",
+            "dyson eq-lock", "dyson eq-lock yes", "dyson eq-lock true",
+            "atmos slot", "atmos slot 0", "atmos slot 5", "visualizer", "visualizer yes",
+            "dyson login --country usa", "dyson login --from-file",
         ] {
             assert!(Cli::try_parse_from(std::iter::once("spcli").chain(args.split(' '))).is_err(), "{args}");
         }

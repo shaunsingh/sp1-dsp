@@ -52,6 +52,7 @@ static inline uint16_t cybt_scrub_opcode(bool forward, bool begin)
 #define CYBT_EVT_AVRC_CT_DISCONNECTED       0x1102u
 #define CYBT_EVT_AVRC_CT_TRACK_INFO         0x1103u
 #define CYBT_EVT_AVRC_CT_PLAY_STATUS        0x1104u
+#define CYBT_EVT_AVRC_CT_VOLUME_LEVEL       0x1113u // v2 only, the headset moved its own level
 #define CYBT_EVT_AVRC_CT_COMMAND_STATUS     0x11FFu
 
 // avrcp target commands & events (group 0x07)
@@ -110,8 +111,9 @@ int cybt_avrc_ct_connect(const struct cybt_caps *caps, const uint8_t bd_addr[6],
                          uint8_t *out, size_t out_cap);
 int cybt_avrc_ct_handle_cmd(const struct cybt_caps *caps, uint16_t opcode,
                             uint16_t handle, uint8_t *out, size_t out_cap);
+// v2 brings the tag back with its verdict, stock takes none and gets zero
 int cybt_avrc_ct_set_volume_pct(const struct cybt_caps *caps, uint16_t handle,
-                                uint8_t volume_pct, uint8_t *out, size_t out_cap);
+                                uint8_t volume_pct, uint8_t tag, uint8_t *out, size_t out_cap);
 
 // decoded avrcp event
 enum cybt_avrc_evt_kind {
@@ -129,6 +131,7 @@ enum cybt_avrc_evt_kind {
     CYBT_AVRC_EVT_CT_DISCONNECTED,
     CYBT_AVRC_EVT_CT_PLAY_STATUS,
     CYBT_AVRC_EVT_CT_STATUS,
+    CYBT_AVRC_EVT_CT_VOLUME_LEVEL,
 };
 
 struct cybt_avrc_evt {
@@ -136,8 +139,10 @@ struct cybt_avrc_evt {
     uint16_t opcode;
     uint16_t handle;
     uint8_t bd_addr[6];
-    uint8_t volume;     // cybt 0..100% for tg_volume_level
+    uint8_t volume;     // cybt 0..100% for both volume levels, 255 for a command status without one
     uint8_t status;     // command status or play status byte
+    uint8_t tag;        // v2 volume command or phone channel it is about, zero when none is named
+    bool command;       // v2 headset level that came as a command, an older controller never says so
 };
 
 int cybt_avrc_decode_event(uint16_t opcode, const uint8_t *payload, size_t len,

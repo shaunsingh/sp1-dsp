@@ -15,8 +15,14 @@ static uint8_t g_osc_stat;
 static uint8_t g_init_step;
 static uint8_t g_det_status;
 static uint8_t g_hp_ctl_cache = 0x0DU;
+static bool g_hp_pdn_known;
+static bool g_hp_pdn;
 static uint8_t g_plug_stable_cnt;
 static bool g_plug_debounced;
+
+// 0x1101 pwr_ctl1: bit6 asp_dai, bit5 mixer, bit3 hp, bit0 pdn_all
+#define CS42L42_PWR_CTL1_HP_ON  0x96U
+#define CS42L42_PWR_CTL1_HP_OFF 0xBEU // mixer_pdn=1, hp_pdn=1; asp_dai=0 and pdn_all=0 untouched
 
 struct cs42_reg {
 	uint16_t reg;
@@ -205,6 +211,8 @@ static int cs42_init_once(uint32_t reset_ms, uint32_t settle_ms, int64_t deadlin
 int sp1_cs42l42_init(void)
 {
 	g_online = false;
+	g_hp_pdn_known = false;
+	g_hp_pdn = false;
 	g_plug_stable_cnt = 0;
 	g_plug_debounced = false;
 	if (!device_is_ready(i2c)) {
@@ -221,6 +229,8 @@ int sp1_cs42l42_init(void)
 	}
 	g_online = (err == 0);
 	g_hp_ctl_cache = 0x0DU;
+	g_hp_pdn_known = (err == 0);
+	g_hp_pdn = false;
 	return err;
 }
 
@@ -243,10 +253,40 @@ int sp1_cs42l42_set_mixer_vol(uint8_t left_reg, uint8_t right_reg)
 	return err;
 }
 
+int sp1_cs42l42_set_hp_pdn(bool pdn)
+{
+	if (!g_online) {
+		return -ENODEV;
+	}
+	if (g_hp_pdn_known && g_hp_pdn == pdn) {
+		return 0;
+	}
+	if (pdn && (g_hp_ctl_cache & 0x0CU) != 0x0CU) {
+		return -EBUSY;
+	}
+	int err = cs42_write(CS42L42_REG_PWR_CTL1,
+			     pdn ? CS42L42_PWR_CTL1_HP_OFF : CS42L42_PWR_CTL1_HP_ON);
+
+	g_hp_pdn_known = !err;
+	g_hp_pdn = pdn;
+	if (!err && !pdn) {
+		// hp amp and charge pump turn-on settle before unmute
+		k_msleep(25);
+	}
+	return err;
+}
+
 int sp1_cs42l42_set_hp_mute(bool mute)
 {
 	if (!g_online) {
 		return -ENODEV;
+	}
+	if (!mute) {
+		int perr = sp1_cs42l42_set_hp_pdn(false);
+
+		if (perr != 0) {
+			return perr;
+		}
 	}
 	uint8_t next = mute ? (uint8_t)(g_hp_ctl_cache | 0x0CU)
 			    : (uint8_t)(g_hp_ctl_cache & ~0x0CU);

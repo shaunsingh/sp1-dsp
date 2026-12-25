@@ -17,8 +17,10 @@ typedef struct {
 	bool (*get_mute)(void);
 } sp1_usb_vol_ops_t;
 
-void sp1_usb_stop(void);
 int sp1_usb_init(unsigned mode, const sp1_usb_vol_ops_t *vol_ops);
+// off the bus until the next start, which may offer another mode and can be tried again
+void sp1_usb_stop(void);
+int sp1_usb_start(unsigned mode);
 bool sp1_usb_is_streaming(void);
 uint32_t sp1_usb_rx_packets(void);
 uint32_t sp1_usb_rx_rejected(void);

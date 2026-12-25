@@ -16,6 +16,11 @@ static uint8_t g_dac_vol_reg = (uint8_t)(int8_t)(-40); // -20.0 db default
 static bool g_online;
 static bool g_mute_known;
 static bool g_muted;
+static bool g_pll_known;
+static bool g_pll_off;
+
+#define TAS_PLL_ON  0x94U // p = 1, r = 4
+#define TAS_PLL_OFF 0x14U
 
 static int tas_transfer_locked(const uint8_t *buf, size_t len)
 {
@@ -57,6 +62,7 @@ int sp1_tas2505_init(void)
 {
 	g_online = false;
 	g_mute_known = false;
+	g_pll_known = false;
 	if (!device_is_ready(i2c)) {
 		return -ENODEV;
 	}
@@ -73,7 +79,7 @@ int sp1_tas2505_init(void)
 	k_msleep(2);
 	if ((err = tas_write(1, 2, 0x04)) != 0 || // ldo
 	    (err = tas_write(0, 4, 0x07)) != 0 || // pll clk = bclk
-	    (err = tas_write(0, 5, 0x94)) != 0 ||
+	    (err = tas_write(0, 5, TAS_PLL_ON)) != 0 ||
 	    (err = tas_write(0, 6, 0x07)) != 0 ||
 	    (err = tas_write(0, 7, 0x00)) != 0 ||
 	    (err = tas_write(0, 8, 0x00)) != 0) {
@@ -132,6 +138,8 @@ int sp1_tas2505_init(void)
 	g_online = true;
 	g_mute_known = true;
 	g_muted = true;
+	g_pll_known = true;
+	g_pll_off = false;
 	return 0;
 }
 
@@ -159,6 +167,32 @@ int sp1_tas2505_set_volume_db(float db)
 	return tas_write(0, 65, g_dac_vol_reg);
 }
 
+// the dac runs on this pll and nothing else does, the registers stay reachable without it
+int sp1_tas2505_set_pll_pdn(bool pdn)
+{
+	if (!g_online) {
+		return -ENODEV;
+	}
+	if (g_pll_known && g_pll_off == pdn) {
+		return 0;
+	}
+	if (pdn) {
+		if (!g_mute_known || !g_muted) {
+			return -EBUSY;
+		}
+		// the dac still needs its clock to power down
+		k_msleep(2);
+	}
+	int err = tas_write(0, 5, pdn ? TAS_PLL_OFF : TAS_PLL_ON);
+
+	g_pll_known = !err;
+	g_pll_off = pdn;
+	if (!err && !pdn) {
+		k_msleep(15);
+	}
+	return err;
+}
+
 int sp1_tas2505_set_mute(bool mute)
 {
 	if (!g_online) {
@@ -177,7 +211,8 @@ int sp1_tas2505_set_mute(bool mute)
 		if (!err) err = tas_write(0, 63, 0x30);
 	} else {
 		// power/unmute dac before enabling class-d
-		err = tas_write(0, 64, 0x0C);
+		err = sp1_tas2505_set_pll_pdn(false);
+		if (!err) err = tas_write(0, 64, 0x0C);
 		if (!err) err = tas_write(0, 63, 0xB0); // (l+r)/2 mono mix, soft stepping
 		if (!err) err = tas_write(0, 65, g_dac_vol_reg);
 		if (!err) err = tas_write(0, 64, 0x04);

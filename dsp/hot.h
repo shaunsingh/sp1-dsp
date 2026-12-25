@@ -10,11 +10,14 @@
 #include <zephyr/toolchain.h>
 extern bool g_icode_ok;
 #define SP1_RAMFUNC __ramfunc
+// no long_call: calls inside the region stay on the i-code alias they came in on
+#define SP1_RAMTEXT __attribute__((section(".ramfunc.text"), noinline))
 #define SP1_ICODE(fn) \
     (((uintptr_t)(fn) >= 0x20000000u && (uintptr_t)(fn) < 0x20040000u && g_icode_ok) \
      ? (__typeof__(&(fn)))((uintptr_t)(fn) - 0x1f800000u) : (fn))
 #else
 #define SP1_RAMFUNC
+#define SP1_RAMTEXT
 #define SP1_ICODE(fn) (fn)
 #endif
 

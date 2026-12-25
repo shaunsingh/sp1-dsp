@@ -1137,7 +1137,11 @@ static SP1_RAMFUNC __attribute__((noinline)) void sp1_peq_fast(
     // coefficients glide in short tiles while the loudness target moves
     sp1_loudness_biquad_t from[2];
     size_t tile = frames;
-    if (loud && loud->ramping) {
+    const bool landing = loud && sp1_loudness_landing(loud);
+    if (landing) {
+        sp1_loudness_process_f32(loud, in_lr, io_lr, frames);
+        src = io_lr;
+    } else if (loud && loud->ramping) {
         from[0] = loud->ls;
         from[1] = loud->hs;
         sp1_loudness_step_block(loud);
@@ -1239,7 +1243,7 @@ static SP1_RAMFUNC __attribute__((noinline)) void sp1_peq_fast(
         return;
     }
 
-    uint32_t dither = (!p->bypass_target || tone_any || loud_active) ? 1U : 0U;
+    uint32_t dither = (!p->bypass_target || tone_any || loud_active || landing) ? 1U : 0U;
     if (ahead) {
         src = sp1_peq_ahead(p, src, gain, boosted, &dither, local);
         if (!src) {
@@ -1275,7 +1279,8 @@ static void sp1_peq_fast(sp1_dsp_pipeline_t *p, sp1_loudness_state_t *loud,
     const float *src = in_lr;
     const bool fault = (loud && sp1_loud_poisoned(loud)) ||
                        (!sp1_dry_unity(p, loud, tone_any) && sp1_any_nonfinite(in_lr, 2U * frames));
-    if (loud && !loud->bypass_active && sp1_loudness_process_f32) {
+    const bool loud_active = loud && !loud->bypass_active;
+    if (loud_active && sp1_loudness_process_f32) {
         sp1_loudness_process_f32(loud, in_lr, tmp, frames);
         src = tmp;
     }
@@ -1330,7 +1335,7 @@ static void sp1_peq_fast(sp1_dsp_pipeline_t *p, sp1_loudness_state_t *loud,
         tmp[2U * i] = buf_l[i];
         tmp[2U * i + 1U] = buf_r[i];
     }
-    uint32_t dither = (!p->bypass_target || tone_any || (loud && !loud->bypass_active)) ? 1U : 0U;
+    uint32_t dither = (!p->bypass_target || tone_any || loud_active) ? 1U : 0U;
     if (ahead) {
         float ahead_lr[SP1_BLOCK_FRAMES * 2U];
         const float *x = sp1_peq_ahead(p, tmp, gain, boosted, &dither, ahead_lr);

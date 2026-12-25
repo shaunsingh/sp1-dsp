@@ -41,22 +41,26 @@ typedef struct {
 	void (*on_dyson_anc)(void);
 	void (*on_dyson_eq)(void);
 	void (*on_dyson_fan)(void);
-	void (*on_cycle_usb_mode)(void);
+	void (*on_toggle_surround)(void);
 	void (*on_pair)(void);
 	void (*on_input)(void);
 	void (*on_output)(void);
 	void (*on_pair_phone)(void);
+	void (*on_saver)(void);
 	void (*on_fader_change)(uint8_t fader_idx, float val);
 	void (*on_dfu)(void);
 	void (*on_system_off)(void);
 	bool (*audio_live)(void);
 	bool (*phone_pairing)(void);
+	bool (*pair_pending)(void);
 	bool (*get_bypass)(void);
 	uint8_t (*get_slot)(void);
 	uint8_t (*get_spatial_level)(void);
 	bool (*get_loudness_on)(void);
 	bool (*get_faders_enabled)(void);
 	float (*get_vol_db)(void);
+	bool (*get_visualizer)(void);
+	uint32_t (*take_visual)(void); // see visual.h
 } sp1_ui_ops_t;
 
 int sp1_ui_init(const sp1_ui_ops_t *ops);
@@ -68,5 +72,9 @@ void sp1_ui_flash_top_all(uint32_t now_ms);
 // three slow blinks, the bluetooth controller image is missing or refused
 void sp1_ui_alert(uint32_t now_ms);
 void sp1_ui_get_raw_adc(int16_t out[7]);
+// all leds and both pwm blocks off, the faders do nothing, not stored
+void sp1_ui_set_saver(bool on, uint32_t now_ms);
+bool sp1_ui_get_saver(void);
+uint32_t sp1_ui_activity(void);
 
 #endif

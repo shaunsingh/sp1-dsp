@@ -6,18 +6,33 @@
 int main(void)
 {
     btrate pi = {0};
-    assert(btrate_tick(&pi,44100,8820,false) == 3946001203ULL);
-    assert(btrate_tick(&pi,48000,8820,false) == 4294967296ULL);
-    btrate_tick(&pi,48000,8920,false);
+    assert(btrate_tick(&pi,44100,BTRATE_TARGET,false) == 3946001203ULL);
+    assert(btrate_tick(&pi,48000,BTRATE_TARGET,false) == 4294967296ULL);
+    // 5 ms either way is left alone
+    for (int i = 0; i < 400; i++) btrate_tick(&pi,48000,i < 200 ? BTRATE_TARGET+215 : BTRATE_TARGET-215,false);
+    assert(!pi.ppm && !pi.integral);
+    pi = (btrate){0};
+    // 25 ms ask for little, 90 ms for all there is
+    for (int i = 0; i < 40; i++) btrate_tick(&pi,48000,BTRATE_TARGET+1100,false);
     float saved = pi.integral;
-    assert(saved > 0 && saved < 1);
+    assert(saved > 0 && saved < 10 && pi.ppm > 150 && pi.ppm < 200);
     btrate_tick(&pi,48000,0,true);
     assert(saved == pi.integral);
-    btrate_tick(&pi,48000,18000,false);
+    for (int i = 0; i < 12; i++) btrate_tick(&pi,48000,BTRATE_TARGET+9180,false);
     assert(pi.ppm == 500);
-    btrate_tick(&pi,48000,0,false);
-    btrate_tick(&pi,48000,0,false);
+    for (int i = 0; i < 24; i++) btrate_tick(&pi,48000,0,false);
     assert(pi.ppm == -500);
+    // a queue drained by 220 us every second pulls the rate there and stays
+    double level = BTRATE_TARGET;
+    pi = (btrate){0};
+    float top = 0;
+    for (int i = 0; i < 4*1800; i++) {
+        btrate_tick(&pi,44100,(uint32_t)level,false);
+        level -= 0.011025 * (220 + pi.ppm);
+        if (-pi.ppm > top) top = -pi.ppm;
+    }
+    assert(pi.ppm > -235 && pi.ppm < -205 && level > BTRATE_TARGET-440 && level < BTRATE_TARGET+440 && top < 265);
+    pi = (btrate){0};
 
     enum { cap = 97, h = SP1_BTASRC_TAPS-1 };
     int16_t ring[2][cap], src[2][cap+h] = {0};
@@ -33,7 +48,7 @@ int main(void)
             src[1][j] = rnd();
         }
         assert(btasrc_push(&s,src[0]+h+have,src[1]+h+have,cap-have) == cap-have);
-        uint64_t step = btrate_tick(&pi,i%2 ? 44100 : 48000,rnd()%17641,false);
+        uint64_t step = btrate_tick(&pi,i%2 ? 44100 : 48000,rnd()%(2*BTRATE_TARGET+1),false);
         unsigned n = 1+rnd()%64;
         assert(btasrc_pull(&s,step,dst,n) == n);
         for (unsigned k = 0; k < n; k++, pos += step) {
