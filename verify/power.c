@@ -158,11 +158,18 @@ int sp1_cybt_pair_first(void) { return 0; }
 _Noreturn void sp1_safety_enter_dfu(void) { abort(); }
 _Noreturn void sp1_safety_system_off(void) { abort(); }
 
-static unsigned fader_moves, vol_steps, plays;
+static unsigned fader_moves, vol_steps, plays, spatial_toggles, loud_toggles, profile_cycles, fader_toggles, surround_toggles;
+static cybt_state_t fake_bt = CYBT_STATE_IDLE;
 static bool yes(void) { return true; }
+static cybt_state_t get_bt(void) { return fake_bt; }
 static void on_fader(uint8_t i, float v) { (void)i; (void)v; ++fader_moves; }
 static void on_step(float db) { (void)db; ++vol_steps; }
 static void on_play(void) { ++plays; }
+static void on_spatial(void) { ++spatial_toggles; }
+static void on_loud(void) { ++loud_toggles; }
+static void on_profile(void) { ++profile_cycles; }
+static void on_faders(void) { ++fader_toggles; }
+static void on_surround(void) { ++surround_toggles; sp1_ui_show_top_select(2U, now); }
 static void on_saver(void) { sp1_ui_set_saver(!sp1_ui_get_saver(), now); }
 // a half lit led needs the first block too, without one it stands still
 static uint8_t half;
@@ -170,8 +177,11 @@ static uint8_t spatial(void) { return half; }
 static float vol(void) { return -20.0f; }
 static uint32_t bands(void) { return 0x80A0C0E0U; }
 static const sp1_ui_ops_t ops = {
-	.on_fader_change = on_fader, .on_vol_step = on_step, .on_media_play = on_play, .on_saver = on_saver, .get_vol_db = vol, .get_spatial_level = spatial,
-	.audio_live = yes, .get_loudness_on = yes, .get_faders_enabled = yes, .get_visualizer = yes, .take_visual = bands,
+	.bt_state = get_bt, .on_fader_change = on_fader, .on_vol_step = on_step, .on_media_play = on_play,
+	.on_toggle_spatial = on_spatial, .on_toggle_loudness = on_loud, .on_cycle_profile = on_profile,
+	.on_toggle_faders = on_faders, .on_toggle_surround = on_surround, .on_saver = on_saver,
+	.get_vol_db = vol, .get_spatial_level = spatial, .audio_live = yes,
+	.get_loudness_on = yes, .get_faders_enabled = yes, .get_visualizer = yes, .take_visual = bands,
 };
 
 static int16_t adc[7] = { 0, 0, 2000, 2000, 2000, 2000, 2400 };
@@ -204,6 +214,19 @@ static void tap_fn(unsigned polls)
 	ui_runs(1U);
 }
 
+static void assert_pwm_dark(const uint32_t psel[2][4])
+{
+	assert(g_pwm_off && !lit(0U) && !lit(4U));
+	for (unsigned i = 0U; i < 2U; ++i) {
+		registers(i);
+		assert(!pwm_regs[i].ENABLE && !pwm_regs[i].INTEN && !drv[i].powered);
+		for (unsigned c = 0U; c < 4U; ++c) {
+			assert(pwm_regs[i].PSEL.OUT[c] >> 31);
+			assert(pins[psel[i][c]].output && !pins[psel[i][c]].high);
+		}
+	}
+}
+
 static void test_saver(void)
 {
 	static const uint32_t psel[2][4] = { { 29, 26, 47, 46 }, { 45, 0, 44, 1 } };
@@ -216,66 +239,119 @@ static void test_saver(void)
 	// the strongest band is at the bottom
 	assert(pulse[7] >= pulse[6] && pulse[6] >= pulse[5] && pulse[5] >= pulse[4] && pulse[7]);
 
-	for (unsigned round = 0U; round < 20U; ++round) {
+	for (unsigned round = 0U; round < 10U; ++round) {
 		half = round % 3U == 0U;
+		fake_bt = CYBT_STATE_IDLE;
 		ui_runs(2U);
-		// a tap, a dim answer on the side alone, then nothing at all
+		// fn solo tap toggles light saver on: immediate dark, zero p1..p4 flash
 		tap_fn(20U + round);
-		assert(sp1_ui_get_saver() && !lit(0U) && lit(4U) == 4U && pulse[4] <= 500000U / 100U * 10U && !g_pwm_off);
-		ui_runs(7U);
-		assert(g_pwm_off && !lit(0U) && !lit(4U));
-		for (unsigned i = 0U; i < 2U; ++i) {
-			registers(i);
-			assert(!pwm_regs[i].ENABLE && !pwm_regs[i].INTEN && !drv[i].powered);
-			for (unsigned c = 0U; c < 4U; ++c) {
-				assert(pwm_regs[i].PSEL.OUT[c] >> 31);
-				assert(pins[psel[i][c]].output && !pins[psel[i][c]].high);
-			}
-		}
-		// faders in a pocket do nothing, the volume and play keys still work
-		const unsigned moves = fader_moves, steps = vol_steps, was = plays;
+		assert(sp1_ui_get_saver());
+		assert_pwm_dark(psel);
+		ui_runs(10U);
+		assert_pwm_dark(psel);
+
+		// bt link connects while dark: stays dark, tracked silently so no later connect flash
+		fake_bt = CYBT_STATE_STREAMING;
+		ui_runs(20U);
+		assert_pwm_dark(psel);
+
+		// media play key works without waking leds
+		const unsigned was_plays = plays;
 		const uint32_t act0 = sp1_ui_activity();
 
-		adc[2] = (round & 1U) ? 3500 : 300;
-		ui_runs(20U);
-		adc[1] = 1930;
-		ui_runs(4U);
-		adc[1] = 0;
 		adc[0] = 2048;
 		ui_runs(4U);
 		adc[0] = 0;
 		ui_runs(4U);
-		assert(fader_moves == moves && vol_steps == steps + 1U && plays == was + 1U);
-		assert(sp1_ui_activity() > act0);
+		assert(plays == was_plays + 1U && sp1_ui_activity() > act0);
+		assert_pwm_dark(psel);
+
+		// t1..t4 tap wakes top leds with p1..p4 dark (visualizer suppressed), then returns dark
+		const int16_t face[] = { 241, 455, 819, 1365 };
+		const unsigned idx = round % 4U;
+		const unsigned sp0 = spatial_toggles, ld0 = loud_toggles, pr0 = profile_cycles, fd0 = fader_toggles;
+
+		adc[0] = face[idx];
+		ui_runs(3U);
+		adc[0] = 0;
+		ui_runs(3U);
+		assert((idx == 0U && spatial_toggles == sp0 + 1U) || (idx == 1U && loud_toggles == ld0 + 1U) ||
+		       (idx == 2U && profile_cycles == pr0 + 1U) || (idx == 3U && fader_toggles == fd0 + 1U));
+		assert(!g_pwm_off && lit(0U) && !lit(4U));
+		ui_runs(100U);
+		assert_pwm_dark(psel);
+
+		// volume key wakes top + side bar, then returns dark
+		const unsigned steps = vol_steps;
+
+		adc[1] = 1930;
+		ui_runs(3U);
+		assert(vol_steps == steps + 1U && !g_pwm_off && lit(0U) && lit(4U));
+		adc[1] = 0;
+		ui_runs(100U);
+		assert_pwm_dark(psel);
+
+		// fader move changes setting, wakes side bar, then returns dark
+		const unsigned moves = fader_moves;
+
+		adc[2] = (round & 1U) ? 2000 : 3500;
+		ui_runs(10U);
+		assert(fader_moves > moves && !g_pwm_off && lit(0U) && lit(4U));
+		ui_runs(100U);
+		assert_pwm_dark(psel);
+
+		// fn+t1 chord wakes top select overlay with p1..p4 dark, then returns dark
+		const unsigned sur0 = surround_toggles;
+
+		fn_down = true;
+		adc[0] = 241;
+		ui_runs(3U);
+		fn_down = false;
+		adc[0] = 0;
+		ui_runs(3U);
+		assert(surround_toggles == sur0 + 1U && !g_pwm_off && pulse[1] && !lit(4U));
+		ui_runs(100U);
+		assert_pwm_dark(psel);
+
+		// cli wake call wakes top leds with p1..p4 dark, then returns dark
+		sp1_ui_wake(now);
+		ui_runs(2U);
+		assert(!g_pwm_off && lit(0U) && !lit(4U));
+		ui_runs(100U);
+		assert_pwm_dark(psel);
+
+		// led writes while dark are ignored
 		sp1_led_set(0U, 100U);
 		sp1_leds_clear();
-		assert(!lit(0U));
+		assert(!lit(0U) && !lit(4U));
 
-		// back with the next pulse, brightening up, and the fader that moved waits for travel
-		if (round & 1U) sp1_ui_set_saver(false, now);
-		else tap_fn(3U);
-		assert(!sp1_ui_get_saver() && !g_pwm_off);
-		ui_runs(10U);
-		const uint32_t low = pulse[4];
-
-		ui_runs(10U);
-		assert(low && pulse[4] > low && lit(4U) == 4U);
+		// toggle saver off: zero p1..p4 flash burst, steady top leds resume immediately
+		if (round & 1U) {
+			sp1_ui_set_saver(false, now);
+			ui_runs(1U);
+		} else {
+			tap_fn(3U);
+		}
+		assert(!sp1_ui_get_saver() && !g_pwm_off && lit(0U) == 3U + half && !lit(4U));
 		for (unsigned i = 0U; i < 2U; ++i)
 			for (unsigned c = 0U; c < 4U; ++c) assert(pwm_regs[i].PSEL.OUT[c] == psel[i][c]);
-		ui_runs(400U);
+		ui_runs(120U);
 		for (unsigned i = half ? 0U : 1U; i < 2U; ++i) assert(pwm_regs[i].ENABLE && (pwm_regs[i].INTEN & STOPPED_INT) && drv[i].powered);
-		assert(lit(0U) == 3U + half && lit(4U) && fader_moves == moves);
-		adc[2] = 2000;
-		ui_runs(60U);
-		assert(fader_moves > moves);
-		ui_runs(400U);
+		assert(lit(0U) == 3U + half && lit(4U));
 	}
-	// on and off again before the dark is a plain fade in
+	// rapid on -> wake -> explicit on goes dark immediately; rapid on -> off resumes cleanly with zero side flash
 	sp1_ui_set_saver(true, now);
+	assert_pwm_dark(psel);
+	sp1_ui_wake(now);
 	ui_runs(2U);
+	assert(!g_pwm_off && lit(0U) && !lit(4U));
+	sp1_ui_set_saver(true, now);
+	assert_pwm_dark(psel);
 	sp1_ui_set_saver(false, now);
-	ui_runs(100U);
-	assert(!g_pwm_off && lit(0U) == 3U + half);
+	ui_runs(1U);
+	assert(!g_pwm_off && lit(0U) == 3U + half && !lit(4U));
+	ui_runs(120U);
+	assert(!g_pwm_off && lit(0U) == 3U + half && lit(4U));
 	// function held is fast forward and leaves the leds alone
 	tap_fn(200U);
 	assert(!sp1_ui_get_saver());

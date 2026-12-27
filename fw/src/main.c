@@ -1519,16 +1519,22 @@ static void run_usb_changes(uint32_t now)
 		k_spin_unlock(&g_usb_lock, key);
 		sp1_audio_set_peq_profile(&prof);
 		apply_volume();
+		sp1_ui_wake(now);
 	}
-	if (take_pending(&g_dirty_bypass, &g_pending_bypass, &on)) set_bypass(on);
+	if (take_pending(&g_dirty_bypass, &g_pending_bypass, &on)) {
+		set_bypass(on);
+		sp1_ui_wake(now);
+	}
 	if (take_pending(&g_dirty_gain, &g_pending_high_gain, &on)) {
 		g_prefs.high_gain = on;
 		g_hp_minus6_stale = true;
 		apply_volume();
+		sp1_ui_wake(now);
 	}
 	if (take_pending(&g_dirty_class_h, &g_pending_class_h, &on)) {
 		g_prefs.class_h_adaptive = on;
 		follow_class_h();
+		sp1_ui_wake(now);
 	}
 	if (atomic_get(&g_dirty_vol) != 0) {
 		k_spinlock_key_t key = k_spin_lock(&g_usb_lock);

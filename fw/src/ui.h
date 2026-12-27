@@ -72,8 +72,9 @@ void sp1_ui_flash_top_all(uint32_t now_ms);
 // three slow blinks, the bluetooth controller image is missing or refused
 void sp1_ui_alert(uint32_t now_ms);
 void sp1_ui_get_raw_adc(int16_t out[7]);
-// all leds and both pwm blocks off, the faders do nothing, not stored
+// all leds and both pwm blocks off when idle, wakes briefly on setting changes, not stored
 void sp1_ui_set_saver(bool on, uint32_t now_ms);
+void sp1_ui_wake(uint32_t now_ms);
 bool sp1_ui_get_saver(void);
 uint32_t sp1_ui_activity(void);
 

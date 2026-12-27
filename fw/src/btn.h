@@ -62,6 +62,42 @@ typedef enum {
 #define SP1_LED_ALERT_MS       900U
 #define SP1_LED_ALERT_HALF_MS  150U
 #define SP1_PRESET_OVERLAY_MS  1800U
+#define SP1_SAVER_WAKE_MS      SP1_PRESET_OVERLAY_MS
+
+typedef struct {
+	bool on;
+	bool awake;
+	uint32_t wake_ms;
+} sp1_saver_t;
+
+static inline void sp1_saver_set(sp1_saver_t *s, bool on)
+{
+	s->on = on;
+	s->awake = false;
+}
+
+static inline void sp1_saver_wake(sp1_saver_t *s, uint32_t now_ms)
+{
+	if (!s->on) return;
+	s->awake = true;
+	s->wake_ms = now_ms;
+}
+
+// true while leds should be driven: saver off, or inside a setting-change wake window
+static inline bool sp1_saver_leds_on(sp1_saver_t *s, uint32_t now_ms)
+{
+	if (!s->on) return true;
+	if (s->awake && (uint32_t)(now_ms - s->wake_ms) >= SP1_SAVER_WAKE_MS) {
+		s->awake = false;
+	}
+	return s->awake;
+}
+
+// suppress idle side visualizers and battery bars whenever light saver is enabled
+static inline bool sp1_saver_idle_side(const sp1_saver_t *s)
+{
+	return !s->on;
+}
 
 typedef enum {
 	SP1_TOP_STEADY = 0,

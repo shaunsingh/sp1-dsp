@@ -321,19 +321,29 @@ mod tests {
     fn example() {
         let config = load(Path::new("../sp.fnl")).unwrap();
         assert_eq!(config.slots.len(), 4);
-        for (slot, count, first, last) in [
-            ("0", 6, Band::new(Kind::Lsq, 99, -7.33984375, 0.703125), Band::new(Kind::Hsq, 6400, -4.30078125, 0.70703125)),
-            ("1", 6, Band::new(Kind::Lsq, 123, -1.96484375, 0.703125), Band::new(Kind::Hsq, 7350, -4.30078125, 0.70703125)),
-            ("2", 6, Band::new(Kind::Lsq, 83, -3.24609375, 0.703125), Band::new(Kind::Hsq, 6070, -4.30078125, 0.70703125)),
-            ("3", 5, Band::new(Kind::Lsq, 75, 1.17578125, 0.54296875), Band::new(Kind::Hsq, 5618, -4.30078125, 0.70703125)),
+        for (slot, preamp, count, first, last) in [
+            ("0", -4, 6, Band::new(Kind::Lsq, 99, -7.33984375, 0.703125), Band::new(Kind::Hsq, 6400, -4.30078125, 0.70703125)),
+            ("1", -4, 6, Band::new(Kind::Lsq, 123, -1.96484375, 0.703125), Band::new(Kind::Hsq, 7350, -4.30078125, 0.70703125)),
+            ("2", -6, 10, Band::new(Kind::Pk, 20, 5.32421875, 0.87109375), Band::new(Kind::Hsq, 7720, -3.66796875, 0.70703125)),
+            ("3", -4, 5, Band::new(Kind::Lsq, 40, 1.25, 0.70703125), Band::new(Kind::Hsq, 8500, -3.0, 0.70703125)),
         ] {
             let p = &config.slots[slot];
-            assert_eq!((p.preamp_db, p.bands.len()), (-4, count), "slot {slot}");
+            assert_eq!((p.preamp_db, p.bands.len()), (preamp, count), "slot {slot}");
             assert_eq!((p.bands[0], p.bands[count - 1]), (first, last), "slot {slot}");
             assert!(p.bands[1..count - 1].iter().all(|b| b.kind == Kind::Pk), "slot {slot}");
+            assert!(p.peak() + p.preamp_db as f64 <= -0.5, "slot {slot}: unsafe headroom");
         }
+        // slot 2 daybreak 1:1: 10 bands across 20..16 khz, shelves q <= 0.7071, peaks q <= 3.5
+        assert!(config.slots["2"].bands.iter().filter(|b| b.kind == Kind::Pk).all(|b| b.q <= 3.5));
+        assert!(config.slots["2"].bands.iter().filter(|b| matches!(b.kind, Kind::Lsq | Kind::Hsq)).all(|b| b.q <= 0.7071));
+        // slot 3 preference: ls 40 +1.25, flat 200-500 hz, 3/4.7 khz fill, 7.0 khz daybreak peak match (7450 -4.3125), -3.00 db 8.5 khz shelf
+        assert!(config.slots["3"].bands.iter().filter(|b| matches!(b.kind, Kind::Lsq | Kind::Hsq)).all(|b| b.q <= 0.7071));
+        assert!(config.slots["3"].peak() + config.slots["3"].preamp_db as f64 <= -0.6);
+        assert!(config.slots["3"].bands.iter().filter(|b| (2800..=3200).contains(&b.freq_hz)).all(|b| (2.0..=2.45).contains(&b.gain_db)));
+        assert!(config.slots["3"].bands.iter().filter(|b| (4500..=4900).contains(&b.freq_hz)).all(|b| (0.75..=1.25).contains(&b.gain_db) && b.q <= 1.8));
+        assert!(config.slots["3"].bands.iter().filter(|b| b.freq_hz > 6000).all(|b| b.q <= 2.1));
         assert_eq!(config.commands(), [
-            "loudness ref 80", "loudness full", "loudness adaptive off",
+            "loudness ref 80", "loudness apple", "loudness adaptive off",
             "spatial dolby", "atmos mid",
             "atmos dist front near", "atmos dist side mid", "atmos dist aux mid", "atmos dist fc near", "visualizer on",
             "bt input auto", "dyson eq-lock off", "route hp 0 on 80", "route spk 3 on 80", "route bt 0 off 98",

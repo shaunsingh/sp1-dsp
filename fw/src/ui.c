@@ -25,8 +25,6 @@
 #define SP1_TOGGLE_ACK_MS      90U
 #define SP1_FADER_BAR_MS       900U
 #define SP1_VOL_BAR_MS         1500U
-#define SP1_SAVER_ACK_MS       120U
-#define SP1_SAVER_ACK_PCT      8U
 #define SP1_BATT_RAW_MIN       1950
 #define SP1_BATT_RAW_MAX       2480
 
@@ -250,6 +248,10 @@ static void led_pwm_off(void)
 static void led_pwm_on(void)
 {
 	if (!g_pwm_off) return;
+	for (size_t i = 0; i < ARRAY_SIZE(led_pins); i++) {
+		nrf_gpio_pin_clear(led_pins[i]);
+		nrf_gpio_cfg_output(led_pins[i]);
+	}
 	for (size_t i = 0; i < ARRAY_SIZE(led_pwm); i++) {
 		NRF_PWM_Type *const pwm = led_pwm[i];
 
@@ -311,8 +313,9 @@ static bool g_ack_active;
 static uint32_t g_ack_until_ms;
 static uint8_t g_ack_idx;
 static uint8_t g_ack_duty;
-static bool g_saver, g_saver_ack;
-static uint32_t g_saver_ms;
+static sp1_saver_t g_saver;
+static sp1_bt_led_t g_bt_led;
+static sp1_visual_t g_visual;
 static uint32_t g_ui_act_seq;
 
 static bool g_fader_bar_active;
@@ -461,26 +464,31 @@ static void set_side_bar(float norm, uint8_t max_duty)
 	}
 }
 
-// the side leds say that the saver took or left, true while it has all of them
-static bool saver_leds(uint32_t now_ms)
-{
-	const uint32_t age = now_ms - g_saver_ms;
-
-	if (g_saver_ack && age >= SP1_SAVER_ACK_MS) {
-		g_saver_ack = false;
-		if (g_saver) led_pwm_off();
-	}
-	if (!g_saver_ack) return g_saver;
-	const uint32_t duty = g_saver ? SP1_SAVER_ACK_PCT : SP1_LED_BAR_PCT * age / SP1_SAVER_ACK_MS;
-
-	for (uint8_t i = 0U; i < 8U; i++) sp1_led_set(i, i < 4U ? 0U : (uint8_t)duty);
-	return true;
-}
-
 static void update_leds(uint32_t now_ms)
 {
-	if (!g_ops || saver_leds(now_ms)) {
+	if (!g_ops) {
 		return;
+	}
+	uint8_t side[4];
+	// keep bt link state tracked while dark so waking never triggers a stale connect pulse
+	const bool show_bt = sp1_led_side(&g_bt_led, g_ops->bt_state ? g_ops->bt_state() : CYBT_STATE_OFF,
+					  g_ops->pair_pending && g_ops->pair_pending(),
+					  g_ops->phone_pairing && g_ops->phone_pairing(), now_ms, side);
+
+	if (g_btn.off_hold_ms >= SP1_BTN_OFF_MS / 4U) {
+		sp1_saver_wake(&g_saver, now_ms);
+	}
+	if (!sp1_saver_leds_on(&g_saver, now_ms)) {
+		g_bt_led.pulsing = false;
+		g_fader_bar_active = false;
+		g_vol_bar_active = false;
+		g_ack_active = false;
+		g_top_mode = SP1_TOP_STEADY;
+		led_pwm_off();
+		return;
+	}
+	if (g_pwm_off) {
+		led_pwm_on();
 	}
 	bool bypass = g_ops->get_bypass ? g_ops->get_bypass() : false;
 	uint8_t slot = g_ops->get_slot ? g_ops->get_slot() : 0U;
@@ -505,11 +513,6 @@ static void update_leds(uint32_t now_ms)
 		sp1_led_set(i, top[i]);
 	}
 
-	static sp1_bt_led_t bt_led;
-	uint8_t side[4];
-	const bool show_bt = sp1_led_side(&bt_led, g_ops->bt_state ? g_ops->bt_state() : CYBT_STATE_OFF,
-					  g_ops->pair_pending && g_ops->pair_pending(),
-					  g_ops->phone_pairing && g_ops->phone_pairing(), now_ms, side);
 	// a t4 tap toggles the tone faders, so the countdown waits a quarter of the hold, then p1..p4 drop in four even steps
 	if (g_btn.off_hold_ms >= SP1_BTN_OFF_MS / 4U) {
 		uint32_t stage = (g_btn.off_hold_ms - SP1_BTN_OFF_MS / 4U) * 4U / (SP1_BTN_OFF_MS - SP1_BTN_OFF_MS / 4U);
@@ -552,7 +555,7 @@ static void update_leds(uint32_t now_ms)
 		for (uint8_t i = 0; i < 4; ++i) sp1_led_set((uint8_t)(4U + i), side[i]);
 		return;
 	}
-	if (!g_ops->audio_live || !g_ops->audio_live()) {
+	if (sp1_saver_idle_side(&g_saver) && (!g_ops->audio_live || !g_ops->audio_live())) {
 		int raw = g_raw_adc[6];
 		int lit = 1;
 
@@ -577,12 +580,12 @@ static void update_leds(uint32_t now_ms)
 		}
 		return;
 	}
-	static sp1_visual_t visual;
 	uint8_t bars[4] = {0};
 
 	// a top overlay gets the panel to itself, the visualizer fades back in once its calls resume
-	if (g_top_mode == SP1_TOP_STEADY && g_ops->get_visualizer && g_ops->get_visualizer() && g_ops->take_visual)
-		sp1_visual_step(&visual, g_ops->take_visual(), now_ms, bars);
+	if (sp1_saver_idle_side(&g_saver) && g_top_mode == SP1_TOP_STEADY && g_ops->get_visualizer &&
+	    g_ops->get_visualizer() && g_ops->take_visual)
+		sp1_visual_step(&g_visual, g_ops->take_visual(), now_ms, bars);
 	for (uint8_t i = 0U; i < 4U; i++) sp1_led_set((uint8_t)(7U - i), bars[i]);
 }
 
@@ -689,10 +692,19 @@ int sp1_ui_init(const sp1_ui_ops_t *ops)
 	g_vol_local_fb = false;
 	g_vol_dir = 0.0f;
 	g_vol_tap_dir = 0.0f;
+	g_saver = (sp1_saver_t){0};
+	g_bt_led = (sp1_bt_led_t){0};
+	g_visual = (sp1_visual_t){0};
+	if (g_pwm_off) led_pwm_on();
 	sp1_btn_init(&g_btn);
 	saadc_hw_init();
 	adc_start();
 	return 0;
+}
+
+void sp1_ui_wake(uint32_t now_ms)
+{
+	sp1_saver_wake(&g_saver, now_ms);
 }
 
 void sp1_ui_notify_volume(uint32_t now_ms)
@@ -700,6 +712,7 @@ void sp1_ui_notify_volume(uint32_t now_ms)
 	g_vol_bar_active = true;
 	g_vol_bar_stamp_ms = now_ms;
 	g_vol_bar_until_ms = now_ms + SP1_VOL_BAR_MS;
+	sp1_ui_wake(now_ms);
 }
 
 void sp1_ui_show_top_bar(uint8_t count, uint32_t now_ms)
@@ -707,6 +720,7 @@ void sp1_ui_show_top_bar(uint8_t count, uint32_t now_ms)
 	g_top_mode = SP1_TOP_BAR;
 	g_top_start_ms = now_ms;
 	g_top_bar_count = (count > 4U) ? 4U : count;
+	sp1_ui_wake(now_ms);
 }
 
 void sp1_ui_show_top_select(uint8_t idx, uint32_t now_ms)
@@ -714,18 +728,21 @@ void sp1_ui_show_top_select(uint8_t idx, uint32_t now_ms)
 	g_top_mode = SP1_TOP_SELECT;
 	g_top_start_ms = now_ms;
 	g_top_bar_count = (idx > 4U) ? 0U : idx;
+	sp1_ui_wake(now_ms);
 }
 
 void sp1_ui_flash_top_all(uint32_t now_ms)
 {
 	g_top_mode = SP1_TOP_FLASH;
 	g_top_start_ms = now_ms;
+	sp1_ui_wake(now_ms);
 }
 
 void sp1_ui_alert(uint32_t now_ms)
 {
 	g_top_mode = SP1_TOP_ALERT;
 	g_top_start_ms = now_ms;
+	sp1_ui_wake(now_ms);
 }
 
 void sp1_ui_poll(uint32_t now_ms)
@@ -755,6 +772,7 @@ void sp1_ui_poll(uint32_t now_ms)
 	if (ev & SP1_BTN_REW) scrub(SP1_CC_REW);
 	if (ev & SP1_BTN_FF) scrub(SP1_CC_FF);
 	if (ev & SP1_BTN_PAIR) {
+		sp1_ui_wake(now_ms);
 		if (g_ops && g_ops->on_pair) g_ops->on_pair();
 		else (void)sp1_cybt_pair_first();
 	}
@@ -783,33 +801,49 @@ void sp1_ui_poll(uint32_t now_ms)
 			g_top_mode = SP1_TOP_STEADY;
 			g_ack_active = false;
 			g_ops->on_toggle_spatial();
+			sp1_ui_wake(now_ms);
 		}
 		if ((ev & SP1_BTN_TOGGLE_LOUD) != 0U && g_ops->on_toggle_loudness) {
 			g_top_mode = SP1_TOP_STEADY;
 			g_ack_active = false;
 			g_ops->on_toggle_loudness();
+			sp1_ui_wake(now_ms);
 		}
 		if ((ev & SP1_BTN_CYCLE_PROFILE) != 0U && g_ops->on_cycle_profile) {
 			g_ops->on_cycle_profile();
 			g_top_mode = SP1_TOP_PRESET;
 			g_top_start_ms = now_ms;
 			g_ack_active = false;
+			sp1_ui_wake(now_ms);
 		}
 		if ((ev & SP1_BTN_USB_MODE) != 0U && g_ops->on_toggle_surround) {
 			g_ops->on_toggle_surround();
+			sp1_ui_wake(now_ms);
 		}
-		if ((ev & SP1_BTN_INPUT) != 0U && g_ops->on_input) g_ops->on_input();
-		if ((ev & SP1_BTN_OUTPUT) != 0U && g_ops->on_output) g_ops->on_output();
-		if ((ev & SP1_BTN_PAIR_PHONE) != 0U && g_ops->on_pair_phone) g_ops->on_pair_phone();
+		if ((ev & SP1_BTN_INPUT) != 0U && g_ops->on_input) {
+			g_ops->on_input();
+			sp1_ui_wake(now_ms);
+		}
+		if ((ev & SP1_BTN_OUTPUT) != 0U && g_ops->on_output) {
+			g_ops->on_output();
+			sp1_ui_wake(now_ms);
+		}
+		if ((ev & SP1_BTN_PAIR_PHONE) != 0U && g_ops->on_pair_phone) {
+			g_ops->on_pair_phone();
+			sp1_ui_wake(now_ms);
+		}
 		if ((ev & SP1_BTN_SAVER) != 0U && g_ops->on_saver) g_ops->on_saver();
 		if ((ev & SP1_BTN_DYSON_ANC) != 0U && g_ops->on_dyson_anc) {
 			g_ops->on_dyson_anc();
+			sp1_ui_wake(now_ms);
 		}
 		if ((ev & SP1_BTN_DYSON_EQ) != 0U && g_ops->on_dyson_eq) {
 			g_ops->on_dyson_eq();
+			sp1_ui_wake(now_ms);
 		}
 		if ((ev & SP1_BTN_DYSON_FAN) != 0U && g_ops->on_dyson_fan) {
 			g_ops->on_dyson_fan();
+			sp1_ui_wake(now_ms);
 		}
 		if ((ev & SP1_BTN_TOGGLE_FADERS) != 0U && g_ops->on_toggle_faders) {
 			g_ops->on_toggle_faders();
@@ -818,12 +852,13 @@ void sp1_ui_poll(uint32_t now_ms)
 			if (now_on) sp1_fader_park_tone(g_faders);
 			g_top_mode = SP1_TOP_STEADY;
 			g_ack_active = false;
+			sp1_ui_wake(now_ms);
 		}
 	}
 
 	bool faders_on = g_ops && g_ops->get_faders_enabled && g_ops->get_faders_enabled();
 
-	if (!g_btn.armed || g_saver) {
+	if (!g_btn.armed) {
 		update_leds(k_uptime_get_32());
 		return;
 	}
@@ -835,6 +870,7 @@ void sp1_ui_poll(uint32_t now_ms)
 		if (e == SP1_FADER_LOCKED) {
 			++g_ui_act_seq;
 			arm_toggle_ack(3U, false, now_ms);
+			sp1_ui_wake(now_ms);
 		}
 		if (e != SP1_FADER_MOVED) continue;
 		++g_ui_act_seq;
@@ -845,6 +881,7 @@ void sp1_ui_poll(uint32_t now_ms)
 			g_fader_bar_active = true;
 			g_fader_bar_stamp_ms = now_ms;
 			g_fader_bar_until_ms = now_ms + SP1_FADER_BAR_MS;
+			sp1_ui_wake(now_ms);
 		}
 	}
 
@@ -854,19 +891,23 @@ void sp1_ui_poll(uint32_t now_ms)
 
 void sp1_ui_set_saver(bool on, uint32_t now_ms)
 {
-	if (on == g_saver) return;
-	if (!on) {
-		led_pwm_on();
-		// whatever moved them in a pocket does not count, each one has to travel again
-		memset(g_faders, 0, sizeof(g_faders));
-	}
+	(void)now_ms;
+	if (on == g_saver.on && (!on || !g_saver.awake)) return;
+	sp1_saver_set(&g_saver, on);
+	g_bt_led.pulsing = false;
 	g_fader_bar_active = false;
-	g_saver_ack = true;
-	g_saver = on;
-	g_saver_ms = now_ms;
+	g_vol_bar_active = false;
+	g_ack_active = false;
+	g_top_mode = SP1_TOP_STEADY;
+	g_visual.seen = false;
+	if (on) {
+		led_pwm_off();
+	} else {
+		led_pwm_on();
+	}
 }
 
-bool sp1_ui_get_saver(void) { return g_saver; }
+bool sp1_ui_get_saver(void) { return g_saver.on; }
 uint32_t sp1_ui_activity(void) { return g_ui_act_seq; }
 
 void sp1_ui_get_raw_adc(int16_t out[7])

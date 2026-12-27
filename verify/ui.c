@@ -758,6 +758,211 @@ static void test_saver_tap(void)
 	assert(!stable(&st, 0, 0, false, 9000) && !stable(&st, 0, 0, true, 9100) && stable(&st, 0, 0, false, 9200) == SP1_BTN_SAVER);
 }
 
+typedef struct {
+	sp1_saver_t saver;
+	sp1_bt_led_t bt;
+	sp1_visual_t visual;
+	sp1_top_mode_t top_mode;
+	uint32_t top_start_ms;
+	uint8_t top_bar_count;
+	bool vol_bar, fader_bar, pwm_on;
+	uint32_t vol_until, vol_stamp, fader_until, fader_stamp;
+	uint8_t top[4], side[4];
+} saver_panel_t;
+
+static void panel_render(saver_panel_t *p, cybt_state_t bt_state, bool audio_live, uint32_t bands, uint32_t now_ms)
+{
+	uint8_t bt_side[4];
+	const bool show_bt = sp1_led_side(&p->bt, bt_state, false, false, now_ms, bt_side);
+
+	if (!sp1_saver_leds_on(&p->saver, now_ms)) {
+		p->bt.pulsing = false;
+		p->vol_bar = p->fader_bar = false;
+		p->top_mode = SP1_TOP_STEADY;
+		p->pwm_on = false;
+		memset(p->top, 0, sizeof(p->top));
+		memset(p->side, 0, sizeof(p->side));
+		return;
+	}
+	p->pwm_on = true;
+	const uint32_t elapsed = now_ms - p->top_start_ms;
+	p->top_mode = sp1_overlay_mode(p->top_mode, elapsed);
+	sp1_led_compute_top(p->top, p->top_mode, 2U, true, false, true, 1U, p->top_bar_count, elapsed);
+
+	if (p->fader_bar && (int32_t)(p->fader_until - now_ms) <= 0) p->fader_bar = false;
+	if (p->vol_bar && (int32_t)(p->vol_until - now_ms) <= 0) p->vol_bar = false;
+	const uint8_t bar = sp1_side_bar_pick(p->vol_bar, p->vol_stamp, p->fader_bar, p->fader_stamp);
+	if (bar) {
+		p->side[0] = p->side[1] = p->side[2] = p->side[3] = 75U;
+		return;
+	}
+	if (show_bt) {
+		memcpy(p->side, bt_side, sizeof(p->side));
+		return;
+	}
+	memset(p->side, 0, sizeof(p->side));
+	if (sp1_saver_idle_side(&p->saver) && audio_live && p->top_mode == SP1_TOP_STEADY) {
+		uint8_t vis[4] = {0};
+
+		sp1_visual_step(&p->visual, bands, now_ms, vis);
+		for (unsigned i = 0U; i < 4U; ++i) p->side[3U - i] = vis[i];
+	}
+}
+
+static void panel_set_saver(saver_panel_t *p, bool on)
+{
+	sp1_saver_set(&p->saver, on);
+	p->bt.pulsing = false;
+	p->vol_bar = p->fader_bar = false;
+	p->top_mode = SP1_TOP_STEADY;
+	p->visual.seen = false;
+	p->pwm_on = !on;
+	if (on) {
+		memset(p->top, 0, sizeof(p->top));
+		memset(p->side, 0, sizeof(p->side));
+	}
+}
+
+static bool any_lit(const uint8_t led[4])
+{
+	return led[0] || led[1] || led[2] || led[3];
+}
+
+// light saver: zero right-side p1..p4 flash on toggle, dark when idle, temporary wake on setting changes
+static void test_saver_ux(void)
+{
+	assert(SP1_SAVER_WAKE_MS == SP1_PRESET_OVERLAY_MS && SP1_SAVER_WAKE_MS == 1800U);
+	saver_panel_t p = { .pwm_on = true };
+	uint32_t t = 1000U;
+
+	// light saver off renders steady top leds and visualizer normally
+	for (unsigned i = 0U; i < 120U; ++i, t += 5U) {
+		panel_render(&p, CYBT_STATE_IDLE, true, 0x80A0C0E0U, t);
+	}
+	assert(p.pwm_on && any_lit(p.top) && any_lit(p.side) && sp1_saver_idle_side(&p.saver));
+
+	// fn solo short-tap toggles light saver on: immediate dark, zero p1..p4 flash
+	sp1_btn_state_t st;
+	sp1_btn_init(&st);
+	assert(!stable(&st, 0, 0, false, t));
+	t += 20U;
+	assert(!stable(&st, 0, 0, true, t));
+	t += 100U;
+	assert(stable(&st, 0, 0, false, t) == SP1_BTN_SAVER);
+	panel_set_saver(&p, true);
+	for (unsigned i = 0U; i < 200U; ++i, t += 20U) {
+		// bt connects while dark: tracked silently without lighting any led
+		const cybt_state_t bts = i < 20U ? CYBT_STATE_IDLE : CYBT_STATE_STREAMING;
+
+		panel_render(&p, bts, true, 0xE0E0E0E0U, t);
+		assert(!p.pwm_on && !any_lit(p.top) && !any_lit(p.side) && !sp1_saver_idle_side(&p.saver));
+	}
+
+	// setting changes (t1..t4, vol, fader, fn+chords, cli wake) wake leds for 1.8 s then return dark
+	const int16_t face[] = { 241, 455, 819, 1365 };
+	const uint32_t taps[] = {
+		SP1_BTN_TOGGLE_SPATIAL, SP1_BTN_TOGGLE_LOUD,
+		SP1_BTN_CYCLE_PROFILE, SP1_BTN_TOGGLE_FADERS,
+	};
+	const uint32_t chords[] = {
+		SP1_BTN_USB_MODE, SP1_BTN_DYSON_ANC,
+		SP1_BTN_DYSON_EQ, SP1_BTN_DYSON_FAN,
+	};
+	for (unsigned i = 0U; i < 4U; ++i) {
+		// face tap t1..t4
+		assert(!stable(&st, face[i], 0, false, t));
+		t += 40U;
+		assert(stable(&st, 0, 0, false, t) == taps[i]);
+		if (taps[i] == SP1_BTN_CYCLE_PROFILE) {
+			p.top_mode = SP1_TOP_PRESET;
+			p.top_start_ms = t;
+		}
+		sp1_saver_wake(&p.saver, t);
+		panel_render(&p, CYBT_STATE_STREAMING, true, 0xE0E0E0E0U, t);
+		assert(p.pwm_on && any_lit(p.top) && !any_lit(p.side));
+		panel_render(&p, CYBT_STATE_STREAMING, true, 0xE0E0E0E0U, t + SP1_SAVER_WAKE_MS - 1U);
+		assert(p.pwm_on && any_lit(p.top) && !any_lit(p.side));
+		t += SP1_SAVER_WAKE_MS;
+		panel_render(&p, CYBT_STATE_STREAMING, true, 0xE0E0E0E0U, t);
+		assert(!p.pwm_on && !any_lit(p.top) && !any_lit(p.side));
+
+		// fn+t1..t4 chord
+		assert(stable(&st, face[i], 0, true, t) == chords[i]);
+		p.top_mode = SP1_TOP_SELECT;
+		p.top_start_ms = t;
+		p.top_bar_count = (uint8_t)(i + 1U);
+		sp1_saver_wake(&p.saver, t);
+		panel_render(&p, CYBT_STATE_STREAMING, true, 0xE0E0E0E0U, t);
+		assert(p.pwm_on && p.top[i] == SP1_LED_ACTIVE_PCT && !any_lit(p.side));
+		assert(!stable(&st, 0, 0, false, t + 40U));
+		t += SP1_SAVER_WAKE_MS;
+		panel_render(&p, CYBT_STATE_STREAMING, true, 0xE0E0E0E0U, t);
+		assert(!p.pwm_on && !any_lit(p.top) && !any_lit(p.side));
+	}
+
+	// volume button wakes top leds and side volume bar, then returns completely dark
+	assert(stable(&st, 0, 1930, false, t) == SP1_BTN_VOL_UP);
+	p.vol_bar = true;
+	p.vol_stamp = t;
+	p.vol_until = t + 1500U;
+	sp1_saver_wake(&p.saver, t);
+	panel_render(&p, CYBT_STATE_STREAMING, true, 0xE0E0E0E0U, t);
+	assert(p.pwm_on && any_lit(p.top) && any_lit(p.side));
+	assert(stable(&st, 0, 0, false, t + 40U) == SP1_BTN_VOL_REL);
+	// after 1500 ms side bar clears while top finishes wake, at 1800 ms all dark
+	panel_render(&p, CYBT_STATE_STREAMING, true, 0xE0E0E0E0U, t + 1500U);
+	assert(p.pwm_on && any_lit(p.top) && !any_lit(p.side));
+	t += SP1_SAVER_WAKE_MS;
+	panel_render(&p, CYBT_STATE_STREAMING, true, 0xE0E0E0E0U, t);
+	assert(!p.pwm_on && !any_lit(p.top) && !any_lit(p.side));
+
+	// slider movement wakes top leds and side fader bar, then returns completely dark
+	sp1_fader_t f = {0};
+	float fv = 0.0f;
+	for (unsigned i = 0U; i < 6U; ++i) assert(sp1_fader_poll(&f, 2000, true, &fv) == SP1_FADER_IDLE);
+	bool moved = false;
+	for (unsigned i = 0U; i < 20U; ++i) {
+		if (sp1_fader_poll(&f, 3400, true, &fv) == SP1_FADER_MOVED) {
+			moved = true;
+			break;
+		}
+	}
+	assert(moved);
+	p.fader_bar = true;
+	p.fader_stamp = t;
+	p.fader_until = t + 900U;
+	sp1_saver_wake(&p.saver, t);
+	panel_render(&p, CYBT_STATE_STREAMING, true, 0xE0E0E0E0U, t);
+	assert(p.pwm_on && any_lit(p.top) && any_lit(p.side));
+	t += SP1_SAVER_WAKE_MS;
+	panel_render(&p, CYBT_STATE_STREAMING, true, 0xE0E0E0E0U, t);
+	assert(!p.pwm_on && !any_lit(p.top) && !any_lit(p.side));
+
+	// cli setting change wake refreshes window and returns dark across uint32 wraparound
+	t = UINT32_MAX - 500U;
+	sp1_saver_wake(&p.saver, t);
+	panel_render(&p, CYBT_STATE_STREAMING, true, 0xE0E0E0E0U, t);
+	assert(p.pwm_on && any_lit(p.top) && !any_lit(p.side));
+	t += 1000U;
+	sp1_saver_wake(&p.saver, t);
+	panel_render(&p, CYBT_STATE_STREAMING, true, 0xE0E0E0E0U, t + SP1_SAVER_WAKE_MS - 1U);
+	assert(p.pwm_on && any_lit(p.top) && !any_lit(p.side));
+	t += SP1_SAVER_WAKE_MS;
+	panel_render(&p, CYBT_STATE_STREAMING, true, 0xE0E0E0E0U, t);
+	assert(!p.pwm_on && !any_lit(p.top) && !any_lit(p.side));
+
+	// toggling light saver off emits zero p1..p4 flash burst and resumes normal steady rendering
+	panel_set_saver(&p, false);
+	panel_render(&p, CYBT_STATE_STREAMING, true, 0xE0E0E0E0U, t);
+	assert(p.pwm_on && any_lit(p.top) && !any_lit(p.side) && sp1_saver_idle_side(&p.saver));
+	// visualizer fades in smoothly rather than flashing
+	for (unsigned i = 1U; i <= 100U; ++i) {
+		panel_render(&p, CYBT_STATE_STREAMING, true, 0xE0E0E0E0U, t + i * 5U);
+		if (i == 1U) assert(p.side[3] <= 2U && !p.side[0]);
+	}
+	assert(p.pwm_on && any_lit(p.top) && any_lit(p.side));
+}
+
 static uint8_t spatial_led(sp1_spatial_mode_t mode)
 {
 	uint8_t top[4];
@@ -937,6 +1142,7 @@ int main(void)
 	test_pairing_leds();
 	test_side_chords();
 	test_saver_tap();
+	test_saver_ux();
 	test_mailbox();
 	test_spatial_tap();
 	test_spatial_shared();

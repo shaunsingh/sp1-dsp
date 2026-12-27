@@ -20,8 +20,29 @@ PEAK_HZ = 4650
 # above 6 khz no curve is followed: gras and 5128 rigs agree on a broad excess, not on its peaks
 # the broad cut makes pink noise quieter than speech, no preset can hold both at the bypass level
 PRESETS = [('dyson-neutral', 'ief neutral 2023'), ('dyson-harman', 'harman oe 2018'),
-           ('dyson-jm1', 'over-ear -1 dB/oct reference'), ('dyson-preference', 'over-ear crinacle meta preference')]
+           ('dyson-daybreak', 'physical crinear daybreak 1:1 (dual-rig 20 hz..16 khz)'),
+           ('dyson-preference', 'over-ear meta preference (ls 40 +1.25, flat 200-500 hz, 3/4.7 khz presence, 7.45 khz notch matching daybreak 7.0 khz peak, -3.00 db 8.5 khz shelf)')]
 KINDS = ['', 'pk', 'ls', 'hs']
+
+
+def dual_rig_consensus(zone_gras, oe_gras, sg_5128, res_5128_enh, df_5128):
+    """mode-matched enhanced+anc consensus: gras+sg below 4.5 khz, dual-lab 5128 above 4.5 khz"""
+    delta_gras = norm(zone_gras - oe_gras)
+    delta_sg = norm(sg_5128 - df_5128)
+    delta_res = norm(res_5128_enh - df_5128)
+    delta_5128 = norm(0.5 * (delta_sg + delta_res))
+    w_hi = np.clip((np.log2(f) - np.log2(3800)) / (np.log2(5200) - np.log2(3800)), 0.0, 1.0)
+    w_hi = 0.5 - 0.5 * np.cos(np.pi * w_hi)
+    return norm((1.0 - w_hi) * 0.5 * (delta_gras + delta_sg) + w_hi * delta_5128)
+
+
+def daybreak_target_delta(daybreak_l, daybreak_r, jm1_5128):
+    """physical crinear daybreak 5128 average with 1/12-oct smoothing above 4 khz minus jm-1"""
+    raw = norm(0.5 * (daybreak_l + daybreak_r))
+    bins_per_oct = (len(f) - 1) / np.log2(f[-1] / f[0])
+    sm = gaussian_filter1d(raw, (1.0 / 12.0 * bins_per_oct) / 2.35482)
+    w_sm = np.clip((np.log2(f) - np.log2(3500)) / (np.log2(4500) - np.log2(3500)), 0.0, 1.0)
+    return norm((1.0 - w_sm) * raw + w_sm * sm - jm1_5128)
 
 
 def render(presets):

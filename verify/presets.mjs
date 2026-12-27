@@ -2,10 +2,10 @@
 import assert from 'node:assert/strict';
 import { run } from './walkplay.mjs';
 const EXPECTED_B0 = [
-  { type: 'LSQ', freq: 99, gain: -7.33984375 },
-  { type: 'LSQ', freq: 123, gain: -1.96484375 },
-  { type: 'LSQ', freq: 83, gain: -3.24609375 },
-  { type: 'LSQ', freq: 75, gain: 1.17578125 },
+  { preamp: -4, type: 'LSQ', freq: 99, gain: -7.33984375 },
+  { preamp: -4, type: 'LSQ', freq: 123, gain: -1.96484375 },
+  { preamp: -6, type: 'PK', freq: 20, gain: 5.32421875 },
+  { preamp: -4, type: 'LSQ', freq: 40, gain: 1.25 },
 ];
 
 async function presets(walkplayUsbHID, deviceDetails) {
@@ -15,7 +15,7 @@ async function presets(walkplayUsbHID, deviceDetails) {
     }
     const pulled = await walkplayUsbHID.pullFromDevice(deviceDetails, slotIdx + 1);
     assert.equal(pulled.filters.length, 10, `slot ${slotIdx}: expected 10 bands`);
-    assert.equal(pulled.globalGain, -4, `slot ${slotIdx}: preamp mismatch`);
+    assert.equal(pulled.globalGain, exp.preamp, `slot ${slotIdx}: preamp mismatch`);
 
     const b0 = pulled.filters[0];
     if (exp.disabled) {

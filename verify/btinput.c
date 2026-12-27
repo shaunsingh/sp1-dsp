@@ -543,6 +543,7 @@ void sp1_ui_flash_top_all(uint32_t now) { (void)now; }
 void sp1_ui_alert(uint32_t now) { (void)now; }
 static bool dark;
 void sp1_ui_set_saver(bool on, uint32_t now) { (void)now; dark = on; }
+void sp1_ui_wake(uint32_t now) { (void)now; }
 bool sp1_ui_get_saver(void) { return dark; }
 void sp1_ui_get_raw_adc(int16_t out[7]) { memset(out, 0, 7U * sizeof(*out)); }
 static unsigned cli_resets;

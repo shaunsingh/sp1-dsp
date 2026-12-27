@@ -76,6 +76,40 @@ wiced_bool_t wiced_bt_l2cap_set_acl_priority_ext(uint8_t *bda, uint8_t priority,
 // asking for more than the link manager grants by itself made the links worse, nobody may
 wiced_result_t wiced_bt_dev_set_tx_power(uint8_t *bda, INT8 power) { abort(); }
 
+static int8_t rssi_val;
+static bool rssi_auto;
+static unsigned rssi_reads;
+wiced_result_t wiced_bt_dev_read_rssi(uint8_t *bda, wiced_bt_transport_t transport, wiced_bt_dev_cmpl_cback_t *cb)
+{
+    assert(transport == BT_TRANSPORT_BR_EDR && cb != NULL);
+    ++rssi_reads;
+    if (rssi_auto) {
+        wiced_bt_dev_rssi_result_t res = { .status = WICED_BT_SUCCESS, .hci_status = 0, .rssi = rssi_val };
+
+        memcpy(res.rem_bda, bda, 6);
+        cb(&res);
+    }
+    return WICED_BT_PENDING;
+}
+
+static struct {
+    unsigned calls;
+    uint8_t bda[6];
+    uint16_t min_int, max_int, latency, timeout;
+    bool fail;
+} ble_params;
+wiced_bool_t wiced_bt_l2cap_update_ble_conn_params(wiced_bt_device_address_t bda, uint16_t min_int,
+                                                   uint16_t max_int, uint16_t latency, uint16_t timeout)
+{
+    ++ble_params.calls;
+    memcpy(ble_params.bda, bda, 6);
+    ble_params.min_int = min_int;
+    ble_params.max_int = max_int;
+    ble_params.latency = latency;
+    ble_params.timeout = timeout;
+    return ble_params.fail ? WICED_FALSE : WICED_TRUE;
+}
+
 static uint16_t queued; // packets for the headset that wait for the radio
 uint16_t wiced_bt_l2cap_flush_channel(uint16_t lcid, uint16_t n)
 {
@@ -449,6 +483,10 @@ static void start(uint8_t role, uint32_t rc)
     suspends = 0;
     channel = HEADSET_LINK;
     queued = 0;
+    rssi_val = 0;
+    rssi_auto = false;
+    rssi_reads = 0;
+    memset(&ble_params, 0, sizeof(ble_params));
     start_calls = 0;
     memset(&ble, 0, sizeof(ble));
     trace = NULL;
@@ -2302,22 +2340,56 @@ static void xq_ticks(unsigned n, uint16_t depth)
     }
 }
 
+static void complete_switch(unsigned count, uint8_t ch, uint8_t bp)
+{
+    const unsigned off = stopped(), on = started(), asks = start_calls;
+
+    assert(g_mid.src_switch == SWITCH_SUSPENDING && !encodes && changed.count == count - 1 && stopped() == off);
+    suspended(0);
+    assert(changed.count == count && changed.cfg.codec_info[3] == (A2D_SBC_IE_SAMP_FREQ_48 | ch) &&
+           changed.cfg.codec_info[6] == bp && stopped() == off + 1 && start_calls == asks);
+    changes(0);
+    assert(start_calls == asks + 1 && g_mid.src_using_xq == (ch == DUAL) && g_mid.src_bp == bp && started() == on);
+    start_answer(headset, 0);
+    assert(encoder.ch_mode == ch && encoder.max_bitpool == bp && started() == on + 1 && encodes == 1);
+    assert(event(SP1_EVT_AUDIO_STARTED)->data[0] == channel && kept());
+}
+
 static void test_auto_backlog(void)
 {
-    // no single burst and no shallow queue ends xq, however long that goes on
+    _Static_assert(SP1_ADAPT_DOWN_HITS >= 3U, "step-down needs >= 3 hits");
+    _Static_assert(SP1_ADAPT_UP_TICKS * SP1_XQ_TICK_MS >= 45000U &&
+                   SP1_ADAPT_UP_TICKS * SP1_XQ_TICK_MS <= 60000U,
+                   "step-up hysteresis must stay in 45-60 s");
+    // 1-2 congested ticks inside the 4 s window never step down, even repeated with clean gaps
     play_xq();
-    xq_ticks(1000, 0);
-    xq_ticks(1000, SP1_XQ_BACKLOG - 1);
-    for (unsigned i = 0; i < 100; ++i) {
-        xq_ticks(SP1_XQ_BACKLOG_TICKS - 1, 14);
-        xq_ticks(1, 0);
+    xq_ticks(200, 0);
+    xq_ticks(200, SP1_XQ_BACKLOG - 1);
+    for (unsigned i = 0; i < 40; ++i) {
+        xq_ticks(SP1_ADAPT_DOWN_HITS - 1, 14);
+        xq_ticks(8, 0);
     }
     assert(!suspends && runs(DUAL, 35));
-    // one that stays does, and is not held against the headset
-    xq_ticks(SP1_XQ_BACKLOG_TICKS, SP1_XQ_BACKLOG);
+
+    // non-consecutive 3 hits inside 4 s (8 ticks) steps xq -> js51, then js51 -> js35, never below js35
+    xq_ticks(1, SP1_XQ_BACKLOG);
+    xq_ticks(2, 0);
+    xq_ticks(1, SP1_XQ_BACKLOG);
+    xq_ticks(2, 0);
+    assert(!suspends && runs(DUAL, 35));
+    xq_ticks(1, SP1_XQ_BACKLOG);
     assert(suspends == 1 && !timer_of(&g_mid.xq_timer)->ms);
-    step_down(1, 28);
-    // the codec that took over is watched too, but has nothing to give way to
+    complete_switch(1, JOINT, 51);
+    assert(runs(JOINT, 51));
+
+    // counters reset on new rung: 2 congested ticks do not step down yet, 3rd steps js51 -> js35
+    xq_ticks(2, SP1_XQ_BACKLOG);
+    assert(suspends == 1 && runs(JOINT, 51));
+    xq_ticks(1, SP1_XQ_BACKLOG);
+    assert(suspends == 2 && !timer_of(&g_mid.xq_timer)->ms);
+    complete_switch(2, JOINT, 35);
+    assert(runs(JOINT, 35));
+    // js35 is the 1-way floor: further congestion never steps below js35, stats queue flags still track
     const uint8_t *st = event(SP1_EVT_STATS)->data;
     const unsigned told = event(SP1_EVT_STATS)->count;
     static const uint16_t depth[] = { 0, 3, 4, 5, 6, 4, 8, 300, 0 };
@@ -2327,37 +2399,119 @@ static void test_auto_backlog(void)
         xq_ticks(20, depth[i]);
         assert(event(SP1_EVT_STATS)->count == told + i);
         host(SP1_CMD_GET_STATS, NULL, 0);
-        assert(st[34] == (1 | bits[i]) && suspends == 1 && !g_mid.src_xq_late);
+        assert(st[34] == (1 | bits[i]) && st[35] == 35 && suspends == 2);
     }
     assert(!bda_matches_xq_fail(headset));
-    hangs_up();
-    negotiate(0x0F, 53);
-    opens(0);
-    starts(0);
-    assert(runs(DUAL, 35) && suspends == 1);
-    // the count ends with its stream, also when the next codec never got to play
-    xq_ticks(SP1_XQ_BACKLOG_TICKS, 14);
-    suspended(0);
-    hangs_up();
-    negotiate(0x0F, 53);
-    opens(0);
-    assert(suspends == 2 && changed.count == 2 && g_mid.src_using_xq);
-    starts(0);
-    // a pause starts the count again
-    xq_ticks(SP1_XQ_BACKLOG_TICKS - 1, 14);
-    avdt(g_mid.src_handle, headset, AVDT_SUSPEND_IND_EVT, (wiced_bt_avdt_ctrl_t){ 0 });
-    assert(!timer_of(&g_mid.xq_timer)->ms);
-    starts(0);
-    xq_ticks(SP1_XQ_BACKLOG_TICKS - 1, 14);
-    assert(suspends == 2);
 
-    // xq on request stays whatever the queue says
-    start(HCI_ROLE_CENTRAL, STARTED);
-    mode(SP1_SRC_MODE_FORCE_XQ);
+    // step-up hysteresis: < 50 s spotless never steps up, 50 s steps js35 -> js51, then another 50 s -> xq
+    // intermittent single congested tick or moderate queue resets spotless without bouncing
+    xq_ticks(1, SP1_SRC_Q_LOW);
+    assert(suspends == 2 && !g_mid.src_good_ticks);
+    xq_ticks(SP1_ADAPT_UP_TICKS - 1, 0);
+    assert(suspends == 2 && runs(JOINT, 35));
+    xq_ticks(1, SP1_XQ_BACKLOG);
+    assert(suspends == 2 && !g_mid.src_good_ticks);
+    // weak rssi blocks step-up even with empty queue
+    rssi_auto = true;
+    rssi_val = SP1_RSSI_GOOD - 1;
+    xq_ticks(SP1_ADAPT_UP_TICKS + 20, 0);
+    assert(suspends == 2 && runs(JOINT, 35) && !g_mid.src_good_ticks);
+    // healthy rssi + 50 s spotless steps js35 -> js51
+    rssi_val = SP1_RSSI_GOOD;
+    xq_ticks(SP1_ADAPT_UP_TICKS - 1, 0);
+    assert(suspends == 2 && runs(JOINT, 35));
+    xq_ticks(1, 0);
+    assert(suspends == 3);
+    complete_switch(3, JOINT, 51);
+    assert(runs(JOINT, 51));
+    // another 50 s spotless steps js51 -> xq, never above xq
+    xq_ticks(SP1_ADAPT_UP_TICKS - 1, 0);
+    assert(suspends == 3 && runs(JOINT, 51));
+    xq_ticks(1, 0);
+    assert(suspends == 4);
+    complete_switch(4, DUAL, 35);
+    assert(runs(DUAL, 35));
+    xq_ticks(SP1_ADAPT_UP_TICKS * 2, 0);
+    assert(suspends == 4 && runs(DUAL, 35));
+
+    // severe rssi drop alone also triggers 3-of-8 step-down
+    rssi_val = SP1_RSSI_BAD;
+    xq_ticks(SP1_ADAPT_DOWN_HITS - 1, 0);
+    assert(suspends == 4 && runs(DUAL, 35));
+    xq_ticks(1, 0);
+    assert(suspends == 5);
+    complete_switch(5, JOINT, 51);
+    rssi_auto = false;
+    rssi_val = 0;
+
+    // headset disconnect/reconnect resets rung and counters back to xq
+    xq_ticks(SP1_ADAPT_DOWN_HITS, SP1_XQ_BACKLOG);
+    complete_switch(6, JOINT, 35);
+    xq_ticks(2, SP1_XQ_BACKLOG);
+    hangs_up();
+    assert(!g_mid.src_cong_win && !g_mid.src_good_ticks && !g_mid.src_rssi);
     negotiate(0x0F, 53);
     opens(0);
     starts(0);
-    xq_ticks(100, 14);
+    assert(runs(DUAL, 35) && !g_mid.src_cong_win && !g_mid.src_good_ticks);
+
+    // a pause resets the congestion window
+    xq_ticks(SP1_ADAPT_DOWN_HITS - 1, 14);
+    avdt(g_mid.src_handle, headset, AVDT_SUSPEND_IND_EVT, (wiced_bt_avdt_ctrl_t){ 0 });
+    assert(!timer_of(&g_mid.xq_timer)->ms && !g_mid.src_cong_win);
+    starts(0);
+    xq_ticks(SP1_ADAPT_DOWN_HITS - 1, 14);
+    assert(suspends == 6 && runs(DUAL, 35));
+
+    // a peer that refused xq recovers js35 -> js51 but never tries xq again
+    start(HCI_ROLE_CENTRAL, STARTED);
+    negotiate(0x0F, 53);
+    opens(AVDT_ERR_UNSUP_CFG);
+    opens(0);
+    starts(0);
+    assert(runs(JOINT, 51) && bda_matches_xq_fail(headset));
+    xq_ticks(SP1_ADAPT_DOWN_HITS, SP1_XQ_BACKLOG);
+    complete_switch(1, JOINT, 35);
+    xq_ticks(SP1_ADAPT_UP_TICKS, 0);
+    complete_switch(2, JOINT, 51);
+    xq_ticks(SP1_ADAPT_UP_TICKS * 2, 0);
+    assert(suspends == 2 && runs(JOINT, 51));
+
+    // 2-way bt locks js28 from any rung (xq, js51, js35) and stays locked while phone streams
+    for (unsigned rung = 0; rung < 3; ++rung) {
+        play_xq();
+        for (unsigned s = 0; s < rung; ++s) {
+            xq_ticks(SP1_ADAPT_DOWN_HITS, SP1_XQ_BACKLOG);
+            complete_switch(s + 1, JOINT, s == 0 ? 51 : 35);
+        }
+        phone_plays();
+        complete_switch(rung + 1, JOINT, 28);
+        assert(runs(JOINT, 28));
+        xq_ticks(SP1_ADAPT_UP_TICKS * 2, 0);
+        xq_ticks(50, SP1_XQ_BACKLOG);
+        assert(suspends == rung + 1 && runs(JOINT, 28));
+    }
+
+    // manual xq and js51 overrides stay locked regardless of congestion or spotless time
+    for (unsigned m = 0; m < 2; ++m) {
+        const uint8_t pref = m ? SP1_SRC_MODE_FORCE_JS51 : SP1_SRC_MODE_FORCE_XQ;
+
+        start(HCI_ROLE_CENTRAL, STARTED);
+        mode(pref);
+        negotiate(0x0F, 53);
+        opens(0);
+        starts(0);
+        rssi_auto = true;
+        rssi_val = SP1_RSSI_BAD;
+        xq_ticks(100, 14);
+        rssi_val = 0;
+        xq_ticks(SP1_ADAPT_UP_TICKS * 2, 0);
+        assert(!suspends && runs(m ? JOINT : DUAL, m ? 51 : 35));
+    }
+    // switching from auto to manual mid-stream also locks the active codec
+    play_xq();
+    mode(SP1_SRC_MODE_FORCE_JS51);
+    xq_ticks(50, 14);
     assert(!suspends && runs(DUAL, 35));
 }
 
@@ -3292,6 +3446,62 @@ static void test_ble(void)
     assert(event(SP1_EVT_BLE_NOTIFY)->count == 2);
 }
 
+static void test_ble_conn_params(void)
+{
+    wiced_bt_management_evt_data_t rej = { .ble_connection_param_update = { .status = 1 } };
+
+    _Static_assert(SP1_BLE_PARAM_TICKS * SP1_XQ_TICK_MS >= 8000U &&
+                   SP1_BLE_PARAM_TICKS * SP1_XQ_TICK_MS <= 10000U,
+                   "ble conn-param settle delay must stay in 8-10 s");
+    // not called at ble_up, called once after settle delay with (80, 160, 4, 500), timer stops if idle
+    start(HCI_ROLE_CENTRAL, STARTED);
+    connects_ble();
+    ble_up(true);
+    assert(!ble_params.calls && timer_of(&g_mid.xq_timer)->ms == SP1_XQ_TICK_MS);
+    xq_ticks(SP1_BLE_PARAM_TICKS - 1, 0);
+    assert(!ble_params.calls && timer_of(&g_mid.xq_timer)->ms == SP1_XQ_TICK_MS);
+    xq_ticks(1, 0);
+    assert(ble_params.calls == 1 && !memcmp(ble_params.bda, headset, 6));
+    assert(ble_params.min_int == 80 && ble_params.max_int == 160 &&
+           ble_params.latency == 4 && ble_params.timeout == 500);
+    assert(!timer_of(&g_mid.xq_timer)->ms);
+
+    // never called a second time on the same connection even when audio starts streaming
+    negotiate(0x0F, 53);
+    opens(0);
+    starts(0);
+    xq_ticks(50, 0);
+    assert(ble_params.calls == 1 && g_mid.ble_conn_id == 7 && !ble.hangups);
+
+    // peer rejection keeps ble alive
+    assert(on_bt_mgmt(BTM_BLE_CONNECTION_PARAM_UPDATE, &rej) == WICED_BT_SUCCESS);
+    assert(g_mid.ble_conn_id == 7 && !ble.hangups);
+    host(SP1_CMD_BLE_WRITE_CMD, (uint8_t[]){ 0x23, 1, 5 }, 3);
+    assert(ble.writes == 1);
+
+    // disconnect resets one-shot flag; reconnect fires again once; false return never drops ble
+    ble_up(false);
+    assert(!g_mid.ble_conn_id && !g_mid.ble_param_ticks);
+    ble_params.fail = true;
+    connects_ble();
+    ble_up(true);
+    assert(ble_params.calls == 1);
+    xq_ticks(SP1_BLE_PARAM_TICKS - 1, 0);
+    assert(ble_params.calls == 1);
+    xq_ticks(1, 0);
+    assert(ble_params.calls == 2 && g_mid.ble_conn_id == 7 && !ble.hangups);
+    xq_ticks(50, 0);
+    assert(ble_params.calls == 2);
+
+    // disconnect before settle stops idle timer and never fires a stale update
+    start(HCI_ROLE_CENTRAL, STARTED);
+    connects_ble();
+    ble_up(true);
+    xq_ticks(5, 0);
+    ble_up(false);
+    assert(!ble_params.calls && !timer_of(&g_mid.xq_timer)->ms);
+}
+
 int main(void)
 {
     test_version();
@@ -3329,6 +3539,7 @@ int main(void)
     test_ble();
     test_ble_connect();
     test_ble_silence();
+    test_ble_conn_params();
     test_link_keys();
     test_ble_ranges();
     test_ble_scan();

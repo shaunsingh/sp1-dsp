@@ -3,10 +3,9 @@
 
 (local {: pk : ls : hs : peq} sp1)
 
-;; targets below 6 khz follow one gras rig (crinacle), see verify/fit.py
-;; the broad -4.3 db shelf eases what 5128 and gras rigs agree on, a light layer of tape takes the rest
-;; their 7..10 khz peaks move from head to head, so nothing narrow is fitted there
-;; at most 6 of 10 bands are used, the rest are yours
+;; slots 0-1 follow gras curves below 6 khz with a broad -4.3 db shelf (see verify/fit.py)
+;; slot 2 is a 10-band 20 hz..16 khz physical crinear daybreak match using dual-rig (gras + 5128) enhanced+anc consensus
+;; slot 3 is an over-ear meta preference with ls 40 +1.25, flat 200-500 hz, 3/4.7 khz fill, 7.0 khz daybreak peak match via 7450 -4.3125, and -3.00 db 8.5 khz shelf
 (local presets
   {:dyson-neutral
    (peq -4 [(ls 99 -7.33984375 0.703125)
@@ -24,20 +23,24 @@
             (pk 4622 1.3125 2.19921875)
             (hs 7350 -4.30078125 0.70703125)])
 
-   :dyson-jm1
-   (peq -4 [(ls 83 -3.24609375 0.703125)
-            (pk 65 -1.80078125 0.55078125)
-            (pk 799 0.921875 2.19921875)
-            (pk 2534 1.203125 2.19921875)
-            (pk 3223 3.01171875 2.19921875)
-            (hs 6070 -4.30078125 0.70703125)])
+   :dyson-daybreak
+   (peq -6 [(pk 20 5.32421875 0.87109375)
+            (pk 173 0.92578125 0.7265625)
+            (pk 404 0.796875 0.81640625)
+            (pk 1067 1.6953125 1.1875)
+            (pk 3017 4.64453125 1.875)
+            (pk 4650 4.33984375 2.59375)
+            (pk 8129 -4.71875 2.3203125)
+            (pk 10259 0.76171875 3.4609375)
+            (pk 15757 5.8046875 1.50390625)
+            (hs 7720 -3.66796875 0.70703125)])
 
    :dyson-preference
-   (peq -4 [(ls 75 1.17578125 0.54296875)
-            (pk 303 -0.83984375 1.9140625)
-            (pk 815 0.828125 2.19921875)
-            (pk 3106 2.62890625 2.19921875)
-            (hs 5618 -4.30078125 0.70703125)])})
+   (peq -4 [(ls 40 1.25 0.70703125)
+            (pk 3000 2.25 1.19921875)
+            (pk 4700 0.875 1.75)
+            (pk 7450 -4.3125 1.875)
+            (hs 8500 -3.0 0.70703125)])})
 
 ;; personal sine sweep example, steps in guide.md
 ;; use your own peak frequencies, then put tuned in :slots, e.g. :0 tuned
@@ -51,7 +54,7 @@
  :class-h :auto
  :bypass false
  :spatial :dolby
- :loudness {:mode :full :ref-spl 80 :adaptive false}
+ :loudness {:mode :apple :ref-spl 80 :adaptive false}
  :atmos {:mode :mid}
  ;; the slot fn+t1 returns to, only slot 4 takes these distances, the first fader moves the others
  :surround {:slot 2
@@ -64,9 +67,9 @@
           :bt  {:slot 0 :bypass false :ref-spl 98}}
  :hil {:soak-secs 30 :max-underruns 0 :max-overruns 0}
  ;; 0 ief neutral 2023 | 1 harman oe 2018
- ;; 2 over-ear -1 db/oct reference
- ;; 3 over-ear crinacle meta preference: -1 db/oct, +5.5 db below 105 hz, softer 3 khz
+ ;; 2 physical crinear daybreak 1:1 match (20 hz..16 khz, 10 bands, dual-rig consensus)
+ ;; 3 over-ear meta preference: ls 40 +1.25, flat 200-500 hz, 3/4.7 khz fill, 7.0 khz daybreak peak match (7450 -4.3125), -3.00 db 8.5 khz shelf
  :slots {:0 presets.dyson-neutral
          :1 presets.dyson-harman
-         :2 presets.dyson-jm1
+         :2 presets.dyson-daybreak
          :3 presets.dyson-preference}}

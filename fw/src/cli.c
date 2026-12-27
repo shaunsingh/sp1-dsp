@@ -461,6 +461,7 @@ static void bt_cmd(char *sub)
 		bt_diag(bt);
 	} else if (strcmp(sub, "on") == 0) {
 		sp1_cybt_set_enabled(true);
+		sp1_ui_wake(k_uptime_get_32());
 		cli_puts("BT ON\r\n");
 	} else if (strcmp(sub, "probe") == 0) {
 		if (bt->state == CYBT_STATE_OFF) {
@@ -486,30 +487,39 @@ static void bt_cmd(char *sub)
 		bt_caps();
 	} else if (strcmp(sub, "scan") == 0) {
 		(void)sp1_cybt_scan();
+		sp1_ui_wake(k_uptime_get_32());
 		cli_puts("BT SCAN started\r\n");
 	} else if (strcmp(sub, "list") == 0) {
 		bt_list(bt);
 	} else if (strcmp(sub, "stream start") == 0) {
 		int r = sp1_cybt_start_stream();
 
+		if (r == 0) sp1_ui_wake(k_uptime_get_32());
 		cli_printf(r == 0 ? "BT STREAM STARTED\r\n" : "BT STREAM ERR %d\r\n", r);
 	} else if (strcmp(sub, "stream stop") == 0) {
 		(void)sp1_cybt_stop_stream();
+		sp1_ui_wake(k_uptime_get_32());
 		cli_puts("BT STREAM STOPPED\r\n");
 	} else if (strcmp(sub, "pair") == 0) {
-		cli_puts(sp1_cybt_pair_first() == 0 ? "BT PAIR connecting best result\r\n" : "BT PAIR no scan results\r\n");
+		const int r = sp1_cybt_pair_first();
+
+		if (r == 0) sp1_ui_wake(k_uptime_get_32());
+		cli_puts(r == 0 ? "BT PAIR connecting best result\r\n" : "BT PAIR no scan results\r\n");
 	} else if (strcmp(sub, "connect") == 0) {
 		if (cybt_headset(bt)) {
 			sp1_cybt_set_enabled(true);
 			(void)sp1_cybt_connect_headset();
+			sp1_ui_wake(k_uptime_get_32());
 			cli_puts("BT CONNECT bonded peer\r\n");
 		} else cli_puts("BT CONNECT no bond stored\r\n");
 	} else if (strcmp(sub, "disconnect") == 0) {
 		(void)sp1_cybt_stop_stream();
 		(void)sp1_cybt_disconnect();
+		sp1_ui_wake(k_uptime_get_32());
 		cli_puts("BT DISCONNECTED\r\n");
 	} else if (strcmp(sub, "off") == 0) {
 		sp1_cybt_set_enabled(false);
+		sp1_ui_wake(k_uptime_get_32());
 		cli_puts("BT OFF\r\n");
 	} else if ((strncmp(sub, "source ", 7) == 0 || strncmp(sub, "sink ", 5) == 0) && g_ops && g_ops->bt_role) {
 		const bool sink = sub[1] == 'i';
@@ -523,6 +533,7 @@ static void bt_cmd(char *sub)
 		}
 		const int err = g_ops->bt_role(sink, (sp1_bt_action_t)act);
 
+		if (!err) sp1_ui_wake(k_uptime_get_32());
 		cli_printf("%s bt %s%s\r\n", err ? "ERR" : "OK", sub, role_error(err));
 	} else if (strcmp(sub, "codec") == 0) {
 		const uint8_t m = sp1_cybt_src_codec();
@@ -539,6 +550,7 @@ static void bt_cmd(char *sub)
 		}
 		const int err = sp1_cybt_set_src_codec((uint8_t)mode);
 
+		if (!err) sp1_ui_wake(k_uptime_get_32());
 		cli_printf("%s bt codec %s%s\r\n", err ? "ERR" : "OK", arg,
 			   err == -ENODEV ? " controller not ready" : err ? " failed" : "");
 	} else if (strncmp(sub, "input ", 6) == 0 && g_ops && g_ops->set_input) {
@@ -551,6 +563,7 @@ static void bt_cmd(char *sub)
 		}
 		const int err = g_ops->set_input((uint8_t)mode);
 
+		if (!err) sp1_ui_wake(k_uptime_get_32());
 		cli_printf("%s bt input %s%s\r\n", err ? "ERR" : "OK", arg, role_error(err));
 	} else if (strncmp(sub, "load-hcd ", 9) == 0) {
 		const sp1_hcd_err_t err = hcd_cmd(sub + 9);
@@ -667,6 +680,7 @@ static void dyson_cmd(char *sub)
 
 		if (!on && strcmp(sub + 8, "off") != 0 && strcmp(sub + 8, "0") != 0) { cli_puts("ERR dyson eq-lock on|off\r\n"); return; }
 		g_ops->set_dyson_eq_lock(on);
+		sp1_ui_wake(k_uptime_get_32());
 		cli_puts(on ? "DYSON EQ-LOCK ON\r\n" : "DYSON EQ-LOCK OFF\r\n");
 	} else if (strncmp(sub, "fan ", 4) == 0 && g_ops->set_dyson_fan) {
 		if (strcmp(sub + 4, "off") == 0) g_ops->set_dyson_fan(0U);
@@ -676,9 +690,11 @@ static void dyson_cmd(char *sub)
 		else { cli_puts("ERR dyson fan off|rest|light|mod\r\n"); return; }
 	} else if (strcmp(sub, "visor 0") == 0 && g_ops->set_dyson_visor) {
 		g_ops->set_dyson_visor(false);
+		sp1_ui_wake(k_uptime_get_32());
 		cli_puts("DYSON VISOR 0\r\n");
 	} else if (strcmp(sub, "visor 1") == 0 && g_ops->set_dyson_visor) {
 		g_ops->set_dyson_visor(true);
+		sp1_ui_wake(k_uptime_get_32());
 		cli_puts("DYSON VISOR 1\r\n");
 	} else {
 		cli_puts("ERR dyson status|connect|disconnect|ltk <32 hex>|clear|status|account <32 hex>|clear|status|anc nc|trans|off|eq enh|bass|neut|eq-lock on|off|fan off|rest|light|mod|visor 0|1\r\n");
@@ -695,6 +711,7 @@ static void loudness_cmd(const char *sub)
 	else if ((strcmp(sub, "adaptive on") == 0 || strcmp(sub, "adaptive off") == 0) && g_ops && g_ops->set_loudness_adaptive) {
 		const bool on = strcmp(sub, "adaptive on") == 0;
 		g_ops->set_loudness_adaptive(on);
+		sp1_ui_wake(k_uptime_get_32());
 		cli_puts(on ? "LOUDNESS ADAPTIVE ON\r\n" : "LOUDNESS ADAPTIVE OFF\r\n");
 		return;
 	} else if (strncmp(sub, "ref ", 4) == 0) {
@@ -710,9 +727,12 @@ static void loudness_cmd(const char *sub)
 			   sp1_audio_get_adaptive() ? "on" : "off",
 			   fixed(bq, sp1_audio_program_gain_db(), 1));
 	} else { cli_puts("ERR loudness off|apple|full|adaptive on|off|ref <spl>|status\r\n"); return; }
-	if (strcmp(sub, "status") != 0 && g_ops) {
-		if (g_ops->on_gain_changed) g_ops->on_gain_changed();
-		else if (g_ops->get_vol_db && g_ops->set_vol_db) g_ops->set_vol_db(g_ops->get_vol_db());
+	if (strcmp(sub, "status") != 0) {
+		sp1_ui_wake(k_uptime_get_32());
+		if (g_ops) {
+			if (g_ops->on_gain_changed) g_ops->on_gain_changed();
+			else if (g_ops->get_vol_db && g_ops->set_vol_db) g_ops->set_vol_db(g_ops->get_vol_db());
+		}
 	}
 }
 
@@ -739,18 +759,20 @@ static void atmos_cmd(char *sub)
 				want == (int)now ? "" : " set by usb mode");
 		return;
 	}
-	if (strcmp(sub, "off") == 0) { g_ops->set_atmos_mode(SP1_ATMOS_OFF); cli_puts("BED DOWNMIX\r\n"); }
-	else if (strcmp(sub, "near") == 0) { g_ops->set_atmos_mode(SP1_ATMOS_NEAR); cli_puts("BED NEAR\r\n"); }
-	else if (strcmp(sub, "mid") == 0) { g_ops->set_atmos_mode(SP1_ATMOS_MID); cli_puts("BED MID\r\n"); }
-	else if (strcmp(sub, "far") == 0) { g_ops->set_atmos_mode(SP1_ATMOS_FAR); cli_puts("BED FAR\r\n"); }
-	else if (strcmp(sub, "layout 51") == 0) { sp1_audio_set_atmos_layout(SP1_LAYOUT_5_1); cli_puts("BED TEST LAYOUT 5.1\r\n"); }
-	else if (strcmp(sub, "layout 71") == 0) { sp1_audio_set_atmos_layout(SP1_LAYOUT_7_1); cli_puts("BED TEST LAYOUT 7.1\r\n"); }
-	else if (strcmp(sub, "layout 512") == 0) { sp1_audio_set_atmos_layout(SP1_LAYOUT_5_1_2); cli_puts("BED TEST LAYOUT 5.1.2\r\n"); }
+	if (strcmp(sub, "off") == 0) { g_ops->set_atmos_mode(SP1_ATMOS_OFF); sp1_ui_wake(k_uptime_get_32()); cli_puts("BED DOWNMIX\r\n"); }
+	else if (strcmp(sub, "near") == 0) { g_ops->set_atmos_mode(SP1_ATMOS_NEAR); sp1_ui_wake(k_uptime_get_32()); cli_puts("BED NEAR\r\n"); }
+	else if (strcmp(sub, "mid") == 0) { g_ops->set_atmos_mode(SP1_ATMOS_MID); sp1_ui_wake(k_uptime_get_32()); cli_puts("BED MID\r\n"); }
+	else if (strcmp(sub, "far") == 0) { g_ops->set_atmos_mode(SP1_ATMOS_FAR); sp1_ui_wake(k_uptime_get_32()); cli_puts("BED FAR\r\n"); }
+	else if (strcmp(sub, "layout 51") == 0) { sp1_audio_set_atmos_layout(SP1_LAYOUT_5_1); sp1_ui_wake(k_uptime_get_32()); cli_puts("BED TEST LAYOUT 5.1\r\n"); }
+	else if (strcmp(sub, "layout 71") == 0) { sp1_audio_set_atmos_layout(SP1_LAYOUT_7_1); sp1_ui_wake(k_uptime_get_32()); cli_puts("BED TEST LAYOUT 7.1\r\n"); }
+	else if (strcmp(sub, "layout 512") == 0) { sp1_audio_set_atmos_layout(SP1_LAYOUT_5_1_2); sp1_ui_wake(k_uptime_get_32()); cli_puts("BED TEST LAYOUT 5.1.2\r\n"); }
 	else if (strcmp(sub, "target dolby") == 0) {
 		g_ops->set_atmos_target(SP1_ATMOS_TARGET_DOLBY);
+		sp1_ui_wake(k_uptime_get_32());
 		cli_puts("BED TARGET dolby\r\n");
 	} else if (strcmp(sub, "target apple") == 0) {
 		g_ops->set_atmos_target(SP1_ATMOS_TARGET_APPLE);
+		sp1_ui_wake(k_uptime_get_32());
 		cli_puts("BED TARGET apple\r\n");
 	} else if (strncmp(sub, "dist ", 5) == 0) {
 		char *pair_s = sub + 5;
@@ -767,6 +789,7 @@ static void atmos_cmd(char *sub)
 			cli_puts("ERR atmos dist front|side|aux|fc off|near|mid|far\r\n"); return;
 		}
 		g_ops->set_custom_dist((uint8_t)pid, (uint8_t)did);
+		sp1_ui_wake(k_uptime_get_32());
 		cli_printf("BED DIST %s=%s\r\n", pair_s, dist_s);
 	} else if (strncmp(sub, "slot ", 5) == 0) {
 		int slot;
@@ -775,6 +798,7 @@ static void atmos_cmd(char *sub)
 			cli_puts("ERR atmos slot 1|2|3|4\r\n"); return;
 		}
 		g_ops->set_surround((uint8_t)slot);
+		sp1_ui_wake(k_uptime_get_32());
 		cli_printf("BED SLOT %d %s\r\n", slot, usb_modes[sp1_surround_usb((uint8_t)slot)]);
 	} else if (strcmp(sub, "selftest") == 0) {
 		uint32_t cyc = sp1_audio_atmos_selftest_cycles();
@@ -790,10 +814,10 @@ static void atmos_cmd(char *sub)
 
 static void spatial_cmd(const char *sub)
 {
-	if (strcmp(sub, "off") == 0) { g_ops->set_spatial(SP1_SPATIAL_OFF); cli_puts("SPATIAL OFF\r\n"); }
-	else if (strcmp(sub, "crossfeed") == 0) { g_ops->set_spatial(SP1_SPATIAL_CROSSFEED); cli_puts("SPATIAL CROSSFEED\r\n"); }
-	else if (strcmp(sub, "apple") == 0) { g_ops->set_spatial(SP1_SPATIAL_APPLE); cli_puts("SPATIAL APPLE\r\n"); }
-	else if (strcmp(sub, "dolby") == 0) { g_ops->set_spatial(SP1_SPATIAL_DOLBY); cli_puts("SPATIAL DOLBY\r\n"); }
+	if (strcmp(sub, "off") == 0) { g_ops->set_spatial(SP1_SPATIAL_OFF); sp1_ui_wake(k_uptime_get_32()); cli_puts("SPATIAL OFF\r\n"); }
+	else if (strcmp(sub, "crossfeed") == 0) { g_ops->set_spatial(SP1_SPATIAL_CROSSFEED); sp1_ui_wake(k_uptime_get_32()); cli_puts("SPATIAL CROSSFEED\r\n"); }
+	else if (strcmp(sub, "apple") == 0) { g_ops->set_spatial(SP1_SPATIAL_APPLE); sp1_ui_wake(k_uptime_get_32()); cli_puts("SPATIAL APPLE\r\n"); }
+	else if (strcmp(sub, "dolby") == 0) { g_ops->set_spatial(SP1_SPATIAL_DOLBY); sp1_ui_wake(k_uptime_get_32()); cli_puts("SPATIAL DOLBY\r\n"); }
 	else if (strcmp(sub, "status") == 0) {
 		cli_printf("SPATIAL mode=%s\r\n",
 			   sp1_spatial_mode_name(sp1_audio_get_spatial_mode()));
@@ -910,26 +934,30 @@ static void handle_cmd(char *cmd)
 			return;
 		}
 		g_ops->set_vol_db(db);
+		sp1_ui_notify_volume(k_uptime_get_32());
 		cli_printf("VOL %sdB\r\n", fixed(a, db, 2));
 	} else if (strcmp(cmd, "bypass on") == 0 && g_ops) {
 		g_ops->set_bypass(true);
+		sp1_ui_wake(k_uptime_get_32());
 		cli_puts("BYPASS ON\r\n");
 	} else if (strcmp(cmd, "bypass off") == 0 && g_ops) {
 		g_ops->set_bypass(false);
+		sp1_ui_wake(k_uptime_get_32());
 		cli_puts("BYPASS OFF\r\n");
 	} else if (strncmp(cmd, "slot ", 5) == 0 && g_ops) {
 		int s = 0;
 		if (parse_uint_strict(cmd + 5, 0, 3, &s)) {
 			g_ops->select_slot((uint8_t)s);
+			sp1_ui_wake(k_uptime_get_32());
 			cli_printf("SLOT %d\r\n", s);
 		} else {
 			cli_puts("ERR slot must be 0..3\r\n");
 		}
 	} else if (strncmp(cmd, "out ", 4) == 0 && g_ops) {
-		if (strcmp(cmd + 4, "auto") == 0) { g_ops->set_output(0); cli_puts("OUT AUTO\r\n"); }
-		else if (strcmp(cmd + 4, "hp") == 0) { g_ops->set_output(1); cli_puts("OUT HP\r\n"); }
-		else if (strcmp(cmd + 4, "spk") == 0) { g_ops->set_output(2); cli_puts("OUT SPK\r\n"); }
-		else if (strcmp(cmd + 4, "bt") == 0) { g_ops->set_output(3); cli_puts("OUT BT-TX\r\n"); }
+		if (strcmp(cmd + 4, "auto") == 0) { g_ops->set_output(0); sp1_ui_wake(k_uptime_get_32()); cli_puts("OUT AUTO\r\n"); }
+		else if (strcmp(cmd + 4, "hp") == 0) { g_ops->set_output(1); sp1_ui_wake(k_uptime_get_32()); cli_puts("OUT HP\r\n"); }
+		else if (strcmp(cmd + 4, "spk") == 0) { g_ops->set_output(2); sp1_ui_wake(k_uptime_get_32()); cli_puts("OUT SPK\r\n"); }
+		else if (strcmp(cmd + 4, "bt") == 0) { g_ops->set_output(3); sp1_ui_wake(k_uptime_get_32()); cli_puts("OUT BT-TX\r\n"); }
 		else cli_puts("ERR out auto|hp|spk|bt\r\n");
 	} else if (strncmp(cmd, "route ", 6) == 0 && g_ops && g_ops->set_route_pref) {
 		char *arg = cmd + 6;
@@ -948,6 +976,7 @@ static void handle_cmd(char *cmd)
 			cli_puts("ERR route hp|spk|bt <0..3> on|off <65..120>\r\n");
 		} else {
 			g_ops->set_route_pref(r, (uint8_t)slot, byp_on, spl);
+			sp1_ui_wake(k_uptime_get_32());
 			cli_printf("ROUTE %s slot=%d bypass=%s ref=%s\r\n",
 				   name, slot, byp_on ? "on" : "off", fixed(a, spl, 1));
 		}
@@ -975,14 +1004,19 @@ static void handle_cmd(char *cmd)
 			int err = g_ops->set_usb_mode((uint8_t)target);
 
 			if (err) cli_printf("ERR usb mode %d\r\n", err);
-			else cli_printf("USB MODE %s\r\n", usb_modes[target]);
+			else {
+				sp1_ui_wake(k_uptime_get_32());
+				cli_printf("USB MODE %s\r\n", usb_modes[target]);
+			}
 		}
 	} else if (strncmp(cmd, "visualizer ", 11) == 0 && g_ops) {
 		const char *arg = cmd + 11;
 		const bool on = strcmp(arg, "on") == 0;
 
-		if (on || strcmp(arg, "off") == 0) g_ops->set_visualizer(on);
-		else if (strcmp(arg, "status") != 0) { cli_puts("ERR visualizer on|off|status\r\n"); return; }
+		if (on || strcmp(arg, "off") == 0) {
+			g_ops->set_visualizer(on);
+			sp1_ui_wake(k_uptime_get_32());
+		} else if (strcmp(arg, "status") != 0) { cli_puts("ERR visualizer on|off|status\r\n"); return; }
 		cli_printf("VISUALIZER %s\r\n", g_ops->get_visualizer() ? "on" : "off");
 	} else if (strncmp(cmd, "saver", 5) == 0 && (!cmd[5] || cmd[5] == ' ') && g_ops) {
 		const char *arg = cmd + 5;

@@ -40,18 +40,22 @@
 /* dual ch 48 khz: 152 B/fr = 456 kbps, four frames take 625 B of the 679 in a 2-dh5 packet */
 #define SP1_SBC_XQ_BP               35U
 #define SP1_SBC_JS_BP_MAX           51U /* joint stereo 48 khz: 115 B/fr = 345 kbps */
+#define SP1_SBC_JS_LOW_BP           35U /* joint stereo 48 khz: 83 B/fr = 249 kbps, four frames fit 2-dh3 */
 /* joint stereo next to a phone stream: 13 + 2 * 28 = 69 B/fr = 207 kbps
  * five frames, 13 of rtp and sbc header and 4 of l2cap take 362 B of the 367 in a 2-dh3 packet
  * that leaves room for the 4 byte mic of aes-ccm, bitpool 29 would take 372
  */
 #define SP1_SBC_DUAL_BP_MAX         28U
 #define SP1_FORBIDDEN_SEID          9U
-/* an xq packet leaves every 10.7 ms, so this many still queued are 64 ms behind
- * a healthy link drains between two packets, only a backlog that lasts all these ticks ends xq
+/* 500 ms tick: >= 3 congested ticks in 4 s step down, 50 s spotless step up
+ * br/edr read_rssi reports db relative to the golden receive power range
  */
 #define SP1_XQ_TICK_MS              500U
 #define SP1_XQ_BACKLOG              6U
-#define SP1_XQ_BACKLOG_TICKS        6U
+#define SP1_ADAPT_DOWN_HITS         3U
+#define SP1_ADAPT_UP_TICKS          100U
+#define SP1_RSSI_BAD                (-10)
+#define SP1_RSSI_GOOD               (-4)
 /* packets for the headset that wait for the radio, as the stats flags tell them */
 #define SP1_SRC_Q_LOW               4U
 #define SP1_SRC_Q_HIGH              8U
@@ -89,6 +93,12 @@
 #define SP1_BLE_SETTLE_TRIES        5U
 /* after the 12 s the stack has for itself, before the 15 s of the host */
 #define SP1_BLE_CONNECT_MS          13000U
+/* once discovery and auth settle (~9 s), move ble to 100-200 ms, latency 4, 5 s timeout */
+#define SP1_BLE_PARAM_TICKS         18U
+#define SP1_BLE_MIN_INT             80U
+#define SP1_BLE_MAX_INT             160U
+#define SP1_BLE_LATENCY             4U
+#define SP1_BLE_TIMEOUT             500U
 #define SP1_SCAN_MAX_SECONDS        120U
 /* the sdk does not promise a callback for a cancelled inquiry */
 #define SP1_INQ_STOP_MS             200U
@@ -212,7 +222,7 @@ typedef struct {
     uint8_t tx_count;
     uint8_t tx_inflight;
     uint8_t active_snk_codec; /* btv2 codec id: 1 sbc, 2 aac-latm */
-    uint8_t src_xq_late; /* ticks in a row with a backlog */
+    uint8_t src_cong_win; /* 8-tick (4 s) sliding window of congested ticks */
     uint8_t src_q_last;  /* packets queued for the headset at the last tick */
     uint8_t src_discovering;
     uint8_t src_sep_count;
@@ -247,6 +257,9 @@ typedef struct {
     uint8_t src_bp;
     uint8_t src_auto;     /* the open stream was picked by auto */
     uint8_t src_next_bp;
+    uint8_t src_next_xq;
+    uint8_t src_good_ticks; /* spotless ticks in a row */
+    int8_t src_rssi;      /* last br/edr rssi delta from golden range */
     wiced_bt_device_address_t snk_peer_bda;
     wiced_bt_device_address_t src_peer_bda;
     wiced_bt_device_address_t src_xq_fail_bda; /* auto does not offer it xq again */
@@ -282,6 +295,7 @@ typedef struct {
     wiced_bt_device_address_t ble_peer_bda;
     uint8_t ble_write_inflight;
     uint8_t ble_write_cooldown;
+    uint8_t ble_param_ticks;
     uint8_t ble_dial_type;
     uint8_t ble_dial_tries;
     uint8_t ble_dial_why;  /* what to say when nobody else names a reason */
@@ -1227,15 +1241,47 @@ static void src_connected(const uint8_t bda[6], uint16_t lcid)
     open_to_phone();
 }
 
+#if SP1_ENABLE_BLE_CENTRAL
+static int ble_needs_params(void)
+{
+    return g_mid.ble_conn_id != 0U && !bda_is_zero(g_mid.ble_peer_bda) &&
+           g_mid.ble_param_ticks < SP1_BLE_PARAM_TICKS;
+}
+#endif
+
+static void sync_xq_timer(void)
+{
+    int need = g_mid.src_streaming;
+
+#if SP1_ENABLE_BLE_CENTRAL
+    need |= ble_needs_params();
+#endif
+    if (need) {
+        if (!wiced_is_timer_in_use(&g_mid.xq_timer)) {
+            wiced_start_timer(&g_mid.xq_timer, SP1_XQ_TICK_MS);
+        }
+    } else {
+        wiced_stop_timer(&g_mid.xq_timer);
+    }
+}
+
+static void src_reset_adapt(void)
+{
+    g_mid.src_cong_win = 0U;
+    g_mid.src_good_ticks = 0U;
+    g_mid.src_rssi = 0;
+}
+
 static void src_encoder_off(void)
 {
     if (g_mid.src_streaming) {
         wiced_audio_stop(g_mid.src_lcid);
         g_mid.src_streaming = 0U;
     }
-    wiced_stop_timer(&g_mid.xq_timer);
+    sync_xq_timer();
     g_mid.src_q_last = 0U;
     g_mid.src_q_max = 0U;
+    src_reset_adapt();
 }
 
 static void src_encoder_on(void)
@@ -1245,10 +1291,10 @@ static void src_encoder_on(void)
     link_active(LINK_SRC);
     wiced_audio_start(WICED_FALSE, AUDIO_ROUTE_I2S, g_mid.src_lcid, &g_mid.src_sbc_cfg);
     g_mid.src_streaming = 1U;
-    g_mid.src_xq_late = 0U;
+    src_reset_adapt();
     g_mid.src_q_last = 0U;
     g_mid.src_q_max = 0U;
-    wiced_start_timer(&g_mid.xq_timer, SP1_XQ_TICK_MS);
+    sync_xq_timer();
 }
 
 static void src_halt(void)
@@ -1301,7 +1347,7 @@ static void open_selected_src(uint8_t seid, uint8_t use_xq, uint8_t bp)
     build_src_sbc_cfg(use_xq, bp, &g_mid.src_sbc_cfg, cfg.codec_info);
     g_mid.src_remote_seid = seid;
     g_mid.src_using_xq = use_xq;
-    g_mid.src_xq_late = 0U;
+    src_reset_adapt();
     g_mid.src_bp = bp;
     g_mid.src_auto = (uint8_t)(g_mid.src_mode == SP1_SRC_MODE_AUTO);
     g_mid.src_tries = SP1_SWITCH_TRIES;
@@ -1385,7 +1431,7 @@ static int src_reconfigure(void)
 
     memset(&cfg, 0, sizeof(cfg));
     cfg.num_codec = 1U;
-    build_src_sbc_cfg(0U, g_mid.src_next_bp, &g_mid.src_next_cfg, cfg.codec_info);
+    build_src_sbc_cfg(g_mid.src_next_xq, g_mid.src_next_bp, &g_mid.src_next_cfg, cfg.codec_info);
     g_mid.src_switch = SWITCH_ASKED;
     if (wiced_bt_avdt_reconfig_req(g_mid.src_handle, &cfg) != AVDT_SUCCESS) {
         g_mid.src_switch = SWITCH_NONE;
@@ -1411,14 +1457,19 @@ static void src_switched(void)
 /* closing the stream to open it with another codec makes some headsets drop the whole connection
  * so it stays open: suspend, reconfigure, start, zero when the stream stays as it is
  */
-static int src_switch_js(uint8_t bp_max, uint8_t resume)
+static int src_switch_codec(uint8_t use_xq, uint8_t bp_max, uint8_t resume)
 {
     uint8_t h = g_mid.src_handle;
+    uint8_t bp;
 
     if (g_mid.src_tries == 0U || g_mid.src_lcid == 0U || g_mid.src_closing || g_mid.src_switch != SWITCH_NONE ||
-        find_src_sep(g_mid.src_remote_seid, A2D_SBC_IE_CH_MD_JOINT, 0U, bp_max, &g_mid.src_next_bp) == 0U) {
+        find_src_sep(g_mid.src_remote_seid, use_xq ? A2D_SBC_IE_CH_MD_DUAL : A2D_SBC_IE_CH_MD_JOINT,
+                     use_xq ? SP1_SBC_XQ_BP : 0U, bp_max, &bp) == 0U ||
+        (use_xq == g_mid.src_using_xq && bp == g_mid.src_bp)) {
         return 0;
     }
+    g_mid.src_next_xq = use_xq;
+    g_mid.src_next_bp = bp;
     g_mid.src_tries--;
     if (!g_mid.src_streaming) {
         g_mid.src_resume = resume;
@@ -1438,31 +1489,57 @@ static int src_switch_js(uint8_t bp_max, uint8_t resume)
     return 1;
 }
 
-/* xq needs the radio for itself, auto leaves it as soon as the phone plays or the headset falls behind
- * js51 also gives way to the phone, neither comes back before the next connection
- */
+/* 2-way bt locks js28 while the phone streams */
 static void src_step_down(void)
 {
-    uint8_t wide = (uint8_t)(g_mid.src_using_xq ||
-                             (g_mid.src_auto && g_mid.src_mode == SP1_SRC_MODE_AUTO && g_mid.src_bp > SP1_SBC_DUAL_BP_MAX));
-
-    if (g_mid.src_mode == SP1_SRC_MODE_FORCE_XQ || !wide ||
-        (!g_mid.snk_streaming && g_mid.src_xq_late < SP1_XQ_BACKLOG_TICKS)) {
+    if (!g_mid.src_auto || g_mid.src_mode != SP1_SRC_MODE_AUTO ||
+        !g_mid.snk_streaming || g_mid.src_starting != START_NONE) {
         return;
     }
-    /* a request on its way has its own answer, that or the next tick comes back here */
-    if (g_mid.src_starting == START_NONE) {
-        (void)src_switch_js((g_mid.src_mode == SP1_SRC_MODE_AUTO) ? SP1_SBC_DUAL_BP_MAX : SP1_SBC_JS_BP_MAX, 0U);
+    if (g_mid.src_using_xq || g_mid.src_bp > SP1_SBC_DUAL_BP_MAX) {
+        (void)src_switch_codec(0U, SP1_SBC_DUAL_BP_MAX, 0U);
     }
 }
 
-/* every codec has its queue watched, the host reads it with the stats, only xq gives way to it */
+static void on_src_rssi(void *p_data)
+{
+    const wiced_bt_dev_rssi_result_t *res = (const wiced_bt_dev_rssi_result_t *)p_data;
+
+    if (res != NULL && res->status == WICED_BT_SUCCESS && res->hci_status == 0U &&
+        bda_same(res->rem_bda, g_mid.src_peer_bda)) {
+        g_mid.src_rssi = res->rssi;
+    }
+}
+
+static uint8_t popcount8(uint8_t x)
+{
+    uint8_t n = 0U;
+
+    while (x != 0U) {
+        x &= (uint8_t)(x - 1U);
+        n++;
+    }
+    return n;
+}
+
+/* periodic 500 ms tick: ble conn-param settle, l2cap queue watch, adaptive sbc ladder in auto */
 static void on_xq_timer(uint32_t param)
 {
     uint16_t queued;
 
     (void)param;
+#if SP1_ENABLE_BLE_CENTRAL
+    if (ble_needs_params() && ++g_mid.ble_param_ticks == SP1_BLE_PARAM_TICKS) {
+        (void)wiced_bt_l2cap_update_ble_conn_params(
+            g_mid.ble_peer_bda, SP1_BLE_MIN_INT, SP1_BLE_MAX_INT,
+            SP1_BLE_LATENCY, SP1_BLE_TIMEOUT);
+        sync_xq_timer();
+    }
+#endif
     if (!g_mid.src_streaming || g_mid.src_lcid == 0U) {
+        if (!g_mid.src_streaming) {
+            sync_xq_timer();
+        }
         return;
     }
     queued = wiced_bt_l2cap_flush_channel(g_mid.src_lcid, L2CAP_FLUSH_CHANNELS_GET);
@@ -1470,15 +1547,45 @@ static void on_xq_timer(uint32_t param)
     if (g_mid.src_q_last > g_mid.src_q_max) {
         g_mid.src_q_max = g_mid.src_q_last;
     }
-    if (!g_mid.src_using_xq) {
+    if (!g_mid.src_auto || g_mid.src_mode != SP1_SRC_MODE_AUTO) {
         return;
     }
-    if (queued < SP1_XQ_BACKLOG) {
-        g_mid.src_xq_late = 0U;
-    } else if (g_mid.src_xq_late < SP1_XQ_BACKLOG_TICKS) {
-        g_mid.src_xq_late++;
+    if (g_mid.snk_streaming) {
+        g_mid.src_cong_win = 0U;
+        g_mid.src_good_ticks = 0U;
+        src_step_down();
+        return;
     }
-    src_step_down();
+    (void)wiced_bt_dev_read_rssi(g_mid.src_peer_bda, BT_TRANSPORT_BR_EDR, on_src_rssi);
+    {
+        uint8_t bad = (uint8_t)(queued >= SP1_XQ_BACKLOG || g_mid.src_rssi <= SP1_RSSI_BAD);
+        uint8_t good = (uint8_t)(queued < SP1_SRC_Q_LOW && g_mid.src_rssi >= SP1_RSSI_GOOD);
+
+        g_mid.src_cong_win = (uint8_t)((g_mid.src_cong_win << 1) | bad);
+        if (good) {
+            if (g_mid.src_good_ticks < SP1_ADAPT_UP_TICKS) {
+                g_mid.src_good_ticks++;
+            }
+        } else {
+            g_mid.src_good_ticks = 0U;
+        }
+        if (g_mid.src_starting != START_NONE) {
+            return;
+        }
+        if (popcount8(g_mid.src_cong_win) >= SP1_ADAPT_DOWN_HITS) {
+            if (g_mid.src_using_xq) {
+                (void)src_switch_codec(0U, SP1_SBC_JS_BP_MAX, 0U);
+            } else if (g_mid.src_bp > SP1_SBC_JS_LOW_BP) {
+                (void)src_switch_codec(0U, SP1_SBC_JS_LOW_BP, 0U);
+            }
+        } else if (g_mid.src_good_ticks >= SP1_ADAPT_UP_TICKS && !g_mid.src_using_xq) {
+            if (g_mid.src_bp > SP1_SBC_JS_LOW_BP || !src_switch_codec(0U, SP1_SBC_JS_BP_MAX, 0U)) {
+                if (!bda_matches_xq_fail(g_mid.src_peer_bda)) {
+                    (void)src_switch_codec(1U, SP1_SBC_XQ_BP, 0U);
+                }
+            }
+        }
+    }
 }
 
 /* nothing older is owed any more, so what waited for that goes out now */
@@ -1805,7 +1912,7 @@ static void on_avdt_ctrl(uint8_t handle, wiced_bt_device_address_t bd_addr,
                 break;
             }
             if (p_data->start_cfm.err_code != 0U) {
-                if (src_xq_refused() && src_switch_js(js_bp_max(), 1U)) {
+                if (src_xq_refused() && src_switch_codec(0U, js_bp_max(), 1U)) {
                     break;
                 }
                 src_failed(SP1_EVT_AUDIO_FAILED, p_data->start_cfm.err_code, 5U);
@@ -1823,10 +1930,11 @@ static void on_avdt_ctrl(uint8_t handle, wiced_bt_device_address_t bd_addr,
             break;
         }
         if (p_data->reconfig_cfm.hdr.err_code == 0U) {
-            g_mid.src_using_xq = 0U;
-            g_mid.src_xq_late = 0U;
+            g_mid.src_using_xq = g_mid.src_next_xq;
+            src_reset_adapt();
             g_mid.src_bp = g_mid.src_next_bp;
             g_mid.src_sbc_cfg = g_mid.src_next_cfg;
+            g_mid.src_tries = SP1_SWITCH_TRIES;
             emit_stats();
         } else {
             g_mid.src_tries = 0U;
@@ -2624,6 +2732,8 @@ static void ble_link(uint16_t conn_id, uint8_t reason)
 {
     g_mid.ble_conn_id = conn_id;
     g_mid.ble_write_inflight = 0U;
+    g_mid.ble_param_ticks = 0U;
+    sync_xq_timer();
     emit_ble_link((uint8_t)(conn_id != 0U), reason);
 }
 
@@ -2661,6 +2771,7 @@ static void ble_dial_end(void)
 static void ble_forget_peer(void)
 {
     memset(g_mid.ble_peer_bda, 0, sizeof(g_mid.ble_peer_bda));
+    sync_xq_timer();
 }
 
 static void ble_dial_failed(uint8_t reason)
