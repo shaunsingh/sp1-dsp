@@ -99,8 +99,40 @@ public final class Player {
     public func savePreset(named name: String) -> Bool {
         let name = name.trimmingCharacters(in: .whitespaces)
         guard !name.isEmpty else { return false }
-        let others = presets.filter { $0.name != name }
-        presets = (others + [Preset(name: name, profile: profile)]).sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        presets = Self.sorted(presets.filter { $0.name != name } + [Preset(name: name, profile: profile)])
+        return true
+    }
+
+    /// Keeps text files as presets, all of them or none. A single one also goes into the slot in use.
+    public func importPresets(_ urls: [URL]) throws {
+        var all = presets
+        let read = try urls.map { try Preset(contentsOf: $0) }
+        for var preset in read {
+            // somebody else's file must not replace a preset that happens to share its name
+            let name = preset.name
+            var copy = 2
+            while let taken = all.first(where: { $0.name == preset.name }), taken != preset {
+                preset.name = "\(name) \(copy)"
+                copy += 1
+            }
+            if !all.contains(preset) { all.append(preset) }
+        }
+        presets = Self.sorted(all)
+        if read.count == 1 { profile = read[0].profile }
+    }
+
+    private static func sorted(_ presets: [Preset]) -> [Preset] {
+        presets.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+    }
+
+    /// False without a name, or with one that another preset has.
+    @discardableResult
+    public func renamePreset(_ preset: Preset, to name: String) -> Bool {
+        let name = name.trimmingCharacters(in: .whitespaces)
+        guard let index = presets.firstIndex(of: preset), !name.isEmpty, name == preset.name || !hasPreset(named: name) else { return false }
+        var all = presets
+        all[index].name = name
+        presets = Self.sorted(all)
         return true
     }
 

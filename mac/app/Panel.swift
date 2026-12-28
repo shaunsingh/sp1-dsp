@@ -149,6 +149,12 @@ private struct LoudnessControls: View {
     }
 }
 
+@MainActor
+func present(_ error: Error) {
+    NSApp.activate()
+    NSAlert(error: error).runModal()
+}
+
 func decibels(_ value: Double) -> String {
     "\(value.formatted(.number.precision(.fractionLength(1)).sign(strategy: .always(includingZero: false)))) dB"
 }
@@ -217,10 +223,5 @@ private struct Footer: View {
         Task {
             do { try await player.load(url) } catch { present(error) }
         }
-    }
-
-    private func present(_ error: Error) {
-        NSApp.activate()
-        NSAlert(error: error).runModal()
     }
 }

@@ -10,6 +10,15 @@ final class EditorState {
     var band = 0
     /// Set while a preset is being named.
     var draft: String?
+    var showsPresets = false
+    /// The preset being renamed and what is typed so far.
+    var renaming: Preset?
+    var newName = ""
+
+    func rename(_ preset: Preset) {
+        renaming = preset
+        newName = preset.name
+    }
 }
 
 /// All ten bands of the slot in use: the curve, a slider for each and the details of the one picked.
@@ -25,15 +34,19 @@ struct EqualizerEditor: View {
         DisclosureGroup("Bands", isExpanded: $state.isExpanded) {
             VStack(alignment: .leading, spacing: 8) {
                 PresetBar(player: player, state: state)
-                ResponseCurve(profile: profile.wrappedValue, selected: state.band)
-                HStack(spacing: 0) {
-                    ForEach(0..<Profile.bandCount, id: \.self) { index in
-                        BandSlider(band: profile.bands[index], isSelected: state.band == index) { state.band = index }
+                if state.showsPresets {
+                    PresetList(player: player, state: state)
+                } else {
+                    ResponseCurve(profile: profile.wrappedValue, selected: state.band)
+                    HStack(spacing: 0) {
+                        ForEach(0..<Profile.bandCount, id: \.self) { index in
+                            BandSlider(band: profile.bands[index], isSelected: state.band == index) { state.band = index }
+                        }
                     }
+                    BandDetails(band: profile.bands[state.band])
+                    Fader("Preamp", value: profile.preamp, in: -24...0, resting: 0, format: decibels)
+                        .help("Room for boosts is made on its own. This levels the slot against the others.")
                 }
-                BandDetails(band: profile.bands[state.band])
-                Fader("Preamp", value: profile.preamp, in: -24...0, resting: 0, format: decibels)
-                    .help("Room for boosts is made on its own. This levels the slot against the others.")
             }
             .padding(.top, 6)
         }
@@ -55,22 +68,26 @@ private struct PresetBar: View {
     var body: some View {
         HStack {
             if state.draft == nil {
-                Menu(title) {
-                    Button("Flat") { player.profile = .flat }
-                    if !player.presets.isEmpty {
-                        Section("Saved") {
-                            ForEach(player.presets) { preset in
-                                Button(preset.name) { player.profile = preset.profile }
-                            }
-                        }
-                        Menu("Delete") {
-                            ForEach(player.presets) { preset in
-                                Button(preset.name, role: .destructive) { player.deletePreset(preset) }
-                            }
+                Button {
+                    state.renaming = nil
+                    state.showsPresets.toggle()
+                } label: {
+                    HStack(spacing: 4) {
+                        Text(title).lineLimit(1).truncationMode(.middle)
+                        Image(systemName: state.showsPresets ? "chevron.up" : "chevron.down").imageScale(.small)
+                    }
+                }
+                .accessibilityLabel("Preset, \(title)")
+                .contextMenu {
+                    if let preset = player.currentPreset {
+                        Button("Rename…") {
+                            state.showsPresets = true
+                            state.rename(preset)
                         }
                     }
                 }
-                .accessibilityLabel("Preset")
+                Spacer(minLength: 0)
+                Button("Import…", action: importFiles)
                 Button("Save…") { state.draft = player.currentPreset?.name ?? "" }
             } else {
                 TextField("Preset name", text: draft).onSubmit(save)
@@ -82,9 +99,84 @@ private struct PresetBar: View {
         .controlSize(.small)
     }
 
+    private func importFiles() {
+        let open = NSOpenPanel()
+        open.allowedContentTypes = [.plainText]
+        open.allowsMultipleSelection = true
+        open.message = "Choose parametric EQ files from AutoEq, squig.link or Equalizer APO"
+        NSApp.activate()
+        guard open.runModal() == .OK else { return }
+        do { try player.importPresets(open.urls) } catch { present(error) }
+    }
+
     private func save() {
         guard player.savePreset(named: draft.wrappedValue) else { return }
         state.draft = nil
+    }
+}
+
+/// Takes the place of the bands. It stays open, so presets can be compared by clicking through them.
+private struct PresetList: View {
+    let player: Player
+    @Bindable var state: EditorState
+    @FocusState private var isNaming: Bool
+
+    var body: some View {
+        ScrollView {
+            LazyVStack(spacing: 1) {
+                row("Flat", isCurrent: player.profile.filled == Profile.flat.filled) { player.profile = .flat }
+                ForEach(player.presets) { preset in
+                    if state.renaming == preset {
+                        TextField("Preset name", text: $state.newName)
+                            .focused($isNaming)
+                            .onAppear { isNaming = true }
+                            .onSubmit { rename(preset) }
+                            .onExitCommand { state.renaming = nil }
+                            .padding(.horizontal, 4)
+                    } else {
+                        HStack(spacing: 0) {
+                            row(preset.name, isCurrent: player.currentPreset == preset) { player.profile = preset.profile }
+                            Menu { actions(preset) } label: { Image(systemName: "ellipsis") }
+                                .menuStyle(.borderlessButton)
+                                .menuIndicator(.hidden)
+                                .fixedSize()
+                                .padding(.horizontal, 6)
+                                .accessibilityLabel("Actions for \(preset.name)")
+                        }
+                        .contextMenu { actions(preset) }
+                    }
+                }
+            }
+            .padding(4)
+        }
+        .frame(height: 180)
+        .background(.quaternary.opacity(0.5), in: .rect(cornerRadius: 6))
+        .controlSize(.small)
+    }
+
+    private func row(_ name: String, isCurrent: Bool, load: @escaping () -> Void) -> some View {
+        Button(action: load) {
+            HStack(spacing: 6) {
+                Image(systemName: "checkmark").imageScale(.small).opacity(isCurrent ? 1 : 0)
+                Text(name).lineLimit(1).truncationMode(.middle)
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 6)
+            .padding(.vertical, 4)
+            .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(isCurrent ? .isSelected : [])
+    }
+
+    @ViewBuilder
+    private func actions(_ preset: Preset) -> some View {
+        Button("Rename…") { state.rename(preset) }
+        Button("Delete", role: .destructive) { player.deletePreset(preset) }
+    }
+
+    private func rename(_ preset: Preset) {
+        if player.renamePreset(preset, to: state.newName) { state.renaming = nil } else { NSSound.beep() }
     }
 }
 

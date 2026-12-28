@@ -267,7 +267,7 @@ dfu
 | control | what it does |
 | --- | --- |
 | equalizer | slot `1..4`, or off. each output remembers its own |
-| bands | the ten bands of that slot: a gain slider each, double click to reset it. click a frequency to change its kind, frequency and q. save keeps the slot as a named preset for any slot |
+| bands | the ten bands of that slot: a gain slider each, double click to reset it. click a frequency to change its kind, frequency and q. save keeps the slot as a named preset for any slot. the preset name opens the list: click one to load it, right click to rename or delete it. import reads parametric EQ text files from AutoEq, squig.link or Equalizer APO |
 | spatial | same modes as the SP1, headphones only. strength at `100%` is the tuned amount |
 | tone | low, mid and high, `0..9 dB`. double click a name to reset it |
 | loudness | follows the volume of the Mac. it makes room for its boost first, so it plays quieter |

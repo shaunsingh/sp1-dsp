@@ -6,6 +6,11 @@ public struct Preset: Codable, Hashable, Identifiable, Sendable {
     public var profile: Profile
 
     public var id: String { name }
+
+    public init(name: String, profile: Profile) {
+        self.name = name
+        self.profile = profile
+    }
 }
 
 extension Band {
