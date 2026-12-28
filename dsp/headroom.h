@@ -78,6 +78,21 @@ static inline float sp1_input_reserve(float peak, const sp1_loudness_state_t *lo
 	return sp1_input_reserve_with_floor(peak, sp1_match_floor(), loud);
 }
 
+// quantization noise rides on the signal, keep the encoder input under full scale
+// joint stereo at bitpool 51 is the coarser of the two sbc modes
+#define SP1_BT_CEILING_DB      (-1.5f)
+#define SP1_BT_CEILING_JS51_DB (-3.0f)
+
+static inline float sp1_bt_codec_ceiling_db(bool js51)
+{
+	return js51 ? SP1_BT_CEILING_JS51_DB : SP1_BT_CEILING_DB;
+}
+
+static inline float sp1_bt_ceiling_db(float trim_db, float reserve_db, float ceiling_db)
+{
+	return fminf(trim_db, fmaxf(0.0f, reserve_db) + ceiling_db);
+}
+
 // tone boost rides in the reserve while the codec still has analog gain to hand back
 static inline float sp1_tone_reserve(float tone_db, float base_db, float vol_db)
 {

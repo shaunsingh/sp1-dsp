@@ -1,6 +1,7 @@
 #ifndef SP1_ROUTE_H
 #define SP1_ROUTE_H
 
+#include "headroom.h"
 #include "nvs.h"
 #include <math.h>
 
@@ -95,21 +96,6 @@ static inline uint8_t sp1_bt_trim_pct(bool on_way, bool dialled, uint8_t sent_pc
 static inline bool sp1_bt_vol_due(uint8_t pct, uint8_t last_pct, uint32_t since_ms)
 {
 	return pct == 0U || last_pct > 100U || since_ms >= SP1_BT_VOL_COALESCE_MS;
-}
-
-// quantization noise rides on the signal, keep the encoder input under full scale
-// joint stereo at bitpool 51 is the coarser of the two sbc modes
-#define SP1_BT_CEILING_DB      (-1.5f)
-#define SP1_BT_CEILING_JS51_DB (-3.0f)
-
-static inline float sp1_bt_codec_ceiling_db(bool js51)
-{
-	return js51 ? SP1_BT_CEILING_JS51_DB : SP1_BT_CEILING_DB;
-}
-
-static inline float sp1_bt_ceiling_db(float trim_db, float reserve_db, float ceiling_db)
-{
-	return fminf(trim_db, fmaxf(0.0f, reserve_db) + ceiling_db);
 }
 
 // Surround beds are mixed 10 to 15 db under music, the difference goes on top of the volume over bt

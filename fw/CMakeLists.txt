@@ -36,6 +36,7 @@ target_sources(app PRIVATE
   ../dsp/asrc.c
   ../dsp/atmos.c
   ../dsp/bed.c
+  ../dsp/chain.c
   ../dsp/codec.c
   ../dsp/loudness.c
   ../dsp/peq.c
@@ -85,6 +86,7 @@ set_source_files_properties(
   ../dsp/peq.c
   ../dsp/ahead.c
   ../dsp/bed.c
+  ../dsp/chain.c
   PROPERTIES
   COMPILE_OPTIONS "-O3;-fno-math-errno;-fno-trapping-math;-ffp-contract=off;-fno-tree-loop-distribute-patterns"
 )

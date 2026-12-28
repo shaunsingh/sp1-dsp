@@ -73,7 +73,7 @@ unit keepbt -I"$TMP/kernel" -I"$ROOT/fw/src" "$ROOT/verify/keepbt.c"
 echo "== phone input, its level and the usb swap in the real main loop and audio thread (asan/ubsan) =="
 mkdir -p "$TMP"/board/zephyr/{sys,drivers}
 touch "$TMP"/board/{cmsis_core,nrfx,zephyr/{kernel,device,toolchain,sys/atomic,drivers/i2s}}.h
-unit btinput -I"$TMP/board" -I"$ROOT/fw/drivers" -I"$ROOT/fw/src" "$ROOT"/dsp/{ahead,asrc,atmos,bed,codec,loudness,peq,spatial}.c \
+unit btinput -I"$TMP/board" -I"$ROOT/fw/drivers" -I"$ROOT/fw/src" "$ROOT"/dsp/{ahead,asrc,atmos,bed,chain,codec,loudness,peq,spatial}.c \
   "$ROOT/proto/wiced.c" "$ROOT/verify/btinput.c"
 echo "== light saver and speaker pll on fake registers (asan/ubsan) =="
 mkdir -p "$TMP"/chip/zephyr/drivers "$TMP"/chip/{hal,lib}

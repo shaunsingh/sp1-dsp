@@ -247,9 +247,7 @@ static int code_differs(const void *a, const void *b, size_t n)
 #pragma clang diagnostic ignored "-Wpointer-to-int-cast"
 #pragma clang diagnostic ignored "-Wfloat-conversion"
 #define memcmp code_differs
-#define g_input g_audio_input
 #include "../fw/src/audio.c"
-#undef g_input
 #undef memcmp
 #pragma clang diagnostic pop
 
@@ -1093,7 +1091,7 @@ static void radio_says(int what, uint8_t pct)
 	ring[rings++].pct = pct;
 }
 
-static float trim_db(void) { return 20.0f * log10f(g_ctl.trim); }
+static float trim_db(void) { return 20.0f * log10f(g_panel.ctl.trim); }
 
 // the trim that is right while the headset stands at that level, and the one for a level nobody knows
 static bool compensated(uint8_t pct)
@@ -1414,13 +1412,13 @@ static void first_level(bool phone)
 		assert(sp1_bt_pct(g_bt_hw_db) == pct || ui->get_vol_db() == -62.0f);
 		assert(!phone || phone_pct == pct || layout);
 		// the same level is confirmed once the hand is off, then the trim may count on it
-		assert(pct ? careful() : g_ctl.trim == 0.0f);
+		assert(pct ? careful() : g_panel.ctl.trim == 0.0f);
 		now_ms += SP1_DIAL_HOLD_MS;
 		polls(1U);
 		assert(headset_sends == 1U && headset_pct == pct && highest == pct);
 		radio_says(TOOK, pct);
 		polls(1U);
-		assert(pct ? compensated(pct) : g_ctl.trim == 0.0f);
+		assert(pct ? compensated(pct) : g_panel.ctl.trim == 0.0f);
 		now_ms += 5000U;
 		polls(5U);
 		assert(headset_sends == 1U);
@@ -1483,7 +1481,7 @@ static void new_channel(bool phone)
 		assert(headset_sends == 1U && headset_pct == pct && unanswered);
 		radio_says(TOOK, pct);
 		polls(1U);
-		assert(pct ? compensated(pct) : g_ctl.trim == 0.0f);
+		assert(pct ? compensated(pct) : g_panel.ctl.trim == 0.0f);
 		now_ms += 5000U;
 		polls(5U);
 		assert(headset_sends == 1U && g_bt_last_pct == pct);
@@ -1542,7 +1540,7 @@ static void notice_after_verdict(bool phone)
 		assert(headset_sends == (pct == 90U ? 1U : 2U) && headset_pct == pct && ui->get_vol_db() == level);
 		radio_says(TOOK, pct);
 		polls(1U);
-		assert(g_bt_last_pct == pct && (pct ? compensated(pct) : g_ctl.trim == 0.0f));
+		assert(g_bt_last_pct == pct && (pct ? compensated(pct) : g_panel.ctl.trim == 0.0f));
 	}
 }
 static void notice_after_verdict_phone(void) { notice_after_verdict(true); }
@@ -1785,7 +1783,7 @@ static void small_steps(bool phone)
 		radio_says(COMMAND, pct);
 		polls(1U);
 		assert(g_bt_last_pct == pct && g_muted == !pct && sp1_bt_pct(ui->get_vol_db()) == pct && !keys);
-		assert(pct ? compensated(pct) : g_ctl.trim == 0.0f);
+		assert(pct ? compensated(pct) : g_panel.ctl.trim == 0.0f);
 		assert(phone ? phone_told == told + 1U && phone_pct == pct : phone_told == told);
 		// neither the end of the hold nor a new look at the volume sends anything back
 		now_ms += SP1_DIAL_HOLD_MS;
@@ -1965,7 +1963,7 @@ static void levels_coalesce(void)
 	cli->set_vol_db(-62.0f);
 	g_muted = true;
 	apply_volume();
-	assert(headset_pct == 0U && !g_bt_vol_tx_dirty && g_ctl.trim == 0.0f);
+	assert(headset_pct == 0U && !g_bt_vol_tx_dirty && g_panel.ctl.trim == 0.0f);
 	cli->set_vol_db(vol_for(60U));
 	polls(14U);
 	assert(headset_pct == 60U && compensated(60U));
@@ -2026,7 +2024,7 @@ static void trim_glides(void)
 		cli->set_vol_db(way & 1U ? -10.0f : -30.0f);
 		refused = true;
 		cli->on_gain_changed();
-		const float to = g_ctl.trim, part = (to - from) / 12.0f;
+		const float to = g_panel.ctl.trim, part = (to - from) / 12.0f;
 
 		assert(fabsf(to - from) > 0.1f);
 		for (unsigned b = 1U; b <= 12U; ++b) {

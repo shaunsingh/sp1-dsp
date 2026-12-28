@@ -7,7 +7,7 @@
 #include "../fw/src/btn.h"
 #include "../fw/src/consumer.h"
 #include "../fw/src/route.h"
-#include "../fw/src/controls.h"
+#include "controls.h"
 #include "../fw/src/guard.h"
 #include "../fw/src/line.h"
 #include "../fw/src/visual.h"

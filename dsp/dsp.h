@@ -18,6 +18,14 @@ typedef enum {
     SP1_PEQ_HIGH_PASS,
 } sp1_peq_type_t;
 
+// what the listener hears, it decides on spatial cues, dither and the trim ramp
+typedef enum {
+    SP1_OUT_AUTO = 0,
+    SP1_OUT_HP,
+    SP1_OUT_SPK,
+    SP1_OUT_BT_TX,
+} sp1_output_mode_t;
+
 typedef struct {
     sp1_peq_type_t type;
     float freq_hz;
