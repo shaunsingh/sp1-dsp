@@ -1,0 +1,4 @@
+module SP1DSP {
+    header "chain.h"
+    export *
+}

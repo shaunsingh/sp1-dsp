@@ -259,3 +259,23 @@ dfu
 7. put the headset in pairing mode and pair it first (`FN+Play` hold `2 s`, or `spcli bt source pair`), then pair the phone with `SP1 (Bluetooth)` (`FN+Next` hold `2 s`, or `spcli bt sink pair`).
 8. check live link health with `spcli bt status` (`codec=`, `rate=`, `buffer=`, `ppm=`, `losses=`, `rest=`, `abs_vol=`, `pct=`, `boot_dl=`, `last_st=`, `hcd=runs`). `pct=` is the level of the headset, `255` until one is known. the cdc command `bt diag` adds `con=`, the frames made up for lost or damaged phone packets, and `role=` for the headset and then the phone: `c` central, `p` peripheral, `-` no link, each with the result of the last role switch (`00` is fine), and the volume of the headset: `vtx=` levels sent, `vrx=` answers, `vst=` the last one (`0` taken, `7` refused or replaced, `254` no answer, `-1` none yet) and `ct=1` while its control channel is up. the line ends with the waits of the phone stream: `sgap=` the longest one between two packets on the air in ms, as the controller sees it, `stall=` the same at our end of the uart, `loop=` the longest one between two turns of the decoder thread while playing, all three from zero with every stream start (`sgap=` with every stop too), and since power on `late=` packets that came too late and were bridged, a pause counts as one, and `trim=` frames dropped because a stream began with more than `300 ms`.
 9. `FN+T1` and `T1` leave bluetooth alone. a restart always starts on the automatic output and caps the level like a lost headset does (`-20 dB`). the volume follows both ways: the dial of the headset moves the computer or the phone, a headset that commands an exact level sets the SP1 and the phone to it and leaves the slider of the computer alone, and the level of the SP1 moves the slider of the phone. this needs the controller image from this tree.
+
+## macos
+
+`SP1.app` sits in the menu bar and starts switched off. The first time it is switched on macOS asks to let it record system audio, that is how it gets the sound of other apps. Quit it, or switch it off, and macOS plays them directly again.
+
+| control | what it does |
+| --- | --- |
+| equalizer | slot `1..4`, or off. each output remembers its own |
+| bands | the ten bands of that slot: a gain slider each, double click to reset it. click a frequency to change its kind, frequency and q. save keeps the slot as a named preset for any slot. the preset name opens the list: click one to load it, right click to rename or delete it. import reads parametric EQ text files from AutoEq, squig.link or Equalizer APO |
+| spatial | same modes as the SP1, headphones only. strength at `100%` is the tuned amount |
+| tone | low, mid and high, `0..9 dB`. double click a name to reset it |
+| loudness | follows the volume of the Mac. it makes room for its boost first, so it plays quieter |
+| even out levels | same as `:adaptive` |
+| options, open config | reads an `sp.fnl` through `spcli`, or the output of `spcli eval sp.fnl --json` |
+
+- the `:hp`, `:spk` and `:bt` routes follow the output: Bluetooth is `:bt`, built-in speakers, HDMI, DisplayPort and AirPlay are `:spk`, the rest is `:hp`
+- `:gain`, `:class-h`, `:usb-mode` and `:atmos` belong to the device and are ignored
+- input is stereo, apps mix surround and Atmos down before SP1 gets it
+- a Multi-Output Device cannot be used, pick one of the outputs in it
+- outputs that do not run at 48 kHz are converted, which adds about 17 ms

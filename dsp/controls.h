@@ -1,8 +1,10 @@
 #ifndef SP1_CONTROLS_H
 #define SP1_CONTROLS_H
 
-#include "audio.h"
+#include "atmos.h"
+#include "loudness.h"
 #include "peq.h"
+#include "spatial.h"
 #include <stdatomic.h>
 #include <string.h>
 
