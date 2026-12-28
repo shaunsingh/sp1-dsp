@@ -7,6 +7,7 @@ Currently offers:
 - Loudness compensation
 - Reference* Stereo upmixing & on-device multichannel atmos rendering, `F1` moves the room `close -> mid -> far`
 - BT middleman: phone -> SP1 dsp -> headset (sbc + aac in, sbc out: xq alone, js35 with a phone), needs a controller image, see below
+- The same chain on everything a Mac plays, as a menu bar app, see below
 - PEQ w/ profiles & support for directly pulling from https://graph.hangout.audio 
 
 ## layout
@@ -16,6 +17,7 @@ dsp/      pure c11 dsp + dsp/data/ luts + dsp/m4f/ asm
 proto/    walkplay schemeno16, wiced hci, avrcp, zone enums
 fw/       zephyr app, board, usb patches, drivers, etc.
 cybt/     cyw20706 controller app for bt middleman
+mac/      menu bar app for macos, runs dsp/ on the system audio
 cli/      rust + luajit/fennel host (sp)cli
 verify/   arbitrary not very good verification 
 reports/  m4f disassembly and datasheet audit notes
@@ -47,6 +49,21 @@ west build -p always -b sp1/nrf52840 fw  # writes build/zephyr/zephyr.bin
 ```
 
 kconfig: `CONFIG_SP1_BT_SINK=n` drops phone input, `CONFIG_SP1_BT_AAC=n` keeps it sbc only
+
+## macos
+
+`mac/` runs the chain from `dsp/` on whatever the Mac plays: EQ, spatial, tone, loudness and leveling. No driver, it needs macOS 15 and a Swift 6.2 toolchain
+
+```sh
+bash mac/bundle.sh   # writes build/SP1.app, with spcli inside if cargo is there
+open build/SP1.app
+swift test
+```
+
+`dsp/chain.c` is the one place that orders the stages, `fw/src/audio.c` and `mac/host/host.c` only bring samples and a volume to it. A change to the sound goes there and reaches both.
+With only the command line tools installed `swift test` also needs `-Xswiftc -plugin-path -Xswiftc /Library/Developer/CommandLineTools/usr/lib/swift/host/plugins/testing`
+
+see [guide.md](guide.md#macos) for how to use it
 
 ## bt middleman
 

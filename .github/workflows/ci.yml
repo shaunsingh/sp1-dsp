@@ -57,6 +57,24 @@ jobs:
           if-no-files-found: error
           path: out/spcli
 
+  mac:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Swift tests
+        run: swift test
+      - name: Build app
+        run: |
+          bash mac/bundle.sh
+          mkdir -p out
+          ditto -c -k --keepParent build/SP1.app out/SP1.app.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mac
+          if-no-files-found: error
+          path: out/SP1.app.zip
+
   firmware:
     runs-on: ubuntu-latest
     steps:

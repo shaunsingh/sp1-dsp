@@ -2,7 +2,7 @@
 import pathlib, re, sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-SKIP_DIRS = {'.git', 'build', '__pycache__', 'target', '.hypothesis'}
+SKIP_DIRS = {'.git', '.build', 'build', '__pycache__', 'target', '.hypothesis'}
 SKIP_EXT = {'.bin', '.hex', '.png', '.pyc', '.o', '.a'}
 ALLOW_NAMES = {
     'CMakeLists.txt', 'Cargo.toml', 'Cargo.lock', 'flake.nix', 'flake.lock',
