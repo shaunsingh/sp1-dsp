@@ -43,8 +43,20 @@ public final class Player {
         set { settings[route] = newValue }
     }
 
+    /// What is in that slot.
+    public var profile: Profile {
+        get { settings.slots[current.slot] }
+        set { settings.slots[current.slot] = newValue }
+    }
+
+    public private(set) var presets: [Preset] {
+        didSet { defaults.set(try? JSONEncoder().encode(presets), forKey: Key.presets) }
+    }
+
+    public var currentPreset: Preset? { presets.first { $0.profile.filled == profile.filled } }
+
     private enum Key {
-        static let isOn = "isOn", settings = "settings"
+        static let isOn = "isOn", settings = "settings", presets = "presets"
     }
 
     @ObservationIgnored private let defaults: UserDefaults
@@ -60,6 +72,7 @@ public final class Player {
         self.defaults = defaults
         isOn = defaults.bool(forKey: Key.isOn)
         settings = defaults.data(forKey: Key.settings).flatMap { try? JSONDecoder().decode(ChainSettings.self, from: $0) } ?? ChainSettings()
+        presets = defaults.data(forKey: Key.presets).flatMap { try? JSONDecoder().decode([Preset].self, from: $0) } ?? []
         followOutput()
         systemListener = PropertyListener(AudioHardwareSystem.shared, kAudioHardwarePropertyDefaultOutputDevice) { [weak self] in
             self?.followOutput()
@@ -76,6 +89,23 @@ public final class Player {
     public func load(_ url: URL) async throws {
         settings = try await ConfigFile.load(url, into: settings)
     }
+
+    public func hasPreset(named name: String) -> Bool {
+        presets.contains { $0.name == name.trimmingCharacters(in: .whitespaces) }
+    }
+
+    /// Keeps the slot in use under a name, replacing the preset that had it. False without a name.
+    @discardableResult
+    public func savePreset(named name: String) -> Bool {
+        let name = name.trimmingCharacters(in: .whitespaces)
+        guard !name.isEmpty else { return false }
+        let others = presets.filter { $0.name != name }
+        presets = (others + [Preset(name: name, profile: profile)]).sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        return true
+    }
+
+    /// Slots that use it keep their sound.
+    public func deletePreset(_ preset: Preset) { presets.removeAll { $0 == preset } }
 
     /// Gives the sound back to macOS at once, for quitting.
     public func shutDown() {

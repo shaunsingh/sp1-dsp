@@ -267,6 +267,7 @@ dfu
 | control | what it does |
 | --- | --- |
 | equalizer | slot `1..4`, or off. each output remembers its own |
+| bands | the ten bands of that slot: a gain slider each, double click to reset it. click a frequency to change its kind, frequency and q. save keeps the slot as a named preset for any slot |
 | spatial | same modes as the SP1, headphones only. strength at `100%` is the tuned amount |
 | tone | low, mid and high, `0..9 dB`. double click a name to reset it |
 | loudness | follows the volume of the Mac. it makes room for its boost first, so it plays quieter |
@@ -276,4 +277,5 @@ dfu
 - the `:hp`, `:spk` and `:bt` routes follow the output: Bluetooth is `:bt`, built-in speakers, HDMI, DisplayPort and AirPlay are `:spk`, the rest is `:hp`
 - `:gain`, `:class-h`, `:usb-mode` and `:atmos` belong to the device and are ignored
 - input is stereo, apps mix surround and Atmos down before SP1 gets it
+- a Multi-Output Device cannot be used, pick one of the outputs in it
 - outputs that do not run at 48 kHz are converted, which adds about 17 ms

@@ -7,7 +7,7 @@ struct SP1App: App {
 
     var body: some Scene {
         MenuBarExtra {
-            Panel(player: delegate.player, loginItem: delegate.loginItem)
+            Panel(player: delegate.player, loginItem: delegate.loginItem, editor: delegate.editor)
         } label: {
             MenuBarIcon(player: delegate.player)
         }
@@ -19,6 +19,7 @@ struct SP1App: App {
 final class AppDelegate: NSObject, NSApplicationDelegate {
     let player = Player()
     let loginItem = LoginItem()
+    let editor = EditorState()
 
     func applicationWillTerminate(_ notification: Notification) { player.shutDown() }
 }

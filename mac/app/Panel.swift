@@ -5,6 +5,7 @@ import UniformTypeIdentifiers
 struct Panel: View {
     @Bindable var player: Player
     let loginItem: LoginItem
+    let editor: EditorState
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -12,7 +13,7 @@ struct Panel: View {
             Notice(state: player.state)
             Divider()
             Group {
-                Equalizer(player: player)
+                Equalizer(player: player, editor: editor)
                 SpatialControls(settings: $player.settings, route: player.route)
                 Tone(settings: $player.settings)
                 LoudnessControls(settings: $player.settings)
@@ -66,6 +67,7 @@ private struct Notice: View {
 
 private struct Equalizer: View {
     @Bindable var player: Player
+    let editor: EditorState
 
     private var isOn: Binding<Bool> {
         Binding { !player.current.bypass } set: { player.current.bypass = !$0 }
@@ -84,6 +86,7 @@ private struct Equalizer: View {
             .pickerStyle(.segmented)
             .labelsHidden()
             .disabled(player.current.bypass)
+            EqualizerEditor(player: player, state: editor).disabled(player.current.bypass)
         }
     }
 }
@@ -125,10 +128,6 @@ private struct Tone: View {
             Fader("High", value: $settings.high, in: 0...9, resting: 0, format: decibels)
         }
     }
-
-    private func decibels(_ value: Double) -> String {
-        "\(value.formatted(.number.precision(.fractionLength(1)).sign(strategy: .always(includingZero: false)))) dB"
-    }
 }
 
 private struct LoudnessControls: View {
@@ -150,8 +149,12 @@ private struct LoudnessControls: View {
     }
 }
 
+func decibels(_ value: Double) -> String {
+    "\(value.formatted(.number.precision(.fractionLength(1)).sign(strategy: .always(includingZero: false)))) dB"
+}
+
 /// A slider with its value. A double click on the name puts it back.
-private struct Fader: View {
+struct Fader: View {
     let name: LocalizedStringKey
     @Binding var value: Double
     let range: ClosedRange<Double>

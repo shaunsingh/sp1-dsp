@@ -118,6 +118,41 @@ struct RendererTests {
         #expect(tail.suffix(24000).allSatisfy { $0 == 0 })
     }
 
+    /// The curve in the panel is drawn from the filters, it has to match what plays.
+    @Test func curveShowsWhatPlays() throws {
+        var settings = ChainSettings()
+        settings.slots[0] = Profile(bands: [
+            Band(kind: .lowShelf, frequency: 99, gain: -7.3, q: 0.7), Band(kind: .peak, frequency: 1000, gain: 5, q: 2),
+            Band(kind: .highShelf, frequency: 6400, gain: -4.3, q: 0.7), Band(kind: .lowPass, frequency: 15000, gain: 0, q: 0.7),
+        ])
+        let frequencies = [40.0, 200, 1000, 1400, 8000, 14000]
+        let drawn = settings.slots[0].response(at: frequencies)
+        let played = try frequencies.map { try gain(settings, frequency: $0) }
+        for index in frequencies.indices {
+            #expect(abs((played[index] - played[1]) - (drawn[index] - drawn[1])) < 0.05)
+        }
+    }
+
+    /// Dragging a band sends a new profile many times a second.
+    @Test func draggingABandDoesNotClick() throws {
+        let renderer = try #require(Renderer(sampleRate: 48000))
+        var settings = ChainSettings()
+        settings.slots[0] = Profile.flat.filled
+        renderer.apply(settings, route: .headphones, volume: 0)
+        let tone = sine(250, rate: 48000, amplitude: 0.25)
+        var output: [Float] = []
+        for step in 0..<60 {
+            settings.slots[0].bands[3].gain = 12 * sin(Double(step) / 6)
+            renderer.apply(settings, route: .headphones, volume: 0)
+            output += renderer.render(Array(tone[step * 800..<(step + 1) * 800]))
+        }
+        // past the start of the tone, which is a kink of its own
+        let left = stride(from: 1600, to: output.count, by: 2).map { output[$0] }
+        let bend = (1..<left.count - 1).map { abs(left[$0 + 1] - 2 * left[$0] + left[$0 - 1]) }.max() ?? 1
+        let clean = (left.map(abs).max() ?? 0) * Float(pow(2 * Double.pi * 250 / 48000, 2))
+        #expect(bend < 2 * clean)
+    }
+
     /// Changing settings while a steady tone plays must not jump.
     @Test func changesDoNotClick() throws {
         let renderer = try #require(Renderer(sampleRate: 48000))
